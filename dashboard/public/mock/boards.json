@@ -1,0 +1,16 @@
+[
+  {
+    "board_id": "PCB-001",
+    "board_name": "Control Board",
+    "width_mm": 53,
+    "height_mm": 27,
+    "status": "active"
+  },
+  {
+    "board_id": "PCB-002",
+    "board_name": "Power Board",
+    "width_mm": 53,
+    "height_mm": 27,
+    "status": "active"
+  }
+]

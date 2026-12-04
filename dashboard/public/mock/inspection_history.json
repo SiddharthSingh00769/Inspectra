@@ -1,0 +1,76 @@
+[
+  {
+    "inspection_id": "INS-001",
+    "board_id": "PCB-001",
+    "created_at": "2026-12-05T09:30:00Z",
+    "decision": "PASS",
+    "status": "done",
+    "defects": [],
+    "regions": [],
+    "timings": {
+      "upload_ms": 120,
+      "cv_ms": 250,
+      "ai_ms": 300,
+      "total_ms": 670
+    },
+    "model_version": "v1"
+  },
+  {
+    "inspection_id": "INS-002",
+    "board_id": "PCB-002",
+    "created_at": "2026-12-05T09:35:00Z",
+    "decision": "FAIL",
+    "status": "done",
+    "defects": [
+      {
+        "defect_id": "D-001",
+        "class": "open",
+        "confidence": 0.94,
+        "source": "AI",
+        "region_no": 2,
+        "bbox": [100, 120, 180, 200]
+      },
+      {
+        "defect_id": "D-002",
+        "class": "short",
+        "confidence": 0.86,
+        "source": "CV",
+        "region_no": 3,
+        "bbox": [220, 180, 290, 250]
+      }
+    ],
+    "regions": [],
+    "timings": {
+      "upload_ms": 130,
+      "cv_ms": 300,
+      "ai_ms": 350,
+      "total_ms": 780
+    },
+    "model_version": "v1"
+  },
+  {
+    "inspection_id": "INS-003",
+    "board_id": "PCB-003",
+    "created_at": "2026-12-05T09:40:00Z",
+    "decision": "REVIEW",
+    "status": "done",
+    "defects": [
+      {
+        "defect_id": "D-003",
+        "class": "mousebite",
+        "confidence": 0.45,
+        "source": "AI",
+        "region_no": 1,
+        "bbox": [150, 100, 210, 160]
+      }
+    ],
+    "regions": [],
+    "timings": {
+      "upload_ms": 110,
+      "cv_ms": 280,
+      "ai_ms": 320,
+      "total_ms": 710
+    },
+    "model_version": "v1"
+  }
+]
