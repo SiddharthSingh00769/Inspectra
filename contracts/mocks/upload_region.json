@@ -1,0 +1,10 @@
+{
+  "inspection_id": "INS-001",
+  "region_no": 1,
+  "scan_x_mm": 0,
+  "overlap": 0.2,
+  "s3_key": "inspections/INS-001/region_1.jpg",
+  "status": "uploaded",
+  "regions_received": 1,
+  "total_regions": 4
+}

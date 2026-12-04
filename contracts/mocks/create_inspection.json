@@ -1,0 +1,8 @@
+{
+  "inspection_id": "INS-001",
+  "board_id": "PCB-001",
+  "status": "receiving",
+  "regions_received": 0,
+  "total_regions": 4,
+  "created_at": "2026-12-04T10:30:00Z"
+}

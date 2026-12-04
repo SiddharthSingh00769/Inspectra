@@ -1,0 +1,15 @@
+# Backend (M4) dependencies.
+# Other modules (sim, training, inspection) should add theirs here.
+fastapi==0.165.1
+starlette==1.10.0
+uvicorn==0.55.0
+pydantic==2.12.3
+python-multipart==0.0.20
+PyYAML==6.0.3
+# fastapi 0.165 telemetry breaks with opentelemetry-api 1.46
+# (get_logger signature change) - keep this pin.
+opentelemetry-api==1.45.0
+
+# Testing
+pytest
+httpx

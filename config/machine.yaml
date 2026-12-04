@@ -1,0 +1,28 @@
+# Inspectra machine configuration.
+# Shared by the simulator (M1), CV (M3) and backend (M4).
+
+board:
+  width_mm: 53
+  height_mm: 27
+
+camera:
+  # Number of camera regions captured per PCB.
+  total_regions: 4
+  # Fractional overlap between neighbouring regions (0.2 = 20%).
+  overlap: 0.2
+
+upload:
+  max_file_size_mb: 15
+  allowed_extensions: [".jpg", ".jpeg", ".png", ".webp"]
+
+decision:
+  # Defects at or above this confidence FAIL the board;
+  # defects below it send the board to REVIEW.
+  fail_confidence: 0.5
+
+mock:
+  # Stub inspection settings (used until M2/M3 are integrated).
+  # seed: integer for reproducible random results, or null.
+  seed: null
+  # decision: force PASS / FAIL / REVIEW, or null for random.
+  decision: null

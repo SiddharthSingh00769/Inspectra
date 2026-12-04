@@ -1,0 +1,32 @@
+{
+  "inspections": [
+    {
+      "inspection_id": "INS-001",
+      "board_id": "PCB-001",
+      "decision": "FAIL",
+      "status": "done",
+      "defect_count": 2,
+      "model_version": "v1",
+      "created_at": "2026-12-04T10:30:00Z"
+    },
+    {
+      "inspection_id": "INS-002",
+      "board_id": "PCB-002",
+      "decision": "PASS",
+      "status": "done",
+      "defect_count": 0,
+      "model_version": "v1",
+      "created_at": "2026-12-04T10:35:00Z"
+    },
+    {
+      "inspection_id": "INS-003",
+      "board_id": "PCB-001",
+      "decision": "REVIEW",
+      "status": "done",
+      "defect_count": 1,
+      "model_version": "v1",
+      "created_at": "2026-12-04T10:40:00Z"
+    }
+  ],
+  "total": 3
+}

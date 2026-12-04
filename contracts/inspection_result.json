@@ -1,0 +1,13 @@
+{
+  "inspection_id": "INS-001",
+  "board_id": "PCB-001",
+  "decision": "FAIL",
+  "defects": [],
+  "timings": {
+    "upload_ms": 480,
+    "cv_inspection_ms": 250,
+    "ai_inspection_ms": 450,
+    "total_inspection_ms": 700
+  },
+  "model_version": "v1"
+}

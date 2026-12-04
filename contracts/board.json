@@ -1,0 +1,14 @@
+{
+  "board_id": "PCB-001",
+  "board_name": "Test PCB",
+  "width_mm": 53,
+  "height_mm": 27,
+  "reference_regions": [
+    "references/PCB-001/region_1.jpg",
+    "references/PCB-001/region_2.jpg",
+    "references/PCB-001/region_3.jpg",
+    "references/PCB-001/region_4.jpg"
+  ],
+  "status": "registered",
+  "created_at": "2026-12-04T10:00:00Z"
+}
