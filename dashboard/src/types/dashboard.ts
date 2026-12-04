@@ -1,11 +1,19 @@
-import type { Decision } from "./inspection";
+import type { Decision, InspectionStatus } from "./inspection";
 
+export type MachineState = "ONLINE" | "OFFLINE";
+
+/**
+ * Live view of the machine. The backend has no live endpoint,
+ * so this is derived from /health and the latest inspection.
+ */
 export interface LiveStatus {
-  board_id: string;
-  current_stage: string;
-  current_region: number;
+  machine_status: MachineState;
+  /** null when no inspection has run yet. */
+  inspection_id: string | null;
+  board_id: string | null;
+  status: InspectionStatus | null;
+  regions_received: number;
   total_regions: number;
-  conveyor_status: "RUNNING" | "STOPPED";
-  machine_status: "ONLINE" | "OFFLINE";
+  /** Decision of the most recent completed inspection. */
   last_decision: Decision | null;
 }

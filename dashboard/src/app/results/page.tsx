@@ -1,46 +1,46 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
 
-import { getInspections } from "@/lib/api";
+import { useInspections } from "@/hooks/use-inspection";
 import { InspectionTable } from "@/components/inspections/InspectionTable";
+import { ErrorState, Loading, PageHeader } from "@/components/dashboard/QueryState";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
+import type { Decision } from "@/types/inspection";
+
+const DECISION_FILTERS = ["ALL", "PASS", "FAIL", "REVIEW"] as const;
 
 export default function ResultsPage() {
-  const { data = [], isLoading } = useQuery({
-    queryKey: ["inspections"],
-    queryFn: getInspections,
-  });
-
   const [search, setSearch] = useState("");
-  const [decision, setDecision] = useState("ALL");
+  const [decision, setDecision] =
+    useState<(typeof DECISION_FILTERS)[number]>("ALL");
+
+  // Decision filtering is done by the backend.
+  const { data, isLoading, isError, error, refetch } = useInspections(
+    decision === "ALL" ? {} : { decision: decision as Decision }
+  );
 
   const filtered = useMemo(() => {
-    return data.filter((item) => {
-      const matchesSearch =
-        item.board_id.toLowerCase().includes(search.toLowerCase()) ||
-        item.inspection_id.toLowerCase().includes(search.toLowerCase());
+    const term = search.trim().toLowerCase();
+    const items = data?.inspections ?? [];
 
-      const matchesDecision =
-        decision === "ALL" || item.decision === decision;
+    if (!term) return items;
 
-      return matchesSearch && matchesDecision;
-    });
-  }, [data, search, decision]);
-
-  if (isLoading) return <p>Loading results...</p>;
+    return items.filter(
+      (item) =>
+        item.board_id.toLowerCase().includes(term) ||
+        item.inspection_id.toLowerCase().includes(term)
+    );
+  }, [data, search]);
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold">Inspection Results</h1>
-        <p className="text-sm text-muted-foreground">
-          View and filter PCB inspection results.
-        </p>
-      </div>
+      <PageHeader
+        title="Inspection Results"
+        description="View and filter PCB inspection results."
+      />
 
       <Card>
         <CardHeader>
@@ -48,26 +48,35 @@ export default function ResultsPage() {
         </CardHeader>
 
         <CardContent className="space-y-5">
-          <div className="flex flex-wrap gap-3">
+          <div className="flex flex-col gap-3 sm:flex-row sm:flex-wrap sm:items-center">
             <Input
               placeholder="Search PCB or inspection ID..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              className="max-w-sm"
+              className="h-10 w-full sm:h-8 sm:max-w-sm"
             />
 
-            {["ALL", "PASS", "FAIL", "REVIEW"].map((value) => (
-              <Button
-                key={value}
-                variant={decision === value ? "default" : "outline"}
-                onClick={() => setDecision(value)}
-              >
-                {value}
-              </Button>
-            ))}
+            <div className="grid grid-cols-4 gap-2 sm:flex">
+              {DECISION_FILTERS.map((value) => (
+                <Button
+                  key={value}
+                  variant={decision === value ? "default" : "outline"}
+                  onClick={() => setDecision(value)}
+                  className="h-10 sm:h-8"
+                >
+                  {value}
+                </Button>
+              ))}
+            </div>
           </div>
 
-          <InspectionTable inspections={filtered} />
+          {isLoading ? (
+            <Loading label="Loading results..." />
+          ) : isError ? (
+            <ErrorState error={error} onRetry={() => refetch()} />
+          ) : (
+            <InspectionTable inspections={filtered} />
+          )}
         </CardContent>
       </Card>
     </div>

@@ -1,0 +1,92 @@
+{
+  "inspection_id": "INS-001",
+  "board_id": "PCB-001",
+  "status": "done",
+  "regions_received": 4,
+  "total_regions": 4,
+  "decision": "FAIL",
+  "defects": [
+    {
+      "class": "open",
+      "bbox": [
+        120,
+        240,
+        180,
+        300
+      ],
+      "confidence": 0.92,
+      "source": "AI",
+      "region_no": 1
+    },
+    {
+      "class": "short",
+      "bbox": [
+        300,
+        420,
+        360,
+        480
+      ],
+      "confidence": 0.85,
+      "source": "CV",
+      "region_no": 3
+    }
+  ],
+  "timings": {
+    "upload_ms": 480,
+    "cv_inspection_ms": 250,
+    "ai_inspection_ms": 450,
+    "total_inspection_ms": 700
+  },
+  "model_version": "v1",
+  "annotated_images": [
+    "inspections/INS-001/annotated/region_1.jpg",
+    "inspections/INS-001/annotated/region_2.jpg",
+    "inspections/INS-001/annotated/region_3.jpg",
+    "inspections/INS-001/annotated/region_4.jpg"
+  ],
+  "created_at": "2026-12-04T10:30:00Z",
+  "annotated_image_urls": [
+    "/files/inspections/INS-001/annotated/region_1.jpg",
+    "/files/inspections/INS-001/annotated/region_2.jpg",
+    "/files/inspections/INS-001/annotated/region_3.jpg",
+    "/files/inspections/INS-001/annotated/region_4.jpg"
+  ],
+  "regions": [
+    {
+      "region_no": 1,
+      "scan_x_mm": 0,
+      "overlap": 0.2,
+      "s3_key": "inspections/INS-001/region_1.jpg",
+      "image_url": "/files/inspections/INS-001/region_1.jpg",
+      "uploaded_at": "2026-12-04T10:30:01Z"
+    },
+    {
+      "region_no": 2,
+      "scan_x_mm": 13.25,
+      "overlap": 0.2,
+      "s3_key": "inspections/INS-001/region_2.jpg",
+      "image_url": "/files/inspections/INS-001/region_2.jpg",
+      "uploaded_at": "2026-12-04T10:30:02Z"
+    },
+    {
+      "region_no": 3,
+      "scan_x_mm": 26.5,
+      "overlap": 0.2,
+      "s3_key": "inspections/INS-001/region_3.jpg",
+      "image_url": "/files/inspections/INS-001/region_3.jpg",
+      "uploaded_at": "2026-12-04T10:30:03Z"
+    },
+    {
+      "region_no": 4,
+      "scan_x_mm": 39.75,
+      "overlap": 0.2,
+      "s3_key": "inspections/INS-001/region_4.jpg",
+      "image_url": "/files/inspections/INS-001/region_4.jpg",
+      "uploaded_at": "2026-12-04T10:30:04Z"
+    }
+  ],
+  "error": null,
+  "sorted_tray": "FAIL",
+  "completed_at": "2026-12-04T10:30:30Z",
+  "sorted_at": "2026-12-04T10:31:00Z"
+}

@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { QueryProvider } from "@/lib/query-provider";
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -9,6 +9,12 @@ export const metadata: Metadata = {
   description: "Intelligent PCB optical inspection platform",
 };
 
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  themeColor: "#ffffff",
+};
+
 export default function RootLayout({
   children,
 }: Readonly<{
@@ -16,13 +22,15 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en">
-      <body className="bg-slate-50 text-slate-900 antialiased">
+      <body className="antialiased">
         <QueryProvider>
           <Sidebar />
 
           <div className="min-h-screen md:pl-64">
             <Header />
-            <main className="p-5 md:p-8">{children}</main>
+            <main className="mx-auto w-full max-w-7xl p-4 sm:p-5 md:p-8">
+              {children}
+            </main>
           </div>
         </QueryProvider>
       </body>

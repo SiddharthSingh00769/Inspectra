@@ -1,4 +1,8 @@
+// Types mirror contracts/api.md. Keep them in sync with the backend.
+
 export type Decision = "PASS" | "FAIL" | "REVIEW";
+
+export type InspectionStatus = "receiving" | "inspecting" | "done" | "error";
 
 export type DefectClass =
   | "open"
@@ -8,43 +12,91 @@ export type DefectClass =
   | "spurious_copper"
   | "pin_hole";
 
+export const DEFECT_CLASSES: DefectClass[] = [
+  "open",
+  "short",
+  "mousebite",
+  "spur",
+  "spurious_copper",
+  "pin_hole",
+];
+
 export interface Defect {
-  defect_id: string;
   class: DefectClass;
+  bbox: [number, number, number, number];
   confidence: number;
   source: "CV" | "AI";
   region_no: number;
-  bbox: [number, number, number, number];
 }
 
 export interface RegionImage {
   region_no: number;
-  image_url: string;
   scan_x_mm: number;
   overlap: number;
+  s3_key: string;
+  image_url: string;
+  uploaded_at: string;
 }
 
-export interface Inspection {
+/** All values in milliseconds. Empty until the inspection is done. */
+export interface Timings {
+  upload_ms?: number;
+  cv_inspection_ms?: number;
+  ai_inspection_ms?: number;
+  total_inspection_ms?: number;
+}
+
+/** GET /inspections/{id} */
+export interface InspectionDetail {
   inspection_id: string;
   board_id: string;
-  created_at: string;
-  decision: Decision;
-  status: "receiving" | "inspecting" | "done";
+  status: InspectionStatus;
+  regions_received: number;
+  total_regions: number;
+  decision: Decision | null;
   defects: Defect[];
+  timings: Timings;
+  model_version: string | null;
+  annotated_images: string[];
+  annotated_image_urls: string[];
   regions: RegionImage[];
-  timings: {
-    upload_ms: number;
-    cv_ms: number;
-    ai_ms: number;
-    total_ms: number;
-  };
-  model_version: string;
+  error: string | null;
+  sorted_tray: "PASS" | "FAIL" | null;
+  created_at: string;
+  completed_at: string | null;
+  sorted_at: string | null;
 }
 
+/** One row of GET /inspections */
+export interface InspectionSummary {
+  inspection_id: string;
+  board_id: string;
+  decision: Decision | null;
+  status: InspectionStatus;
+  defect_count: number;
+  model_version: string | null;
+  created_at: string;
+}
+
+export interface InspectionHistory {
+  inspections: InspectionSummary[];
+  total: number;
+}
+
+export interface InspectionFilters {
+  board_id?: string;
+  decision?: Decision;
+  from?: string;
+  to?: string;
+}
+
+/** GET /stats */
 export interface DashboardStats {
-  total_inspected: number;
+  total_inspections: number;
   pass_count: number;
   fail_count: number;
   review_count: number;
-  machine_status: "ONLINE" | "OFFLINE";
+  defects_by_class: Record<DefectClass, number>;
+  defects_by_region: Record<string, number>;
+  average_inspection_time_ms: number;
 }

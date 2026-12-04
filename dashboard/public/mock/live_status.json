@@ -1,9 +1,0 @@
-{
-  "board_id": "PCB-001",
-  "current_stage": "SCANNING",
-  "current_region": 2,
-  "total_regions": 4,
-  "conveyor_status": "RUNNING",
-  "machine_status": "ONLINE",
-  "last_decision": "PASS"
-}

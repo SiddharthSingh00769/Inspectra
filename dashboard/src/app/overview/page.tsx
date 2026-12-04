@@ -1,87 +1,88 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
-  CheckCircle,
   AlertTriangle,
+  CheckCircle,
   ClipboardCheck,
+  Timer,
 } from "lucide-react";
 
-import { getDashboardStats, getInspections } from "@/lib/api";
+import { useDashboardStats, useHealth, useInspections } from "@/hooks/use-inspection";
 import { KpiCard } from "@/components/dashboard/KpiCard";
-import { InspectionTable } from "@/components/inspections/InspectionTable";
 import { MachineStatus } from "@/components/dashboard/MachineStatus";
+import { ErrorState, Loading, PageHeader } from "@/components/dashboard/QueryState";
+import { InspectionTable } from "@/components/inspections/InspectionTable";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export default function OverviewPage() {
-  const { data: stats, isLoading: statsLoading } = useQuery({
-    queryKey: ["dashboard-stats"],
-    queryFn: getDashboardStats,
-  });
-
-  const { data: inspections = [], isLoading } = useQuery({
-    queryKey: ["inspections"],
-    queryFn: getInspections,
-  });
-
-  if (statsLoading || isLoading) {
-    return <p>Loading dashboard...</p>;
-  }
-
-  if (!stats) {
-    return <p>Unable to load dashboard statistics.</p>;
-  }
+  const stats = useDashboardStats();
+  const inspections = useInspections();
+  const health = useHealth();
 
   return (
-    <div className="space-y-8">
-      <div>
-        <h1 className="text-2xl font-bold">Overview Dashboard</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Monitor PCB inspection performance and machine status.
-        </p>
-      </div>
+    <div className="space-y-6 sm:space-y-8">
+      <PageHeader
+        title="Overview Dashboard"
+        description="Monitor PCB inspection performance and machine status."
+      />
 
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          title="Total Inspected"
-          value={stats.total_inspected}
-          icon={ClipboardCheck}
-          description="Total boards inspected"
-          iconColor="text-blue-600"
-        />
-
-        <KpiCard
-          title="PASS"
-          value={stats.pass_count}
-          icon={CheckCircle}
-          description="Boards passed"
-          iconColor="text-green-600"
-        />
-
-        <KpiCard
-          title="FAIL"
-          value={stats.fail_count}
-          icon={AlertTriangle}
-          description="Boards rejected"
-          iconColor="text-red-600"
-        />
-
-        <KpiCard
-          title="REVIEW"
-          value={stats.review_count}
-          icon={Activity}
-          description="Boards requiring review"
-          iconColor="text-amber-600"
-        />
-      </div>
+      {stats.isLoading ? (
+        <Loading label="Loading statistics..." />
+      ) : stats.isError ? (
+        <ErrorState error={stats.error} onRetry={() => stats.refetch()} />
+      ) : stats.data ? (
+        <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5">
+          <KpiCard
+            title="Total Inspected"
+            value={stats.data.total_inspections}
+            icon={ClipboardCheck}
+            description="Completed inspections"
+            iconColor="text-blue-600"
+          />
+          <KpiCard
+            title="PASS"
+            value={stats.data.pass_count}
+            icon={CheckCircle}
+            description="Boards passed"
+            iconColor="text-green-600"
+          />
+          <KpiCard
+            title="FAIL"
+            value={stats.data.fail_count}
+            icon={AlertTriangle}
+            description="Boards rejected"
+            iconColor="text-red-600"
+          />
+          <KpiCard
+            title="REVIEW"
+            value={stats.data.review_count}
+            icon={Activity}
+            description="Boards requiring review"
+            iconColor="text-amber-600"
+          />
+          <div className="col-span-2 xl:col-span-1">
+            <KpiCard
+              title="Avg. Time (ms)"
+              value={stats.data.average_inspection_time_ms}
+              icon={Timer}
+              description="Per inspection"
+              iconColor="text-slate-600"
+            />
+          </div>
+        </div>
+      ) : null}
 
       <Card>
         <CardHeader>
           <CardTitle>Machine Status</CardTitle>
         </CardHeader>
         <CardContent>
-          <MachineStatus status={stats.machine_status} />
+          {health.isLoading ? (
+            <Loading label="Checking backend..." />
+          ) : (
+            <MachineStatus status={health.data ? "ONLINE" : "OFFLINE"} />
+          )}
         </CardContent>
       </Card>
 
@@ -90,7 +91,18 @@ export default function OverviewPage() {
           <CardTitle>Recent Inspections</CardTitle>
         </CardHeader>
         <CardContent>
-          <InspectionTable inspections={inspections.slice(0, 5)} />
+          {inspections.isLoading ? (
+            <Loading label="Loading inspections..." />
+          ) : inspections.isError ? (
+            <ErrorState
+              error={inspections.error}
+              onRetry={() => inspections.refetch()}
+            />
+          ) : (
+            <InspectionTable
+              inspections={inspections.data?.inspections.slice(0, 5) ?? []}
+            />
+          )}
         </CardContent>
       </Card>
     </div>

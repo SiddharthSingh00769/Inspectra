@@ -1,0 +1,21 @@
+{
+  "total_inspections": 3,
+  "pass_count": 1,
+  "fail_count": 1,
+  "review_count": 1,
+  "defects_by_class": {
+    "open": 1,
+    "short": 1,
+    "mousebite": 0,
+    "spur": 0,
+    "spurious_copper": 0,
+    "pin_hole": 0
+  },
+  "defects_by_region": {
+    "1": 1,
+    "2": 0,
+    "3": 1,
+    "4": 0
+  },
+  "average_inspection_time_ms": 700
+}
