@@ -17,7 +17,17 @@ function RegionTile({
 
   return (
     <div className="rounded-lg border p-3">
-      <p className="mb-3 text-sm font-medium">Region {regionNumber}</p>
+      <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+        <p className="text-sm font-medium">Region {regionNumber}</p>
+        {region && (
+          <p className="text-xs text-muted-foreground">
+            x = {region.scan_x_mm.toFixed(2)} mm
+            {Math.abs(region.scan_x_mm - region.planned_x_mm) >= 0.01 &&
+              ` (planned ${region.planned_x_mm.toFixed(2)})`}{" "}
+            · {region.width_px}×{region.height_px} px
+          </p>
+        )}
+      </div>
 
       {region?.image_url && !failed ? (
         <div className="relative aspect-video w-full overflow-hidden rounded-md border bg-muted">

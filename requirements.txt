@@ -10,6 +10,11 @@ PyYAML==6.0.3
 # (get_logger signature change) - keep this pin.
 opentelemetry-api==1.45.0
 
-# Testing
+# Inspection (M3): image normalisation, alignment, reference builder.
+# The backend itself does not import these.
+opencv-python==5.1.0.95
+numpy==2.4.6
+
+# Testing (httpx is also used by reference_builder --api)
 pytest
 httpx

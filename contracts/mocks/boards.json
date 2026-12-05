@@ -5,28 +5,218 @@
       "board_name": "Test PCB",
       "width_mm": 53,
       "height_mm": 27,
+      "total_regions": 5,
       "reference_regions": [
-        "references/PCB-001/region_1.jpg",
-        "references/PCB-001/region_2.jpg",
-        "references/PCB-001/region_3.jpg",
-        "references/PCB-001/region_4.jpg"
+        "references/PCB-001/region_1.png",
+        "references/PCB-001/region_2.png",
+        "references/PCB-001/region_3.png",
+        "references/PCB-001/region_4.png",
+        "references/PCB-001/region_5.png"
       ],
       "status": "registered",
-      "created_at": "2026-12-04T10:00:00Z"
+      "created_at": "2026-12-04T10:00:00Z",
+      "scan_plan": {
+        "board_width_mm": 53,
+        "board_height_mm": 27,
+        "total_regions": 5,
+        "step_mm": 8.95,
+        "overlap": 0.4797,
+        "camera": {
+          "resolution_px": [
+            800,
+            1280
+          ],
+          "mm_per_px": 0.0215,
+          "native_px_per_mm": 46.512,
+          "fov_width_mm": 17.2,
+          "fov_height_mm": 27.52,
+          "min_overlap": 0.2,
+          "x_travel_mm": 300.0,
+          "canonical_px_per_mm": 40.0,
+          "min_px_per_mm": 20.0,
+          "max_position_error_mm": 3.0
+        },
+        "regions": [
+          {
+            "region_no": 1,
+            "x_mm": 0.0,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.0,
+            "min_width_px": 344,
+            "min_height_px": 540,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1080
+          },
+          {
+            "region_no": 2,
+            "x_mm": 8.95,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.4797,
+            "min_width_px": 344,
+            "min_height_px": 540,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1080
+          },
+          {
+            "region_no": 3,
+            "x_mm": 17.9,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.4797,
+            "min_width_px": 344,
+            "min_height_px": 540,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1080
+          },
+          {
+            "region_no": 4,
+            "x_mm": 26.85,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.4797,
+            "min_width_px": 344,
+            "min_height_px": 540,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1080
+          },
+          {
+            "region_no": 5,
+            "x_mm": 35.8,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.4797,
+            "min_width_px": 344,
+            "min_height_px": 540,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1080
+          }
+        ]
+      }
     },
     {
       "board_id": "PCB-002",
       "board_name": "Power Supply PCB",
-      "width_mm": 53,
-      "height_mm": 27,
+      "width_mm": 100,
+      "height_mm": 25,
+      "total_regions": 9,
       "reference_regions": [
-        "references/PCB-002/region_1.jpg",
-        "references/PCB-002/region_2.jpg",
-        "references/PCB-002/region_3.jpg",
-        "references/PCB-002/region_4.jpg"
+        "references/PCB-002/region_1.png",
+        "references/PCB-002/region_2.png",
+        "references/PCB-002/region_3.png"
       ],
       "status": "registered",
-      "created_at": "2026-12-04T10:15:00Z"
+      "created_at": "2026-12-04T10:15:00Z",
+      "scan_plan": {
+        "board_width_mm": 100,
+        "board_height_mm": 25,
+        "total_regions": 9,
+        "step_mm": 10.35,
+        "overlap": 0.3983,
+        "camera": {
+          "resolution_px": [
+            800,
+            1280
+          ],
+          "mm_per_px": 0.0215,
+          "native_px_per_mm": 46.512,
+          "fov_width_mm": 17.2,
+          "fov_height_mm": 27.52,
+          "min_overlap": 0.2,
+          "x_travel_mm": 300.0,
+          "canonical_px_per_mm": 40.0,
+          "min_px_per_mm": 20.0,
+          "max_position_error_mm": 3.0
+        },
+        "regions": [
+          {
+            "region_no": 1,
+            "x_mm": 0.0,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.0,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 2,
+            "x_mm": 10.35,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 3,
+            "x_mm": 20.7,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 4,
+            "x_mm": 31.05,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 5,
+            "x_mm": 41.4,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 6,
+            "x_mm": 51.75,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 7,
+            "x_mm": 62.1,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 8,
+            "x_mm": 72.45,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          },
+          {
+            "region_no": 9,
+            "x_mm": 82.8,
+            "width_mm": 17.2,
+            "overlap_with_previous": 0.3983,
+            "min_width_px": 344,
+            "min_height_px": 500,
+            "canonical_width_px": 688,
+            "canonical_height_px": 1000
+          }
+        ]
+      }
     }
   ],
   "total": 2

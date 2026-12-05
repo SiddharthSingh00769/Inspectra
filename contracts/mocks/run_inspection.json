@@ -3,6 +3,6 @@
   "board_id": "PCB-001",
   "status": "inspecting",
   "message": "Inspection started",
-  "regions_received": 4,
-  "total_regions": 4
+  "regions_received": 5,
+  "total_regions": 5
 }

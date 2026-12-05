@@ -1,5 +1,7 @@
 // Types mirror contracts/api.md. Keep them in sync with the backend.
 
+import type { RegionGeometry, ScanPlan } from "./board";
+
 export type Decision = "PASS" | "FAIL" | "REVIEW";
 
 export type InspectionStatus = "receiving" | "inspecting" | "done" | "error";
@@ -23,16 +25,16 @@ export const DEFECT_CLASSES: DefectClass[] = [
 
 export interface Defect {
   class: DefectClass;
+  /** [x1, y1, x2, y2] in pixels of the region image. */
   bbox: [number, number, number, number];
+  /** The same box on the board, in mm (added by the backend). */
+  bbox_mm?: [number, number, number, number];
   confidence: number;
   source: "CV" | "AI";
   region_no: number;
 }
 
-export interface RegionImage {
-  region_no: number;
-  scan_x_mm: number;
-  overlap: number;
+export interface RegionImage extends RegionGeometry {
   s3_key: string;
   image_url: string;
   uploaded_at: string;
@@ -60,6 +62,7 @@ export interface InspectionDetail {
   annotated_images: string[];
   annotated_image_urls: string[];
   regions: RegionImage[];
+  scan_plan: ScanPlan;
   error: string | null;
   sorted_tray: "PASS" | "FAIL" | null;
   created_at: string;

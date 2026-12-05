@@ -15,8 +15,11 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 import logging
+import math
 import os
 import random
+import struct
+import sys
 import threading
 import time as time_module
 
@@ -31,6 +34,21 @@ logger = logging.getLogger("inspectra")
 # ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+# The shared scan planner lives in inspection/ at the project root.
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from inspection.scan_plan import (  # noqa: E402
+    CameraConfig,
+    ScanPlan,
+    ScanPlanError,
+    actual_overlap,
+    image_px_per_mm,
+    merge_overlapping_defects,
+    plan_scan,
+    region_bbox_to_board_mm
+)
 
 CONFIG_PATH = Path(
     os.environ.get(
@@ -52,11 +70,9 @@ def load_config(path: Path) -> dict:
 
 CONFIG = load_config(CONFIG_PATH)
 
-TOTAL_REGIONS = int(
-    CONFIG.get("camera", {}).get("total_regions", 4)
-)
-
-REGION_NUMBERS = list(range(1, TOTAL_REGIONS + 1))
+# Camera calibration. The number of regions is NOT global: each board
+# gets its own scan plan from its size (see inspection/scan_plan.py).
+CAMERA = CameraConfig.from_config(CONFIG)
 
 MAX_FILE_SIZE = int(
     CONFIG.get("upload", {}).get("max_file_size_mb", 15)
@@ -257,21 +273,191 @@ def detect_image_extensions(contents: bytes) -> set:
     return set()
 
 
-def validate_region_fields(region_no: int, overlap: float):
+def image_dimensions(contents: bytes) -> Optional[tuple]:
+    """
+    Reads (width, height) in pixels from a PNG, JPEG or WEBP header
+    without decoding the image. Returns None if it cannot be read.
+    """
 
-    if region_no not in REGION_NUMBERS:
+    try:
+
+        # PNG: width and height follow the IHDR chunk header.
+        if contents.startswith(b"\x89PNG\r\n\x1a\n") and contents[12:16] == b"IHDR":
+            return struct.unpack(">II", contents[16:24])
+
+        # JPEG: walk the markers until a start-of-frame segment.
+        if contents.startswith(b"\xff\xd8"):
+
+            index = 2
+
+            while index + 9 < len(contents):
+
+                if contents[index] != 0xFF:
+                    index += 1
+                    continue
+
+                marker = contents[index + 1]
+
+                if marker == 0xFF:
+                    index += 1
+                    continue
+
+                if marker in (0x01, 0xD8) or 0xD0 <= marker <= 0xD7:
+                    index += 2
+                    continue
+
+                (length,) = struct.unpack(">H", contents[index + 2:index + 4])
+
+                if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                    height, width = struct.unpack(
+                        ">HH", contents[index + 5:index + 9]
+                    )
+                    return width, height
+
+                index += 2 + length
+
+            return None
+
+        # WEBP: lossy (VP8), lossless (VP8L) or extended (VP8X).
+        if contents[:4] == b"RIFF" and contents[8:12] == b"WEBP":
+
+            chunk = contents[12:16]
+
+            if chunk == b"VP8 ":
+                width, height = struct.unpack("<HH", contents[26:30])
+                return width & 0x3FFF, height & 0x3FFF
+
+            if chunk == b"VP8L":
+                bits = int.from_bytes(contents[21:25], "little")
+                return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+
+            if chunk == b"VP8X":
+                width = int.from_bytes(contents[24:27], "little") + 1
+                height = int.from_bytes(contents[27:30], "little") + 1
+                return width, height
+
+    except struct.error:
+        return None
+
+    return None
+
+
+def board_plan(board: dict) -> ScanPlan:
+    """The scan plan stored with a registered board."""
+
+    return board["plan"]
+
+
+def check_neighbour_overlap(
+    plan: ScanPlan,
+    region_no: int,
+    scan_x_mm: float,
+    uploaded: dict
+) -> None:
+    """
+    Neighbouring frames must overlap by at least camera.min_overlap at
+    their ACTUAL positions, or the region images cannot be stitched.
+    uploaded maps region_no -> stored region record (with scan_x_mm).
+    """
+
+    width = plan.region(region_no).width_mm
+
+    pairs = []
+
+    if region_no - 1 in uploaded:
+        pairs.append((region_no - 1, uploaded[region_no - 1]["scan_x_mm"], scan_x_mm))
+
+    if region_no + 1 in uploaded:
+        pairs.append((region_no + 1, scan_x_mm, uploaded[region_no + 1]["scan_x_mm"]))
+
+    for neighbour, left_x, right_x in pairs:
+
+        overlap = actual_overlap(left_x, right_x, width)
+
+        if overlap < CAMERA.min_overlap - 1e-6:
+
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Region {region_no} at {scan_x_mm:g} mm overlaps region "
+                    f"{neighbour} by only {overlap:.0%} (minimum "
+                    f"{CAMERA.min_overlap:.0%}, needed for stitching). "
+                    f"Retake the image closer to {plan.region(region_no).x_mm:g} mm."
+                )
+            )
+
+
+def validate_region_upload(
+    plan: ScanPlan,
+    region_no: int,
+    scan_x_mm: Optional[float],
+    contents: bytes,
+    uploaded: Optional[dict] = None
+) -> dict:
+    """
+    Checks a region image against the board's scan plan and returns
+    its geometry: planned and actual camera position, image size and
+    resolution. Raises a 4xx error when it does not fit the plan, or
+    when it would not overlap an already uploaded neighbour enough.
+    """
+
+    try:
+        region = plan.region(region_no)
+    except ScanPlanError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if scan_x_mm is None:
+        scan_x_mm = region.x_mm
+
+    if not math.isfinite(scan_x_mm):
+        raise HTTPException(status_code=400, detail="scan_x_mm must be a number")
+
+    position_error = abs(scan_x_mm - region.x_mm)
+
+    if position_error > CAMERA.max_position_error_mm:
 
         raise HTTPException(
             status_code=400,
-            detail=f"Region number must be between 1 and {TOTAL_REGIONS}"
+            detail=(
+                f"Region {region_no} was taken at {scan_x_mm:g} mm but is "
+                f"planned at {region.x_mm:g} mm (more than "
+                f"{CAMERA.max_position_error_mm:g} mm apart)"
+            )
         )
 
-    if overlap < 0 or overlap >= 1:
+    check_neighbour_overlap(plan, region_no, scan_x_mm, uploaded or {})
+
+    dimensions = image_dimensions(contents)
+
+    if dimensions is None:
 
         raise HTTPException(
             status_code=400,
-            detail="Overlap must be between 0 and 1"
+            detail="Could not read the image size"
         )
+
+    width_px, height_px = dimensions
+
+    if width_px < region.min_width_px or height_px < region.min_height_px:
+
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Image is {width_px}x{height_px} px; region {region_no} "
+                f"needs at least {region.min_width_px}x{region.min_height_px} px "
+                f"({CAMERA.min_px_per_mm:g} px/mm over "
+                f"{region.width_mm:g} x {plan.board_height_mm:g} mm)"
+            )
+        )
+
+    return {
+        "region_no": region_no,
+        "planned_x_mm": region.x_mm,
+        "scan_x_mm": round(scan_x_mm, 3),
+        "width_px": width_px,
+        "height_px": height_px,
+        "px_per_mm": round(image_px_per_mm(width_px, region), 3)
+    }
 
 
 async def read_and_validate_image(file: UploadFile) -> tuple:
@@ -337,6 +523,7 @@ def save_region_file(
     return image_name
 
 
+
 # ============================================================
 # 6. PYDANTIC MODELS
 # ============================================================
@@ -357,7 +544,8 @@ class BoardCreate(BaseModel):
     height_mm: float = Field(gt=0)
 
     # Storage keys of the golden-reference images. Either empty
-    # (upload later via POST /boards/{id}/references) or one per region.
+    # (upload later via POST /boards/{id}/references) or one per
+    # region of the board's scan plan.
     reference_regions: list[str] = Field(
         default_factory=list
     )
@@ -378,14 +566,25 @@ class Defect(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     defect_class: DefectClass = Field(alias="class")
+
+    # [x1, y1, x2, y2] in pixels of the region image.
     bbox: list[float] = Field(min_length=4, max_length=4)
+
     confidence: float = Field(ge=0, le=1)
     source: Literal["AI", "CV"]
-    region_no: int
+    region_no: int = Field(ge=1)
+
+
+def scan_plan_or_422(width_mm: float, height_mm: float) -> ScanPlan:
+
+    try:
+        return plan_scan(width_mm, height_mm, CAMERA)
+    except ScanPlanError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 # ============================================================
-# 7. HOME AND HEALTH ENDPOINTS
+# 7. HOME, HEALTH AND CAMERA ENDPOINTS
 # ============================================================
 
 @app.get("/")
@@ -407,6 +606,23 @@ def health():
     }
 
 
+@app.get("/camera")
+def get_camera():
+    """Camera calibration from config/machine.yaml."""
+
+    return CAMERA.to_dict()
+
+
+@app.get("/scan-plan")
+def preview_scan_plan(
+    width_mm: float = Query(gt=0),
+    height_mm: float = Query(gt=0)
+):
+    """Scan plan a board of this size would get, without registering it."""
+
+    return scan_plan_or_422(width_mm, height_mm).to_dict()
+
+
 # ============================================================
 # 8. REGISTER A NEW PCB
 # POST /boards
@@ -415,11 +631,19 @@ def health():
 @app.post("/boards", status_code=201)
 def create_board(board: BoardCreate):
 
-    if board.reference_regions and len(board.reference_regions) != TOTAL_REGIONS:
+    plan = scan_plan_or_422(board.width_mm, board.height_mm)
+
+    if (
+        board.reference_regions
+        and len(board.reference_regions) != plan.total_regions
+    ):
 
         raise HTTPException(
             status_code=400,
-            detail=f"reference_regions must contain {TOTAL_REGIONS} entries"
+            detail=(
+                f"reference_regions must contain {plan.total_regions} "
+                f"entries (one per region of the scan plan)"
+            )
         )
 
     with STATE_LOCK:
@@ -436,6 +660,7 @@ def create_board(board: BoardCreate):
             "board_name": board.board_name,
             "width_mm": board.width_mm,
             "height_mm": board.height_mm,
+            "plan": plan,
             "reference_regions": board.reference_regions,
             "references": {},
             "status": "registered",
@@ -445,25 +670,31 @@ def create_board(board: BoardCreate):
     return {
         "message": "Board registered successfully",
         "board_id": board.board_id,
-        "status": "registered"
+        "status": "registered",
+        "total_regions": plan.total_regions,
+        "scan_plan": plan.to_dict()
     }
 
 
 # ============================================================
-# 9. GET ALL REGISTERED PCBS
-# GET /boards
+# 9. GET REGISTERED PCBS
+# GET /boards, GET /boards/{id}, GET /boards/{id}/scan-plan
 # ============================================================
 
 def board_response(board: dict) -> dict:
+
+    plan = board_plan(board)
 
     return {
         "board_id": board["board_id"],
         "board_name": board["board_name"],
         "width_mm": board["width_mm"],
         "height_mm": board["height_mm"],
+        "total_regions": plan.total_regions,
         "reference_regions": board["reference_regions"],
         "status": board["status"],
-        "created_at": board["created_at"]
+        "created_at": board["created_at"],
+        "scan_plan": plan.to_dict()
     }
 
 
@@ -471,9 +702,21 @@ def board_response(board: dict) -> dict:
 def get_boards():
 
     return {
-        "boards": [board_response(board) for board in boards.values()],
+        "boards": [board_response(board) for board in list(boards.values())],
         "total": len(boards)
     }
+
+
+@app.get("/boards/{board_id}")
+def get_board(board_id: str):
+
+    return board_response(get_board_or_404(board_id))
+
+
+@app.get("/boards/{board_id}/scan-plan")
+def get_board_scan_plan(board_id: str):
+
+    return board_plan(get_board_or_404(board_id)).to_dict()
 
 
 # ============================================================
@@ -488,9 +731,8 @@ async def upload_reference(
 
     region_no: int = Form(...),
 
-    scan_x_mm: float = Form(...),
-
-    overlap: float = Form(...),
+    # Camera position the image was taken at; defaults to the plan.
+    scan_x_mm: Optional[float] = Form(default=None),
 
     file: UploadFile = File(...)
 
@@ -498,9 +740,12 @@ async def upload_reference(
 
     board = get_board_or_404(board_id)
 
-    validate_region_fields(region_no, overlap)
-
     contents, extension = await read_and_validate_image(file)
+
+    geometry = validate_region_upload(
+        board_plan(board), region_no, scan_x_mm, contents,
+        uploaded=dict(board["references"])
+    )
 
     image_name = save_region_file(
         STORAGE_ROOT / "references" / board_id,
@@ -513,10 +758,8 @@ async def upload_reference(
 
     reference = {
         "board_id": board_id,
-        "region_no": region_no,
-        "s3_key": storage_key,
-        "scan_x_mm": scan_x_mm,
-        "overlap": overlap
+        **geometry,
+        "s3_key": storage_key
     }
 
     with STATE_LOCK:
@@ -543,7 +786,9 @@ async def upload_reference(
 @app.post("/inspections", status_code=201)
 def create_inspection(request: InspectionCreate):
 
-    get_board_or_404(request.board_id)
+    board = get_board_or_404(request.board_id)
+
+    plan = board_plan(board)
 
     inspection_id = generate_inspection_id()
 
@@ -552,7 +797,10 @@ def create_inspection(request: InspectionCreate):
         "board_id": request.board_id,
         "status": "receiving",
         "regions_received": 0,
-        "total_regions": TOTAL_REGIONS,
+        # The plan is copied so the inspection keeps it even if the
+        # camera calibration changes later.
+        "plan": plan,
+        "total_regions": plan.total_regions,
         "regions": {},
         "decision": None,
         "defects": [],
@@ -574,8 +822,9 @@ def create_inspection(request: InspectionCreate):
         "board_id": request.board_id,
         "status": "receiving",
         "regions_received": 0,
-        "total_regions": TOTAL_REGIONS,
-        "created_at": inspection_data["created_at"]
+        "total_regions": plan.total_regions,
+        "created_at": inspection_data["created_at"],
+        "scan_plan": plan.to_dict()
     }
 
 
@@ -591,9 +840,8 @@ async def upload_region(
 
     region_no: int = Form(...),
 
-    scan_x_mm: float = Form(...),
-
-    overlap: float = Form(...),
+    # Camera position reported by the encoder; defaults to the plan.
+    scan_x_mm: Optional[float] = Form(default=None),
 
     file: UploadFile = File(...)
 
@@ -610,9 +858,12 @@ async def upload_region(
             detail="Inspection is no longer accepting images"
         )
 
-    validate_region_fields(region_no, overlap)
-
     contents, extension = await read_and_validate_image(file)
+
+    geometry = validate_region_upload(
+        inspection["plan"], region_no, scan_x_mm, contents,
+        uploaded=dict(inspection["regions"])
+    )
 
     image_name = save_region_file(
         STORAGE_ROOT / "inspections" / inspection_id,
@@ -627,9 +878,7 @@ async def upload_region(
 
     region_data = {
         "inspection_id": inspection_id,
-        "region_no": region_no,
-        "scan_x_mm": scan_x_mm,
-        "overlap": overlap,
+        **geometry,
         "s3_key": storage_key,
         "upload_ms": upload_ms,
         "uploaded_at": current_time()
@@ -654,13 +903,11 @@ async def upload_region(
 
     return {
         "inspection_id": inspection_id,
-        "region_no": region_no,
-        "scan_x_mm": scan_x_mm,
-        "overlap": overlap,
+        **geometry,
         "s3_key": storage_key,
         "status": "uploaded",
         "regions_received": regions_received,
-        "total_regions": TOTAL_REGIONS
+        "total_regions": inspection["total_regions"]
     }
 
 
@@ -675,8 +922,10 @@ mock_rng = random.Random(MOCK_SEED)
 def mock_cv_inspect(region_images: list, board: dict) -> list:
     """
     TEMPORARY MOCK. Replace with M3 OpenCV comparison of each
-    region image against the board's golden-reference image.
-    Must return a list of Defect dicts with source "CV".
+    region image against the board's golden-reference image
+    (inspection/preprocess.py normalises and aligns them first).
+    Must return a list of Defect dicts with source "CV" and bbox in
+    pixels of the uploaded region image.
     """
 
     return []
@@ -685,7 +934,8 @@ def mock_cv_inspect(region_images: list, board: dict) -> list:
 def mock_ai_inspect(region_images: list) -> dict:
     """
     TEMPORARY MOCK. Replace with M2 YOLO inference.
-    Must return {"defects": [...], "model_version": str}.
+    Must return {"defects": [...], "model_version": str}, bbox in
+    pixels of the uploaded region image.
     """
 
     outcome = MOCK_DECISION or mock_rng.choice(["PASS", "FAIL", "REVIEW"])
@@ -699,7 +949,7 @@ def mock_ai_inspect(region_images: list) -> dict:
             "bbox": [120, 240, 180, 300],
             "confidence": 0.92,
             "source": "AI",
-            "region_no": 1
+            "region_no": region_images[0]["region_no"]
         })
 
     elif outcome == "REVIEW":
@@ -709,7 +959,7 @@ def mock_ai_inspect(region_images: list) -> dict:
             "bbox": [300, 420, 360, 480],
             "confidence": 0.45,
             "source": "AI",
-            "region_no": 2
+            "region_no": region_images[-1]["region_no"]
         })
 
     return {
@@ -733,12 +983,32 @@ def decide(defects: list) -> str:
     return "REVIEW"
 
 
-def validate_defects(defects: list) -> list:
+def locate_defects(defects: list, regions: dict) -> list:
+    """
+    Validates defects, adds each one's position on the board in mm
+    ("bbox_mm") and merges duplicates seen in two overlapping regions.
+    """
 
-    return [
-        Defect.model_validate(defect).model_dump(by_alias=True)
-        for defect in defects
-    ]
+    located = []
+
+    for raw in defects:
+
+        defect = Defect.model_validate(raw).model_dump(by_alias=True)
+
+        region = regions.get(defect["region_no"])
+
+        if region is None:
+            raise ValueError(f"Invalid defect region: {defect['region_no']}")
+
+        defect["bbox_mm"] = region_bbox_to_board_mm(
+            defect["bbox"],
+            region["scan_x_mm"],
+            region["px_per_mm"]
+        )
+
+        located.append(defect)
+
+    return merge_overlapping_defects(located)
 
 
 # ============================================================
@@ -755,7 +1025,7 @@ def process_inspection(inspection_id: str):
 
     region_images = [
         inspection["regions"][region_no]
-        for region_no in REGION_NUMBERS
+        for region_no in inspection["plan"].region_numbers()
     ]
 
     try:
@@ -770,11 +1040,10 @@ def process_inspection(inspection_id: str):
         ai_result = mock_ai_inspect(region_images)
         ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
 
-        defects = validate_defects(cv_defects + ai_result["defects"])
-
-        for defect in defects:
-            if defect["region_no"] not in REGION_NUMBERS:
-                raise ValueError(f"Invalid defect region: {defect['region_no']}")
+        defects = locate_defects(
+            cv_defects + ai_result["defects"],
+            inspection["regions"]
+        )
 
         decision = decide(defects)
 
@@ -817,6 +1086,8 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 
         inspection = get_inspection_or_404(inspection_id)
 
+        total_regions = inspection["total_regions"]
+
         if inspection["status"] == "done":
 
             raise HTTPException(
@@ -831,11 +1102,11 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
                 detail="Inspection is already running"
             )
 
-        if inspection["regions_received"] != TOTAL_REGIONS:
+        if inspection["regions_received"] != total_regions:
 
             raise HTTPException(
                 status_code=400,
-                detail=f"All {TOTAL_REGIONS} camera-region images must be uploaded first"
+                detail=f"All {total_regions} camera-region images must be uploaded first"
             )
 
         # "receiving" or "error" (retry) -> "inspecting"
@@ -850,7 +1121,7 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         "status": "inspecting",
         "message": "Inspection started",
         "regions_received": inspection["regions_received"],
-        "total_regions": TOTAL_REGIONS
+        "total_regions": total_regions
     }
 
 
@@ -867,8 +1138,11 @@ def get_inspection(inspection_id: str):
     regions = [
         {
             "region_no": region["region_no"],
+            "planned_x_mm": region["planned_x_mm"],
             "scan_x_mm": region["scan_x_mm"],
-            "overlap": region["overlap"],
+            "width_px": region["width_px"],
+            "height_px": region["height_px"],
+            "px_per_mm": region["px_per_mm"],
             "s3_key": region["s3_key"],
             "image_url": file_url(region["s3_key"]),
             "uploaded_at": region["uploaded_at"]
@@ -891,6 +1165,7 @@ def get_inspection(inspection_id: str):
             file_url(key) for key in inspection["annotated_images"]
         ],
         "regions": regions,
+        "scan_plan": inspection["plan"].to_dict(),
         "error": inspection["error"],
         "sorted_tray": inspection["sorted_tray"],
         "created_at": inspection["created_at"],
@@ -1049,7 +1324,16 @@ def get_stats():
 
     defects_by_class = {name: 0 for name in DEFECT_CLASSES}
 
-    defects_by_region = {str(number): 0 for number in REGION_NUMBERS}
+    # Boards have different region counts: list regions 1..N for the
+    # largest N among inspected boards.
+    max_regions = max(
+        (item["total_regions"] for item in completed),
+        default=0
+    )
+
+    defects_by_region = {
+        str(number): 0 for number in range(1, max_regions + 1)
+    }
 
     for inspection in completed:
 
@@ -1059,7 +1343,11 @@ def get_stats():
 
             defects_by_class[defect["class"]] += 1
 
-            defects_by_region[str(defect["region_no"])] += 1
+            region_key = str(defect["region_no"])
+
+            defects_by_region[region_key] = (
+                defects_by_region.get(region_key, 0) + 1
+            )
 
     inspection_times = [
         item["timings"]["total_inspection_ms"]

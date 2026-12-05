@@ -4,8 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import Image from "next/image";
 import { CheckCircle2, Loader2, Upload, XCircle } from "lucide-react";
 
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import type { ScanRegion } from "@/types/board";
 
 export const ACCEPTED_EXTENSIONS = [".jpg", ".jpeg", ".png", ".webp"];
 export const MAX_FILE_SIZE = 15 * 1024 * 1024; // matches the backend limit
@@ -16,8 +15,15 @@ export type UploadState =
   | { state: "done" }
   | { state: "error"; message: string };
 
-/** Returns an error message, or null if the file is acceptable. */
-export function validateImage(file: File): string | null {
+/** A chosen reference image and its pixel size. */
+export interface ImageSelection {
+  file: File;
+  width: number;
+  height: number;
+}
+
+/** Returns an error message, or null if the file type and size are fine. */
+export function validateImageFile(file: File): string | null {
   const name = file.name.toLowerCase();
 
   if (!ACCEPTED_EXTENSIONS.some((ext) => name.endsWith(ext))) {
@@ -31,26 +37,46 @@ export function validateImage(file: File): string | null {
   return null;
 }
 
+/** Returns an error message if the image is too small for the region. */
+export function validateImageSize(
+  selection: ImageSelection,
+  region: ScanRegion
+): string | null {
+  if (
+    selection.width < region.min_width_px ||
+    selection.height < region.min_height_px
+  ) {
+    return `Image is ${selection.width}×${selection.height} px; region ${region.region_no} needs at least ${region.min_width_px}×${region.min_height_px} px.`;
+  }
+
+  return null;
+}
+
+async function readImageSize(file: File): Promise<{ width: number; height: number }> {
+  const bitmap = await createImageBitmap(file);
+  const size = { width: bitmap.width, height: bitmap.height };
+  bitmap.close();
+  return size;
+}
+
 interface ReferenceUploadProps {
-  regionNo: number;
-  file: File | null;
-  onFileChange: (file: File | null) => void;
-  scanX: string;
-  onScanXChange: (value: string) => void;
+  region: ScanRegion;
+  selection: ImageSelection | null;
+  onSelect: (selection: ImageSelection | null) => void;
   status: UploadState;
   disabled?: boolean;
 }
 
 export function ReferenceUpload({
-  regionNo,
-  file,
-  onFileChange,
-  scanX,
-  onScanXChange,
+  region,
+  selection,
+  onSelect,
   status,
   disabled = false,
 }: ReferenceUploadProps) {
   const [fileError, setFileError] = useState<string | null>(null);
+
+  const file = selection?.file ?? null;
 
   const previewUrl = useMemo(
     () => (file ? URL.createObjectURL(file) : null),
@@ -63,23 +89,32 @@ export function ReferenceUpload({
     };
   }, [previewUrl]);
 
-  const inputId = `reference-${regionNo}`;
+  // The plan can change after a file was chosen (board size edited).
+  const sizeError = selection ? validateImageSize(selection, region) : null;
+
+  const inputId = `reference-${region.region_no}`;
   const locked = disabled || status.state === "done" || status.state === "uploading";
+  const hasError = status.state === "error" || Boolean(fileError || sizeError);
 
   return (
     <div
       className={`rounded-xl border-2 border-dashed p-3 sm:p-4 ${
         status.state === "done"
           ? "border-green-300 bg-green-50/50"
-          : status.state === "error"
+          : hasError
             ? "border-red-300 bg-red-50/50"
             : ""
       }`}
     >
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <p className="text-sm font-semibold">Region {regionNo}</p>
+      <div className="mb-1 flex items-center justify-between gap-2">
+        <p className="text-sm font-semibold">Region {region.region_no}</p>
         <StatusIcon status={status} />
       </div>
+
+      <p className="mb-3 text-xs text-muted-foreground">
+        Camera at {region.x_mm.toFixed(2)} mm · covers{" "}
+        {region.x_mm.toFixed(1)}–{(region.x_mm + region.width_mm).toFixed(1)} mm
+      </p>
 
       <label
         htmlFor={inputId}
@@ -90,7 +125,7 @@ export function ReferenceUpload({
         {previewUrl ? (
           <Image
             src={previewUrl}
-            alt={`Reference image for region ${regionNo}`}
+            alt={`Reference image for region ${region.region_no}`}
             fill
             unoptimized
             className="object-contain"
@@ -111,44 +146,43 @@ export function ReferenceUpload({
         accept={ACCEPTED_EXTENSIONS.join(",")}
         className="sr-only"
         disabled={locked}
-        onChange={(event) => {
+        onChange={async (event) => {
           const selected = event.target.files?.[0] ?? null;
           event.target.value = ""; // allow re-selecting the same file
 
           if (!selected) return;
 
-          const error = validateImage(selected);
-          setFileError(error);
-          onFileChange(error ? null : selected);
+          const error = validateImageFile(selected);
+
+          if (error) {
+            setFileError(error);
+            onSelect(null);
+            return;
+          }
+
+          try {
+            const size = await readImageSize(selected);
+            setFileError(null);
+            onSelect({ file: selected, ...size });
+          } catch {
+            setFileError("This image could not be read.");
+            onSelect(null);
+          }
         }}
       />
 
       <p className="mt-2 truncate text-xs text-muted-foreground">
-        {file ? file.name : "No file selected"}
+        {selection
+          ? `${selection.file.name} · ${selection.width}×${selection.height} px`
+          : `No file selected · min ${region.min_width_px}×${region.min_height_px} px`}
       </p>
 
-      {fileError && <p className="mt-1 text-xs text-red-600">{fileError}</p>}
+      {(fileError || sizeError) && (
+        <p className="mt-1 text-xs text-red-600">{fileError ?? sizeError}</p>
+      )}
       {status.state === "error" && (
         <p className="mt-1 text-xs break-words text-red-600">{status.message}</p>
       )}
-
-      <div className="mt-3 space-y-1.5">
-        <Label htmlFor={`${inputId}-x`} className="text-xs">
-          Scan position X (mm)
-        </Label>
-        <Input
-          id={`${inputId}-x`}
-          type="number"
-          inputMode="decimal"
-          step="0.01"
-          min="0"
-          required
-          value={scanX}
-          disabled={locked}
-          onChange={(e) => onScanXChange(e.target.value)}
-          className="h-10 sm:h-8"
-        />
-      </div>
     </div>
   );
 }

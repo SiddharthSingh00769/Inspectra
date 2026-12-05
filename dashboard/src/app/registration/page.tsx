@@ -1,15 +1,19 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2 } from "lucide-react";
 
-import { ApiError, TOTAL_REGIONS, createBoard, uploadReference } from "@/lib/api";
-import { useBoards } from "@/hooks/use-inspection";
+import { ApiError, createBoard, uploadReference } from "@/lib/api";
+import { useBoards, useScanPlanPreview } from "@/hooks/use-inspection";
+import type { ScanPlan } from "@/types/board";
 import {
   ReferenceUpload,
+  validateImageSize,
+  type ImageSelection,
   type UploadState,
 } from "@/components/registration/ReferenceUpload";
+import { ScanPlanPreview } from "@/components/registration/ScanPlanPreview";
 import {
   ErrorState,
   Loading,
@@ -24,23 +28,18 @@ import { Label } from "@/components/ui/label";
 /** Same rule as the backend's board_id validation. */
 const BOARD_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
-const REGION_NUMBERS = Array.from({ length: TOTAL_REGIONS }, (_, i) => i + 1);
-
 const idle: UploadState = { state: "idle" };
 
-/**
- * Default camera X positions: regions of equal width that cover the
- * board with the given fractional overlap between neighbours.
- */
-function defaultScanPositions(widthMm: number, overlap: number): string[] {
-  if (!(widthMm > 0) || !(overlap >= 0 && overlap < 1)) {
-    return REGION_NUMBERS.map(() => "");
-  }
+/** Returns value once it has stopped changing for delayMs. */
+function useDebounced<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
 
-  const regionWidth = widthMm / (TOTAL_REGIONS - (TOTAL_REGIONS - 1) * overlap);
-  const step = regionWidth * (1 - overlap);
+  useEffect(() => {
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
 
-  return REGION_NUMBERS.map((_, i) => (i * step).toFixed(2));
+  return debounced;
 }
 
 export default function RegistrationPage() {
@@ -50,28 +49,35 @@ export default function RegistrationPage() {
   const [boardId, setBoardId] = useState("");
   const [width, setWidth] = useState("");
   const [height, setHeight] = useState("");
-  const [overlap, setOverlap] = useState("0.2");
 
-  const [files, setFiles] = useState<(File | null)[]>(REGION_NUMBERS.map(() => null));
-  const [scanOverrides, setScanOverrides] = useState<Record<number, string>>({});
-  const [statuses, setStatuses] = useState<UploadState[]>(REGION_NUMBERS.map(() => idle));
+  // Keyed by region number, since the region count depends on the size.
+  const [selections, setSelections] = useState<Record<number, ImageSelection>>({});
+  const [statuses, setStatuses] = useState<Record<number, UploadState>>({});
 
-  // Set once POST /boards succeeds; board fields are then locked and
-  // submitting again only retries the failed reference uploads.
-  const [registeredId, setRegisteredId] = useState<string | null>(null);
+  // Set once POST /boards succeeds: the board's own plan. Board fields
+  // are then locked and submitting again only retries failed uploads.
+  const [registered, setRegistered] = useState<{ id: string; plan: ScanPlan } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [successId, setSuccessId] = useState<string | null>(null);
 
-  const defaults = defaultScanPositions(Number(width), Number(overlap));
-  const scanPositions = REGION_NUMBERS.map(
-    (_, i) => scanOverrides[i] ?? defaults[i]
-  );
+  const widthMm = useDebounced(Number(width), 300);
+  const heightMm = useDebounced(Number(height), 300);
 
-  const boardLocked = registeredId !== null || submitting;
+  const preview = useScanPlanPreview(widthMm, heightMm);
 
-  function setStatus(index: number, status: UploadState) {
-    setStatuses((current) => current.map((s, i) => (i === index ? status : s)));
+  const sizeEntered = widthMm > 0 && heightMm > 0;
+  const plan: ScanPlan | undefined =
+    registered?.plan ?? (sizeEntered && !preview.isError ? preview.data : undefined);
+
+  const boardLocked = registered !== null || submitting;
+
+  function statusOf(regionNo: number): UploadState {
+    return statuses[regionNo] ?? idle;
+  }
+
+  function setStatus(regionNo: number, status: UploadState) {
+    setStatuses((current) => ({ ...current, [regionNo]: status }));
   }
 
   function resetForm() {
@@ -79,31 +85,42 @@ export default function RegistrationPage() {
     setBoardId("");
     setWidth("");
     setHeight("");
-    setOverlap("0.2");
-    setFiles(REGION_NUMBERS.map(() => null));
-    setScanOverrides({});
-    setStatuses(REGION_NUMBERS.map(() => idle));
-    setRegisteredId(null);
+    setSelections({});
+    setStatuses({});
+    setRegistered(null);
     setFormError(null);
   }
 
-  function validate(): string | null {
-    if (!BOARD_ID_PATTERN.test(boardId)) {
+  function validate(currentPlan: ScanPlan | undefined): string | null {
+    if (!boardName.trim()) {
+      return "Enter a PCB name.";
+    }
+
+    if (!BOARD_ID_PATTERN.test(boardId.trim())) {
       return "PCB ID may only contain letters, digits, - and _ (max 64 characters).";
     }
 
-    const overlapValue = Number(overlap);
-    if (!(overlapValue >= 0 && overlapValue < 1)) {
-      return "Overlap must be at least 0 and less than 1.";
+    if (!(Number(width) > 0 && Number(height) > 0)) {
+      return "Enter the board's width and height in mm.";
     }
 
-    const missing = REGION_NUMBERS.filter((_, i) => !files[i]);
+    if (!currentPlan) {
+      return preview.isError
+        ? "This board cannot be scanned; see the message under the size fields."
+        : "Waiting for the scan plan. Try again in a moment.";
+    }
+
+    const missing = currentPlan.regions
+      .filter((region) => !selections[region.region_no])
+      .map((region) => region.region_no);
+
     if (missing.length > 0) {
       return `Choose a reference image for region ${missing.join(", ")}.`;
     }
 
-    if (scanPositions.some((value) => value === "" || Number(value) < 0)) {
-      return "Every region needs a scan position of 0 mm or more.";
+    for (const region of currentPlan.regions) {
+      const error = validateImageSize(selections[region.region_no], region);
+      if (error) return error;
     }
 
     return null;
@@ -114,7 +131,16 @@ export default function RegistrationPage() {
     setFormError(null);
     setSuccessId(null);
 
-    const error = validate();
+    // Only trust a plan made for exactly the size typed now (not a
+    // debounced or previous one still on screen).
+    const planIsCurrent =
+      registered !== null ||
+      (Number(width) === widthMm &&
+        Number(height) === heightMm &&
+        !preview.isPlaceholderData &&
+        !preview.isFetching);
+
+    const error = validate(planIsCurrent ? plan : undefined);
     if (error) {
       setFormError(error);
       return;
@@ -123,39 +149,47 @@ export default function RegistrationPage() {
     setSubmitting(true);
 
     try {
-      let id = registeredId;
+      let board = registered;
 
-      if (id === null) {
+      if (board === null) {
         const created = await createBoard({
           board_id: boardId.trim(),
           board_name: boardName.trim(),
           width_mm: Number(width),
           height_mm: Number(height),
         });
-        id = created.board_id;
-        setRegisteredId(id);
+        board = { id: created.board_id, plan: created.scan_plan };
+        setRegistered(board);
         await queryClient.invalidateQueries({ queryKey: ["boards"] });
       }
 
       let failed = 0;
 
-      for (const [index, regionNo] of REGION_NUMBERS.entries()) {
-        if (statuses[index].state === "done") continue;
+      for (const region of board.plan.regions) {
+        const regionNo = region.region_no;
 
-        setStatus(index, { state: "uploading" });
+        if (statusOf(regionNo).state === "done") continue;
+
+        const selection = selections[regionNo];
+
+        if (!selection) {
+          failed += 1;
+          setStatus(regionNo, { state: "error", message: "Choose an image." });
+          continue;
+        }
+
+        setStatus(regionNo, { state: "uploading" });
 
         try {
           await uploadReference({
-            board_id: id,
+            board_id: board.id,
             region_no: regionNo,
-            scan_x_mm: Number(scanPositions[index]),
-            overlap: Number(overlap),
-            file: files[index]!,
+            file: selection.file,
           });
-          setStatus(index, { state: "done" });
+          setStatus(regionNo, { state: "done" });
         } catch (uploadError) {
           failed += 1;
-          setStatus(index, {
+          setStatus(regionNo, {
             state: "error",
             message:
               uploadError instanceof Error ? uploadError.message : "Upload failed",
@@ -167,12 +201,12 @@ export default function RegistrationPage() {
 
       if (failed > 0) {
         setFormError(
-          `PCB ${id} is registered, but ${failed} reference image(s) failed to upload. Fix them and press "Retry failed uploads".`
+          `PCB ${board.id} is registered, but ${failed} reference image(s) failed to upload. Fix them and press "Retry failed uploads".`
         );
         return;
       }
 
-      setSuccessId(id);
+      setSuccessId(board.id);
       resetForm();
     } catch (createError) {
       setFormError(
@@ -191,7 +225,7 @@ export default function RegistrationPage() {
     <div className="space-y-6">
       <PageHeader
         title="PCB Registration"
-        description={`Register a PCB and upload a golden reference image for each of its ${TOTAL_REGIONS} camera regions.`}
+        description="Register a PCB and upload a golden reference image for each camera position. The number of images depends on the board's size."
       />
 
       {successId && (
@@ -238,9 +272,9 @@ export default function RegistrationPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+            <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
-                <Label htmlFor="width">Width (mm)</Label>
+                <Label htmlFor="width">Width (mm, along camera travel)</Label>
                 <Input
                   id="width"
                   required
@@ -270,55 +304,56 @@ export default function RegistrationPage() {
                   className="h-10 sm:h-8"
                 />
               </div>
-
-              <div className="col-span-2 space-y-2 sm:col-span-1">
-                <Label htmlFor="overlap">Region overlap (0–1)</Label>
-                <Input
-                  id="overlap"
-                  required
-                  disabled={submitting || statuses.some((s) => s.state === "done")}
-                  type="number"
-                  inputMode="decimal"
-                  min="0"
-                  max="0.99"
-                  step="0.05"
-                  value={overlap}
-                  onChange={(e) => setOverlap(e.target.value)}
-                  className="h-10 sm:h-8"
-                />
-              </div>
             </div>
 
             <div>
-              <p className="text-sm font-medium">Golden reference images</p>
-              <p className="mt-1 text-xs text-muted-foreground">
-                One defect-free image per region (JPG, PNG or WEBP, max 15 MB).
-                Scan positions are filled in from the width and overlap; adjust
-                them if your camera uses different positions.
-              </p>
+              <p className="text-sm font-medium">Scan plan</p>
 
-              <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-                {REGION_NUMBERS.map((regionNo, index) => (
-                  <ReferenceUpload
-                    key={regionNo}
-                    regionNo={regionNo}
-                    file={files[index]}
-                    onFileChange={(file) => {
-                      setFiles((current) =>
-                        current.map((f, i) => (i === index ? file : f))
-                      );
-                      setStatus(index, idle);
-                    }}
-                    scanX={scanPositions[index]}
-                    onScanXChange={(value) =>
-                      setScanOverrides((current) => ({ ...current, [index]: value }))
-                    }
-                    status={statuses[index]}
-                    disabled={submitting}
-                  />
-                ))}
+              <div className="mt-2">
+                {!sizeEntered && !registered ? (
+                  <p className="text-xs text-muted-foreground">
+                    Enter the board size to see how many images it needs.
+                  </p>
+                ) : preview.isError && !registered ? (
+                  <ErrorState error={preview.error} />
+                ) : plan ? (
+                  <ScanPlanPreview plan={plan} />
+                ) : (
+                  <Loading label="Planning scan..." />
+                )}
               </div>
             </div>
+
+            {plan && (
+              <div>
+                <p className="text-sm font-medium">Golden reference images</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  One defect-free image per camera position (JPG, PNG or WEBP,
+                  max 15 MB), showing the window given on each tile.
+                </p>
+
+                <div className="mt-4 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                  {plan.regions.map((region) => (
+                    <ReferenceUpload
+                      key={region.region_no}
+                      region={region}
+                      selection={selections[region.region_no] ?? null}
+                      onSelect={(selection) => {
+                        setSelections((current) => {
+                          const next = { ...current };
+                          if (selection) next[region.region_no] = selection;
+                          else delete next[region.region_no];
+                          return next;
+                        });
+                        setStatus(region.region_no, idle);
+                      }}
+                      status={statusOf(region.region_no)}
+                      disabled={submitting}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
 
             {formError && <ErrorState error={new Error(formError)} />}
 
@@ -330,12 +365,12 @@ export default function RegistrationPage() {
               >
                 {submitting
                   ? "Registering..."
-                  : registeredId
+                  : registered
                     ? "Retry failed uploads"
                     : "Register PCB"}
               </Button>
 
-              {registeredId && !submitting && (
+              {registered && !submitting && (
                 <Button
                   type="button"
                   variant="outline"
@@ -373,7 +408,7 @@ function RegisteredBoards() {
         ) : (
           <ul className="divide-y">
             {data.boards.map((board) => {
-              const complete = board.reference_regions.length >= TOTAL_REGIONS;
+              const complete = board.reference_regions.length >= board.total_regions;
 
               return (
                 <li
@@ -385,7 +420,9 @@ function RegisteredBoards() {
                       {board.board_id} · {board.board_name}
                     </p>
                     <p className="text-xs text-muted-foreground">
-                      {board.width_mm} × {board.height_mm} mm · registered{" "}
+                      {board.width_mm} × {board.height_mm} mm ·{" "}
+                      {board.total_regions} camera position
+                      {board.total_regions === 1 ? "" : "s"} · registered{" "}
                       {formatDate(board.created_at)}
                     </p>
                   </div>
@@ -394,7 +431,7 @@ function RegisteredBoards() {
                       complete ? "text-green-700" : "text-amber-700"
                     }`}
                   >
-                    {board.reference_regions.length}/{TOTAL_REGIONS} references
+                    {board.reference_regions.length}/{board.total_regions} references
                   </span>
                 </li>
               );

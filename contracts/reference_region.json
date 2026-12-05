@@ -1,7 +1,10 @@
 {
   "board_id": "PCB-001",
   "region_no": 1,
-  "s3_key": "references/PCB-001/region_1.jpg",
-  "scan_x_mm": 0,
-  "overlap": 0.2
+  "planned_x_mm": 0.0,
+  "scan_x_mm": 0.0,
+  "width_px": 688,
+  "height_px": 1080,
+  "px_per_mm": 40.0,
+  "s3_key": "references/PCB-001/region_1.png"
 }

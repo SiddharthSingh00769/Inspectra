@@ -1,15 +1,36 @@
 # Inspectra machine configuration.
 # Shared by the simulator (M1), CV (M3) and backend (M4).
-
-board:
-  width_mm: 53
-  height_mm: 27
+#
+# Boards are NOT fixed here: each registered board has its own size, and
+# inspection/scan_plan.py works out how many camera frames it needs from
+# the calibration below. Print a plan with:
+#   python -m inspection.scan_plan 53 27
 
 camera:
-  # Number of camera regions captured per PCB.
-  total_regions: 4
-  # Fractional overlap between neighbouring regions (0.2 = 20%).
-  overlap: 0.2
+  # Sensor size in pixels: [width, height]. The camera moves along X.
+  resolution_px: [800, 1280]
+  # Millimetres per pixel at the working distance. Measure it once with a
+  # calibration target (checkerboard or ruler) and update this value.
+  # 0.0215 mm/px x 800 x 1280 px = 17.2 x 27.52 mm field of view.
+  mm_per_px: 0.0215
+  # Minimum overlap between neighbouring frames (0.2 = 20 %), needed to
+  # stitch the region images into one board image. Guaranteed even when
+  # frames are off by up to processing.max_position_error_mm.
+  min_overlap: 0.2
+  # How far the X axis can move the camera, in mm.
+  x_travel_mm: 300
+
+processing:
+  # Every reference and inspection image is resampled to this resolution
+  # before CV/AI comparison, so images may come in any pixel size.
+  px_per_mm: 40
+  # Images coarser than this are rejected on upload.
+  min_px_per_mm: 20
+  # Largest accepted gap between the planned camera position and the one
+  # reported with an image (belt overshoot is 0-3 mm), in mm. The plan adds
+  # this much extra overlap; uploads whose actual overlap with a neighbour
+  # falls below min_overlap are rejected.
+  max_position_error_mm: 3
 
 upload:
   max_file_size_mb: 15

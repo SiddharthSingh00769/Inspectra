@@ -1,5 +1,8 @@
 import type { Defect } from "@/types/inspection";
-import { DefectCard } from "@/components/inspections/DefectCard";
+import {
+  DefectCard,
+  formatBoardPosition,
+} from "@/components/inspections/DefectCard";
 import { formatLabel } from "@/components/dashboard/QueryState";
 
 /** Defects have no id in the API, so build a stable key from their fields. */
@@ -34,7 +37,8 @@ export function DefectTable({ defects }: { defects: Defect[] }) {
               <th className="p-3">Region</th>
               <th className="p-3">Confidence</th>
               <th className="p-3">Source</th>
-              <th className="p-3">Bounding box</th>
+              <th className="p-3">Position on board</th>
+              <th className="p-3">Bounding box (px)</th>
             </tr>
           </thead>
 
@@ -45,6 +49,9 @@ export function DefectTable({ defects }: { defects: Defect[] }) {
                 <td className="p-3">{defect.region_no}</td>
                 <td className="p-3">{(defect.confidence * 100).toFixed(1)}%</td>
                 <td className="p-3">{defect.source}</td>
+                <td className="p-3 whitespace-nowrap">
+                  {formatBoardPosition(defect.bbox_mm) ?? "–"}
+                </td>
                 <td className="p-3 whitespace-nowrap text-muted-foreground">
                   {defect.bbox.join(", ")}
                 </td>

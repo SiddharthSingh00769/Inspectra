@@ -13,3 +13,6 @@ venv/
 # Runtime data (uploaded and generated images)
 storage/*
 !storage/.gitkeep
+
+# Generated golden-reference crops (inspection/reference_builder.py)
+inspection/references/

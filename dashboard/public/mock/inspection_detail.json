@@ -2,8 +2,8 @@
   "inspection_id": "INS-001",
   "board_id": "PCB-001",
   "status": "done",
-  "regions_received": 4,
-  "total_regions": 4,
+  "regions_received": 5,
+  "total_regions": 5,
   "decision": "FAIL",
   "defects": [
     {
@@ -16,7 +16,13 @@
       ],
       "confidence": 0.92,
       "source": "AI",
-      "region_no": 1
+      "region_no": 1,
+      "bbox_mm": [
+        2.58,
+        5.16,
+        3.87,
+        6.45
+      ]
     },
     {
       "class": "short",
@@ -28,7 +34,13 @@
       ],
       "confidence": 0.85,
       "source": "CV",
-      "region_no": 3
+      "region_no": 3,
+      "bbox_mm": [
+        26.45,
+        9.03,
+        27.74,
+        10.32
+      ]
     }
   ],
   "timings": {
@@ -42,49 +54,148 @@
     "inspections/INS-001/annotated/region_1.jpg",
     "inspections/INS-001/annotated/region_2.jpg",
     "inspections/INS-001/annotated/region_3.jpg",
-    "inspections/INS-001/annotated/region_4.jpg"
+    "inspections/INS-001/annotated/region_4.jpg",
+    "inspections/INS-001/annotated/region_5.jpg"
   ],
   "created_at": "2026-12-04T10:30:00Z",
   "annotated_image_urls": [
     "/files/inspections/INS-001/annotated/region_1.jpg",
     "/files/inspections/INS-001/annotated/region_2.jpg",
     "/files/inspections/INS-001/annotated/region_3.jpg",
-    "/files/inspections/INS-001/annotated/region_4.jpg"
+    "/files/inspections/INS-001/annotated/region_4.jpg",
+    "/files/inspections/INS-001/annotated/region_5.jpg"
   ],
   "regions": [
     {
       "region_no": 1,
-      "scan_x_mm": 0,
-      "overlap": 0.2,
+      "planned_x_mm": 0.0,
+      "scan_x_mm": 0.0,
+      "width_px": 800,
+      "height_px": 1280,
+      "px_per_mm": 46.512,
       "s3_key": "inspections/INS-001/region_1.jpg",
       "image_url": "/files/inspections/INS-001/region_1.jpg",
       "uploaded_at": "2026-12-04T10:30:01Z"
     },
     {
       "region_no": 2,
-      "scan_x_mm": 13.25,
-      "overlap": 0.2,
+      "planned_x_mm": 8.95,
+      "scan_x_mm": 10.15,
+      "width_px": 800,
+      "height_px": 1280,
+      "px_per_mm": 46.512,
       "s3_key": "inspections/INS-001/region_2.jpg",
       "image_url": "/files/inspections/INS-001/region_2.jpg",
       "uploaded_at": "2026-12-04T10:30:02Z"
     },
     {
       "region_no": 3,
-      "scan_x_mm": 26.5,
-      "overlap": 0.2,
+      "planned_x_mm": 17.9,
+      "scan_x_mm": 20.0,
+      "width_px": 800,
+      "height_px": 1280,
+      "px_per_mm": 46.512,
       "s3_key": "inspections/INS-001/region_3.jpg",
       "image_url": "/files/inspections/INS-001/region_3.jpg",
       "uploaded_at": "2026-12-04T10:30:03Z"
     },
     {
       "region_no": 4,
-      "scan_x_mm": 39.75,
-      "overlap": 0.2,
+      "planned_x_mm": 26.85,
+      "scan_x_mm": 27.65,
+      "width_px": 800,
+      "height_px": 1280,
+      "px_per_mm": 46.512,
       "s3_key": "inspections/INS-001/region_4.jpg",
       "image_url": "/files/inspections/INS-001/region_4.jpg",
       "uploaded_at": "2026-12-04T10:30:04Z"
+    },
+    {
+      "region_no": 5,
+      "planned_x_mm": 35.8,
+      "scan_x_mm": 35.8,
+      "width_px": 800,
+      "height_px": 1280,
+      "px_per_mm": 46.512,
+      "s3_key": "inspections/INS-001/region_5.jpg",
+      "image_url": "/files/inspections/INS-001/region_5.jpg",
+      "uploaded_at": "2026-12-04T10:30:05Z"
     }
   ],
+  "scan_plan": {
+    "board_width_mm": 53,
+    "board_height_mm": 27,
+    "total_regions": 5,
+    "step_mm": 8.95,
+    "overlap": 0.4797,
+    "camera": {
+      "resolution_px": [
+        800,
+        1280
+      ],
+      "mm_per_px": 0.0215,
+      "native_px_per_mm": 46.512,
+      "fov_width_mm": 17.2,
+      "fov_height_mm": 27.52,
+      "min_overlap": 0.2,
+      "x_travel_mm": 300.0,
+      "canonical_px_per_mm": 40.0,
+      "min_px_per_mm": 20.0,
+      "max_position_error_mm": 3.0
+    },
+    "regions": [
+      {
+        "region_no": 1,
+        "x_mm": 0.0,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.0,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 2,
+        "x_mm": 8.95,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 3,
+        "x_mm": 17.9,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 4,
+        "x_mm": 26.85,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 5,
+        "x_mm": 35.8,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      }
+    ]
+  },
   "error": null,
   "sorted_tray": "FAIL",
   "completed_at": "2026-12-04T10:30:30Z",

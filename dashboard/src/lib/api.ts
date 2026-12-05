@@ -10,6 +10,7 @@ import type {
   CreateBoardResponse,
   ReferenceUpload,
   ReferenceUploadResponse,
+  ScanPlan,
 } from "@/types/board";
 import type { LiveStatus } from "@/types/dashboard";
 
@@ -23,9 +24,6 @@ export const API_URL = (
  * calling the backend. Useful for UI work without the API running.
  */
 export const USE_MOCKS = process.env.NEXT_PUBLIC_USE_MOCKS === "true";
-
-/** Camera regions per PCB; must match camera.total_regions in config/machine.yaml. */
-export const TOTAL_REGIONS = Number(process.env.NEXT_PUBLIC_TOTAL_REGIONS ?? 4);
 
 export class ApiError extends Error {
   constructor(
@@ -151,13 +149,37 @@ export function getBoards(): Promise<BoardList> {
   return USE_MOCKS ? mock("boards.json") : request("/boards");
 }
 
+/**
+ * GET /scan-plan: how many images a board of this size needs and where
+ * the camera stops. Rejects (422) boards the camera cannot cover.
+ */
+export async function getScanPlanPreview(
+  widthMm: number,
+  heightMm: number
+): Promise<ScanPlan> {
+  if (USE_MOCKS) {
+    // The mock is the plan for a 53 x 27 mm board.
+    return mock("scan_plan.json");
+  }
+
+  const params = new URLSearchParams({
+    width_mm: String(widthMm),
+    height_mm: String(heightMm),
+  });
+
+  return request(`/scan-plan?${params}`);
+}
+
 /** POST /boards */
 export async function createBoard(board: BoardCreate): Promise<CreateBoardResponse> {
   if (USE_MOCKS) {
+    const scanPlan = await getScanPlanPreview(board.width_mm, board.height_mm);
     return {
       message: "Board registered successfully",
       board_id: board.board_id,
       status: "registered",
+      total_regions: scanPlan.total_regions,
+      scan_plan: scanPlan,
     };
   }
 
@@ -172,24 +194,16 @@ export async function createBoard(board: BoardCreate): Promise<CreateBoardRespon
 export async function uploadReference(
   upload: ReferenceUpload
 ): Promise<ReferenceUploadResponse> {
-  const s3Key = `references/${upload.board_id}/region_${upload.region_no}`;
-
   if (USE_MOCKS) {
-    return {
-      board_id: upload.board_id,
-      region_no: upload.region_no,
-      s3_key: s3Key,
-      scan_x_mm: upload.scan_x_mm,
-      overlap: upload.overlap,
-      image_url: `/files/${s3Key}`,
-      status: "uploaded",
-    };
+    const response = await mock<ReferenceUploadResponse>("upload_reference.json");
+    return { ...response, board_id: upload.board_id, region_no: upload.region_no };
   }
 
   const form = new FormData();
   form.set("region_no", String(upload.region_no));
-  form.set("scan_x_mm", String(upload.scan_x_mm));
-  form.set("overlap", String(upload.overlap));
+  if (upload.scan_x_mm !== undefined) {
+    form.set("scan_x_mm", String(upload.scan_x_mm));
+  }
   form.set("file", upload.file);
 
   return request(`/boards/${encodeURIComponent(upload.board_id)}/references`, {
@@ -211,7 +225,7 @@ export async function getLiveStatus(): Promise<LiveStatus> {
     board_id: null,
     status: null,
     regions_received: 0,
-    total_regions: TOTAL_REGIONS,
+    total_regions: 0,
     last_decision: null,
   };
 
