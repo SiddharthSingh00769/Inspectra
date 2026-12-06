@@ -14,6 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+import synthetic
 from inspection.scan_plan import (
     CameraConfig,
     ScanPlanError,
@@ -90,12 +91,60 @@ def new_inspection(client, board_id="PCB-001"):
     ).json()["inspection_id"]
 
 
-def ready_inspection(client):
+def upload_references(client, board_id="PCB-001", width_mm=53, height_mm=27):
+    """Golden references cut from the clean synthetic board, as the builder does."""
+
+    world = synthetic.make_board(width_mm, height_mm)
+    for region in client.get(f"/boards/{board_id}/scan-plan").json()["regions"]:
+        crop = synthetic.crop_mm(world, region["x_mm"], 0, region["width_mm"], height_mm)
+        response = client.post(
+            f"/boards/{board_id}/references",
+            data={"region_no": region["region_no"]},
+            files={"file": ("ref.png", synthetic.encode(crop), "image/png")}
+        )
+        assert response.status_code == 201, response.text
+
+
+def upload_frames(client, inspection_id, world, board_id="PCB-001",
+                  height_mm=27, overshoot_mm=0.0, replace=None):
+    """
+    Full camera frames (800 x 1280 px, taller than the board) taken with
+    the camera overshooting each planned position by overshoot_mm.
+    replace maps region_no -> image to upload instead.
+    """
+
+    regions = client.get(f"/boards/{board_id}/scan-plan").json()["regions"]
+    single = len(regions) == 1
+    for region in regions:
+        x_mm = region["x_mm"] + overshoot_mm
+        frame = (replace or {}).get(region["region_no"])
+        if frame is None:
+            frame = synthetic.camera_frame(
+                world, x_mm, height_mm,
+                region_width_mm=region["width_mm"] if single else None
+            )
+        response = upload(
+            client, inspection_id, region["region_no"],
+            data=synthetic.encode(frame), scan_x_mm=x_mm
+        )
+        assert response.status_code == 200, response.text
+
+
+def ready_inspection(client, world=None, overshoot_mm=0.0, replace=None):
     register_board(client)
+    upload_references(client)
     inspection_id = new_inspection(client)
-    for region_no in range(1, BOARD_REGIONS + 1):
-        assert upload(client, inspection_id, region_no).status_code == 200
+    upload_frames(
+        client, inspection_id,
+        synthetic.make_board(53, 27) if world is None else world,
+        overshoot_mm=overshoot_mm, replace=replace
+    )
     return inspection_id
+
+
+def run_and_get(client, inspection_id):
+    assert client.post(f"/inspections/{inspection_id}/run").status_code == 202
+    return client.get(f"/inspections/{inspection_id}").json()
 
 
 # ------------------------------------------------------------
@@ -294,6 +343,16 @@ def test_run_needs_every_planned_region(client):
     assert str(BOARD_REGIONS) in response.json()["detail"]
 
 
+def test_run_needs_every_golden_reference(client):
+    register_board(client)
+    inspection_id = new_inspection(client)
+    upload_frames(client, inspection_id, synthetic.make_board(53, 27))
+    response = client.post(f"/inspections/{inspection_id}/run")
+    assert response.status_code == 400
+    assert "golden reference" in response.json()["detail"]
+    assert client.get(f"/inspections/{inspection_id}").json()["status"] == "receiving"
+
+
 def test_full_flow(client):
     inspection_id = ready_inspection(client)
 
@@ -302,8 +361,18 @@ def test_full_flow(client):
     assert run.json()["status"] == "inspecting"
 
     detail = client.get(f"/inspections/{inspection_id}").json()
-    assert detail["status"] == "done"
+    assert detail["status"] == "done", detail["error"]
     assert detail["decision"] == "FAIL"
+    assert detail["review_reasons"] == []
+    # The board matches its references: no CV differences.
+    assert detail["cv_candidates"] == []
+
+    # Annotated images follow the contract: storage keys plus URLs.
+    assert detail["annotated_images"] == [
+        f"inspections/{inspection_id}/annotated/region_{n}.png"
+        for n in range(1, BOARD_REGIONS + 1)
+    ]
+    assert client.get(detail["annotated_image_urls"][0]).status_code == 200
     assert detail["scan_plan"]["total_regions"] == BOARD_REGIONS
     assert set(detail["timings"]) == {
         "upload_ms", "cv_inspection_ms", "ai_inspection_ms", "total_inspection_ms"
@@ -319,7 +388,7 @@ def test_full_flow(client):
 
     image = client.get(detail["regions"][0]["image_url"])
     assert image.status_code == 200
-    assert image.content == PNG
+    assert image.content.startswith(b"\x89PNG")
 
     assert client.post(f"/inspections/{inspection_id}/run").status_code == 409
 
@@ -340,12 +409,81 @@ def test_full_flow(client):
     assert stats["defects_by_region"] == {"1": 1, "2": 0, "3": 0, "4": 0, "5": 0}
 
 
+def test_clean_board_passes_despite_overshoot(client, monkeypatch):
+    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    detail = run_and_get(client, ready_inspection(client, overshoot_mm=2))
+    assert detail["status"] == "done", detail["error"]
+    assert detail["cv_candidates"] == []
+    assert detail["decision"] == "PASS"
+
+
+@pytest.mark.parametrize("overshoot_mm", [0, 1.5])
+def test_cv_difference_sends_board_to_review(client, monkeypatch, overshoot_mm):
+    # The AI finds nothing, but the board differs from its reference in
+    # the strip shared by regions 3 and 4: never PASS silently.
+    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    world = synthetic.add_defect(synthetic.make_board(53, 27), 30, 12, size_mm=1)
+
+    detail = run_and_get(client, ready_inspection(client, world, overshoot_mm))
+    assert detail["status"] == "done", detail["error"]
+    assert detail["decision"] == "REVIEW"
+    assert "not classified by the AI" in detail["review_reasons"][0]
+
+    # Seen by two overlapping frames, reported once, at its board
+    # position whatever the overshoot.
+    [candidate] = detail["cv_candidates"]
+    assert candidate["class"] == "visual_difference"
+    assert candidate["source"] == "CV"
+    assert candidate["bbox_mm"] == pytest.approx([29.5, 11.5, 30.5, 12.5], abs=0.1)
+
+
+def test_unalignable_region_sends_board_to_review(client, monkeypatch):
+    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    blank = synthetic.camera_frame(synthetic.make_board(53, 27), 0, 27) * 0 + 90
+
+    detail = run_and_get(client, ready_inspection(client, replace={3: blank}))
+    assert detail["status"] == "done", detail["error"]
+    assert detail["decision"] == "REVIEW"
+    assert detail["review_reasons"][0].startswith("Region 3 could not be aligned")
+    assert len(detail["annotated_images"]) == BOARD_REGIONS
+
+
 def test_single_region_board_flow(client):
     register_board(client, width_mm=15, height_mm=20)
+    upload_references(client, width_mm=15, height_mm=20)
     inspection_id = new_inspection(client)
-    assert upload(client, inspection_id, 1, data=png(600, 800)).status_code == 200
-    assert client.post(f"/inspections/{inspection_id}/run").status_code == 202
-    assert client.get(f"/inspections/{inspection_id}").json()["status"] == "done"
+    upload_frames(client, inspection_id, synthetic.make_board(15, 20), height_mm=20)
+    detail = run_and_get(client, inspection_id)
+    assert detail["status"] == "done", detail["error"]
+    assert detail["cv_candidates"] == []
+
+
+def test_decision_rules(monkeypatch):
+    fail = {"confidence": 0.9, "bbox_mm": [0, 0, 1, 1]}
+    weak = {"confidence": 0.3, "bbox_mm": [0, 0, 1, 1]}
+    cv_here = {"region_no": 1, "bbox_mm": [0.5, 0.5, 2, 2]}
+    cv_elsewhere = {"region_no": 2, "bbox_mm": [10, 10, 11, 11]}
+    failure = {"region_no": 1, "reason": "Region 1 could not be aligned"}
+
+    assert main.decide([], [], []) == ("PASS", [])
+    assert main.decide([fail], [cv_elsewhere], [failure])[0] == "FAIL"
+    assert main.decide([weak], [], [])[0] == "REVIEW"
+    assert main.decide([], [cv_elsewhere], [])[0] == "REVIEW"
+    assert main.decide([], [], [failure]) == ("REVIEW", [failure["reason"]])
+    # A CV difference the AI already explains does not add a reason.
+    assert main.decide([weak], [cv_here], [])[1] == [
+        "1 AI defect(s) below 0.5 confidence"
+    ]
+
+
+def test_mock_decision_is_random_when_not_configured(monkeypatch):
+    monkeypatch.setattr(main, "MOCK_DECISION", None)
+    monkeypatch.setattr(main, "mock_rng", __import__("random").Random(1))
+    regions = [{"region_no": 1}, {"region_no": 2}]
+    counts = {
+        len(main.mock_ai_inspect(regions)["defects"]) for _ in range(30)
+    }
+    assert counts == {0, 1}  # some PASS, some FAIL/REVIEW
 
 
 def test_failed_run_can_be_retried(client, monkeypatch):

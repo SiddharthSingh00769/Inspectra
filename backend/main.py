@@ -23,6 +23,8 @@ import sys
 import threading
 import time as time_module
 
+import cv2
+import numpy as np
 import yaml
 
 
@@ -35,15 +37,19 @@ logger = logging.getLogger("inspectra")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# The shared scan planner lives in inspection/ at the project root.
+# The shared scan planner and CV pipeline live in inspection/ at the
+# project root, so it must be importable before they are imported.
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from inspection.inspection import inspect_regions  # noqa: E402
+from inspection.preprocess import resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
     CameraConfig,
     ScanPlan,
     ScanPlanError,
     actual_overlap,
+    bbox_iou,
     image_px_per_mm,
     merge_overlapping_defects,
     plan_scan,
@@ -195,6 +201,58 @@ def generate_inspection_id() -> str:
 
 def file_url(storage_key: str) -> str:
     return f"{FILES_URL_PREFIX}/{storage_key}"
+
+
+def load_stored_image(storage_key: str) -> np.ndarray:
+    """
+    Loads an image from local storage and returns an OpenCV image.
+    """
+
+    image_path = STORAGE_ROOT / storage_key
+
+    if not image_path.exists():
+        raise FileNotFoundError(
+            f"Image not found in storage: {storage_key}"
+        )
+
+    image_bytes = np.frombuffer(
+        image_path.read_bytes(),
+        dtype=np.uint8
+    )
+
+    image = cv2.imdecode(
+        image_bytes,
+        cv2.IMREAD_COLOR
+    )
+
+    if image is None:
+        raise ValueError(
+            f"Could not decode image: {storage_key}"
+        )
+
+    return image
+
+
+def load_reference_image(board: dict, region_no: int) -> np.ndarray:
+    """A board's golden reference for one region, at canonical px/mm."""
+
+    reference = board["references"].get(region_no)
+
+    if reference is None:
+        raise ValueError(
+            f"Golden reference not found for region {region_no}"
+        )
+
+    image = load_stored_image(reference["s3_key"])
+
+    normalized_reference = resize_to_px_per_mm(
+        image=image,
+        source_px_per_mm=reference["px_per_mm"],
+        target_px_per_mm=CAMERA.canonical_px_per_mm,
+        min_px_per_mm=CAMERA.min_px_per_mm,
+    )
+
+    return normalized_reference
 
 
 def get_inspection_or_404(inspection_id: str) -> dict:
@@ -575,6 +633,35 @@ class Defect(BaseModel):
     region_no: int = Field(ge=1)
 
 
+class CVCandidate(BaseModel):
+    """
+    Raw visual-difference candidate produced by OpenCV.
+    This is not yet a confirmed or classified PCB defect.
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    candidate_class: Literal["visual_difference"] = Field(
+        default="visual_difference", alias="class"
+    )
+
+    # [x1, y1, x2, y2] in pixels of the region aligned to its reference,
+    # at processing.px_per_mm (NOT pixels of the uploaded image).
+    bbox_px: list[float] = Field(min_length=4, max_length=4)
+
+    # [x1, y1, x2, y2] on the board in mm.
+    bbox_mm: list[float] = Field(min_length=4, max_length=4)
+
+    area_px: float = Field(ge=0)
+    mean_difference: float = Field(ge=0, le=255)
+
+    # mean_difference / 255: difference strength, not an AI confidence.
+    confidence: float = Field(ge=0, le=1)
+
+    region_no: int = Field(ge=1)
+    source: Literal["CV"] = "CV"
+
+
 def scan_plan_or_422(width_mm: float, height_mm: float) -> ScanPlan:
 
     try:
@@ -803,7 +890,9 @@ def create_inspection(request: InspectionCreate):
         "total_regions": plan.total_regions,
         "regions": {},
         "decision": None,
+        "review_reasons": [],
         "defects": [],
+        "cv_candidates": [],
         "timings": {},
         "model_version": None,
         "annotated_images": [],
@@ -919,16 +1008,171 @@ async def upload_region(
 mock_rng = random.Random(MOCK_SEED)
 
 
-def mock_cv_inspect(region_images: list, board: dict) -> list:
+
+def cv_inspect(region_images: list[dict], board: dict) -> dict:
     """
-    TEMPORARY MOCK. Replace with M3 OpenCV comparison of each
-    region image against the board's golden-reference image
-    (inspection/preprocess.py normalises and aligns them first).
-    Must return a list of Defect dicts with source "CV" and bbox in
-    pixels of the uploaded region image.
+    Compare inspection regions with the board's golden references using
+    the shared pipeline in inspection/inspection.py.
+
+    Returns its result: "defects" (CV candidates, duplicates from
+    overlapping regions merged, bbox_mm from the planned position),
+    "regions" (aligned image and transform per region) and
+    "alignment_failures".
     """
 
-    return []
+    return inspect_regions(
+        regions=[
+            {
+                "region_no": region["region_no"],
+                # References sit at the planned position; alignment
+                # removes the overshoot, so planned_x_mm locates defects.
+                "scan_x_mm": region["planned_x_mm"],
+                "actual_scan_x_mm": region["scan_x_mm"],
+                "image": load_stored_image(region["s3_key"]),
+                "reference": load_reference_image(board, region["region_no"]),
+                "image_px_per_mm": region["px_per_mm"],
+            }
+            for region in region_images
+        ],
+        canonical_px_per_mm=CAMERA.canonical_px_per_mm,
+        stitch=False,
+    )
+
+
+
+def create_annotated_image(
+    aligned_image: np.ndarray,
+    alignment_transform: np.ndarray,
+    region: dict,
+    cv_candidates: list[dict],
+    ai_defects: list[dict],
+) -> np.ndarray:
+    """
+    Draw CV and AI bounding boxes on the canonical aligned image.
+
+    Yellow: OpenCV candidates.
+    Red: AI-classified defects.
+    """
+
+    annotated = aligned_image.copy()
+
+    # Draw CV candidates (already in canonical aligned coordinates).
+    for candidate in cv_candidates:
+        if candidate["region_no"] != region["region_no"]:
+            continue
+
+        x1, y1, x2, y2 = [
+            int(round(v)) for v in candidate["bbox_px"]
+        ]
+
+        cv2.rectangle(
+            annotated, (x1, y1), (x2, y2),
+            (0, 220, 255), 2
+        )
+
+        cv2.putText(
+            annotated, "CV",
+            (x1, max(20, y1 - 7)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5, (0, 220, 255), 2, cv2.LINE_AA
+        )
+
+    # Convert AI boxes from native pixels to canonical pixels,
+    # then apply the geometric alignment transformation.
+    scale = CAMERA.canonical_px_per_mm / region["px_per_mm"]
+
+    for defect in ai_defects:
+        if defect["region_no"] != region["region_no"]:
+            continue
+
+        x1, y1, x2, y2 = defect["bbox"]
+
+        corners = np.array(
+            [[
+                [x1 * scale, y1 * scale],
+                [x2 * scale, y1 * scale],
+                [x2 * scale, y2 * scale],
+                [x1 * scale, y2 * scale],
+            ]],
+            dtype=np.float32
+        )
+
+        transformed = cv2.transform(
+            corners, alignment_transform
+        )[0]
+
+        left = int(round(transformed[:, 0].min()))
+        top = int(round(transformed[:, 1].min()))
+        right = int(round(transformed[:, 0].max()))
+        bottom = int(round(transformed[:, 1].max()))
+
+        cv2.rectangle(
+            annotated, (left, top), (right, bottom),
+            (0, 0, 255), 2
+        )
+
+        label = defect["class"].upper()
+
+        cv2.putText(
+            annotated, label,
+            (left, max(20, top - 7)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5, (0, 0, 255), 2, cv2.LINE_AA
+        )
+
+    return annotated
+
+
+def save_annotated_images(
+    inspection_id: str,
+    region_images: list[dict],
+    cv_regions: dict,
+    cv_candidates: list[dict],
+    ai_defects: list[dict]
+) -> list[str]:
+    """
+    Saves one annotated image per region as
+    inspections/{id}/annotated/region_<n>.png and returns the storage
+    keys (the contract's annotated_images). A region that could not be
+    aligned is saved unannotated, at canonical scale.
+    """
+
+    folder = STORAGE_ROOT / "inspections" / inspection_id / "annotated"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    keys = []
+
+    for region in region_images:
+
+        region_no = region["region_no"]
+        cv_region = cv_regions.get(region_no, {})
+
+        if cv_region.get("aligned"):
+            annotated = create_annotated_image(
+                aligned_image=cv_region["aligned_image"],
+                alignment_transform=cv_region["alignment_transform"],
+                region=region,
+                cv_candidates=cv_candidates,
+                ai_defects=ai_defects,
+            )
+        else:
+            annotated = resize_to_px_per_mm(
+                load_stored_image(region["s3_key"]),
+                region["px_per_mm"],
+                CAMERA.canonical_px_per_mm,
+                CAMERA.min_px_per_mm
+            )
+
+        filename = f"region_{region_no}.png"
+
+        if not cv2.imwrite(str(folder / filename), annotated):
+            raise RuntimeError(
+                f"Failed to save annotated image for region {region_no}"
+            )
+
+        keys.append(f"inspections/{inspection_id}/annotated/{filename}")
+
+    return keys
 
 
 def mock_ai_inspect(region_images: list) -> dict:
@@ -938,6 +1182,8 @@ def mock_ai_inspect(region_images: list) -> dict:
     pixels of the uploaded region image.
     """
 
+    # mock.decision in machine.yaml forces an outcome; null means random
+    # (reproducible when mock.seed is set).
     outcome = MOCK_DECISION or mock_rng.choice(["PASS", "FAIL", "REVIEW"])
 
     defects = []
@@ -968,19 +1214,60 @@ def mock_ai_inspect(region_images: list) -> dict:
     }
 
 
-def decide(defects: list) -> str:
+def unexplained_cv_candidates(cv_candidates: list, ai_defects: list) -> list:
+    """CV candidates that no AI defect box overlaps on the board."""
+
+    return [
+        candidate
+        for candidate in cv_candidates
+        if not any(
+            bbox_iou(candidate["bbox_mm"], defect["bbox_mm"]) > 0
+            for defect in ai_defects
+        )
+    ]
+
+
+def decide(
+    ai_defects: list,
+    cv_candidates: Optional[list] = None,
+    alignment_failures: Optional[list] = None
+) -> tuple[str, list[str]]:
     """
-    Combines CV and AI detections into PASS / FAIL / REVIEW.
-    Placeholder rule until M2 delivers the final decision logic.
+    Combines AI defects and CV candidates into PASS / FAIL / REVIEW,
+    with the reasons for a REVIEW. Placeholder rule until M2 delivers
+    the final decision logic. A board is never PASSed while the CV
+    found something the AI did not explain, or a region could not be
+    checked.
+
+    - an AI defect at or above fail_confidence -> FAIL
+    - otherwise any of: a low-confidence AI defect, a CV difference no
+      AI defect overlaps, a region that could not be aligned -> REVIEW
+    - otherwise -> PASS
     """
 
-    if not defects:
-        return "PASS"
+    if any(defect["confidence"] >= FAIL_CONFIDENCE for defect in ai_defects):
+        return "FAIL", []
 
-    if any(defect["confidence"] >= FAIL_CONFIDENCE for defect in defects):
-        return "FAIL"
+    reasons = [failure["reason"] for failure in alignment_failures or []]
 
-    return "REVIEW"
+    low_confidence = len(ai_defects)
+
+    if low_confidence:
+        reasons.append(
+            f"{low_confidence} AI defect(s) below {FAIL_CONFIDENCE:g} confidence"
+        )
+
+    unexplained = unexplained_cv_candidates(cv_candidates or [], ai_defects)
+
+    if unexplained:
+        regions = sorted({candidate["region_no"] for candidate in unexplained})
+        reasons.append(
+            f"{len(unexplained)} visual difference(s) from the golden "
+            f"reference not classified by the AI (region "
+            f"{', '.join(str(number) for number in regions)})"
+        )
+
+    return ("REVIEW" if reasons else "PASS"), reasons
 
 
 def locate_defects(defects: list, regions: dict) -> list:
@@ -1033,21 +1320,40 @@ def process_inspection(inspection_id: str):
         total_start = time_module.perf_counter()
 
         cv_start = time_module.perf_counter()
-        cv_defects = mock_cv_inspect(region_images, board)
+        cv_result = cv_inspect(region_images, board)
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
         ai_start = time_module.perf_counter()
         ai_result = mock_ai_inspect(region_images)
         ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
 
-        defects = locate_defects(
-            cv_defects + ai_result["defects"],
+        # Validate and locate AI-classified defects.
+        ai_defects = locate_defects(
+            ai_result["defects"],
             inspection["regions"]
         )
 
-        decision = decide(defects)
+        # Raw OpenCV candidates are kept separate from classified defects.
+        cv_candidates = [
+            CVCandidate.model_validate(candidate).model_dump(by_alias=True)
+            for candidate in cv_result["defects"]
+        ]
+
+        alignment_failures = cv_result["alignment_failures"]
+
+        decision, review_reasons = decide(
+            ai_defects, cv_candidates, alignment_failures
+        )
 
         total_ms = int((time_module.perf_counter() - total_start) * 1000)
+
+        annotated_images = save_annotated_images(
+            inspection_id,
+            region_images,
+            {result["region_no"]: result for result in cv_result["regions"]},
+            cv_candidates,
+            ai_defects
+        )
 
     except Exception as exc:
 
@@ -1064,7 +1370,9 @@ def process_inspection(inspection_id: str):
     with STATE_LOCK:
 
         inspection["decision"] = decision
-        inspection["defects"] = defects
+        inspection["review_reasons"] = review_reasons
+        inspection["defects"] = ai_defects
+        inspection["cv_candidates"] = cv_candidates
         inspection["model_version"] = ai_result["model_version"]
         inspection["timings"] = {
             "upload_ms": upload_ms,
@@ -1072,8 +1380,7 @@ def process_inspection(inspection_id: str):
             "ai_inspection_ms": ai_ms,
             "total_inspection_ms": total_ms
         }
-        # Annotated images will be added when M3 integrates OpenCV.
-        inspection["annotated_images"] = []
+        inspection["annotated_images"] = annotated_images
         inspection["error"] = None
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
@@ -1107,6 +1414,27 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
             raise HTTPException(
                 status_code=400,
                 detail=f"All {total_regions} camera-region images must be uploaded first"
+            )
+
+        # CV compares every region with its golden reference, so all
+        # references must be there before the run starts.
+        board = boards[inspection["board_id"]]
+
+        missing = [
+            region_no
+            for region_no in inspection["plan"].region_numbers()
+            if region_no not in board["references"]
+        ]
+
+        if missing:
+
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Board {inspection['board_id']} has no golden reference "
+                    f"for region(s) {', '.join(str(n) for n in missing)}; "
+                    f"upload them via POST /boards/{inspection['board_id']}/references"
+                )
             )
 
         # "receiving" or "error" (retry) -> "inspecting"
@@ -1158,6 +1486,8 @@ def get_inspection(inspection_id: str):
         "total_regions": inspection["total_regions"],
         "decision": inspection["decision"],
         "defects": inspection["defects"],
+        "review_reasons": inspection["review_reasons"],
+        "cv_candidates": inspection["cv_candidates"],
         "timings": inspection["timings"],
         "model_version": inspection["model_version"],
         "annotated_images": inspection["annotated_images"],

@@ -2,7 +2,9 @@
   "inspection_id": "INS-001",
   "board_id": "PCB-001",
   "decision": "FAIL",
+  "review_reasons": [],
   "defects": [],
+  "cv_candidates": [],
   "timings": {
     "upload_ms": 480,
     "cv_inspection_ms": 250,

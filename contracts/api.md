@@ -463,16 +463,19 @@ The simulator uploads one image per planned region for each PCB inspection. Uplo
 
 1. Retrieve the region images.
 2. Retrieve the corresponding golden-reference images.
-3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). If alignment fails, the board goes to `REVIEW`.
-4. Run OpenCV comparison on each region (M3).
+3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). A camera frame may cover more than its reference (the field of view is taller than the board); only the part the reference covers is compared. If a region cannot be aligned, the run still completes and the board goes to `REVIEW` with a reason.
+4. Run OpenCV comparison on each region (`inspection/inspection.py`, M3): the difference from the reference above `max(Otsu, 30 grey levels)` gives `cv_candidates`.
 5. Run YOLO model inference on each region (M2), tiling the normalised region into 640 px tiles.
-6. Convert every detection to board mm (`bbox_mm`) and merge duplicates from overlapping regions. The stitched board image (`inspection/stitch.py`) can be used for a whole-board view.
-7. Combine CV and AI detections using the decision logic and generate the final PASS / FAIL / REVIEW decision.
-8. Save the inspection result and annotated images.
+6. Convert every detection to board mm (`bbox_mm`) and merge duplicates from overlapping regions. CV boxes are located from the region's planned position (`planned_x_mm`), since alignment has removed the overshoot; AI boxes from `scan_x_mm`. The stitched board image (`inspection/stitch.py`) can be used for a whole-board view.
+7. Decide (placeholder until M2's final rule):
+   - any AI defect with `confidence >= decision.fail_confidence` -> `FAIL`;
+   - otherwise any lower-confidence AI defect, any CV candidate that no AI defect overlaps, or any region that could not be aligned -> `REVIEW`, each listed in `review_reasons`;
+   - otherwise `PASS`.
+8. Save the inspection result and one annotated image per region (`inspections/{id}/annotated/region_<n>.png`: CV candidates in yellow, AI defects in red, drawn on the aligned region at `processing.px_per_mm`).
 
-Steps 3–5 are currently stubs (`model_version: "stub-v1"`); step 6 is implemented.
+Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `machine.yaml` forces its outcome, `null` picks one at random). Steps 3, 4, 6 and 8 are implemented.
 
-**Errors:** `400` if not all of the board's planned region images have been uploaded. `409` if the inspection is already `inspecting` or `done`. An inspection in `error` status can be run again.
+**Errors:** `400` if not all of the board's planned region images have been uploaded, or if the board is missing the golden reference for any planned region (checked before the run starts). `409` if the inspection is already `inspecting` or `done`. An inspection in `error` status can be run again.
 
 ---
 
@@ -496,6 +499,7 @@ Steps 3–5 are currently stubs (`model_version: "stub-v1"`); step 6 is implemen
   "regions_received": 5,
   "total_regions": 5,
   "decision": "FAIL",
+  "review_reasons": [],
   "defects": [
     {
       "class": "open",
@@ -506,6 +510,18 @@ Steps 3–5 are currently stubs (`model_version: "stub-v1"`); step 6 is implemen
       "region_no": 1
     }
   ],
+  "cv_candidates": [
+    {
+      "class": "visual_difference",
+      "bbox_px": [103, 206, 155, 258],
+      "bbox_mm": [2.575, 5.15, 3.875, 6.45],
+      "area_px": 2304.0,
+      "mean_difference": 112.4,
+      "confidence": 0.4408,
+      "region_no": 1,
+      "source": "CV"
+    }
+  ],
   "timings": {
     "upload_ms": 480,
     "cv_inspection_ms": 250,
@@ -514,10 +530,10 @@ Steps 3–5 are currently stubs (`model_version: "stub-v1"`); step 6 is implemen
   },
   "model_version": "v1",
   "annotated_images": [
-    "inspections/INS-001/annotated/region_1.jpg"
+    "inspections/INS-001/annotated/region_1.png"
   ],
   "annotated_image_urls": [
-    "/files/inspections/INS-001/annotated/region_1.jpg"
+    "/files/inspections/INS-001/annotated/region_1.png"
   ],
   "regions": [
     {
@@ -542,6 +558,11 @@ Steps 3–5 are currently stubs (`model_version: "stub-v1"`); step 6 is implemen
 ```
 
 `decision`, `model_version`, `completed_at`, `sorted_tray` and `sorted_at` are `null` until the matching step has happened. `timings` is `{}` until the inspection is `done`.
+
+- `defects`: AI-classified defects. `bbox` is in pixels of the uploaded region image.
+- `cv_candidates`: unclassified differences from the golden reference found by OpenCV, duplicates from overlapping regions merged. `bbox_px` is in pixels of the region **aligned to its reference at `processing.px_per_mm`** (not of the uploaded image); `bbox_mm` is on the board. `confidence` is `mean_difference / 255`, a difference strength, not a model confidence.
+- `review_reasons`: why the decision is `REVIEW` (empty otherwise), e.g. `"Region 3 could not be aligned: ..."` or `"2 visual difference(s) from the golden reference not classified by the AI (region 3)"`.
+- `annotated_images`: storage keys of the annotated region images, one per region, in region order; `annotated_image_urls` are the matching URLs.
 
 ---
 

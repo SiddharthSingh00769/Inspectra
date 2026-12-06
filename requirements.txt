@@ -10,10 +10,13 @@ PyYAML==6.0.3
 # (get_logger signature change) - keep this pin.
 opentelemetry-api==1.45.0
 
-# Inspection (M3): image normalisation, alignment, reference builder.
-# The backend itself does not import these.
+# Inspection (M3): image normalisation, alignment, defect detection,
+# reference builder. The backend imports these to run the CV step.
 opencv-python==5.1.0.95
 numpy==2.4.6
+
+# AWS storage helpers (backend/aws/), not yet wired into main.py.
+boto3==1.44.19
 
 # Testing (httpx is also used by reference_builder --api)
 pytest

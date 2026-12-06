@@ -34,6 +34,21 @@ export interface Defect {
   region_no: number;
 }
 
+/** An unclassified difference from the golden reference found by OpenCV. */
+export interface CVCandidate {
+  class: "visual_difference";
+  /** [x1, y1, x2, y2] in pixels of the region aligned to its reference (processing px/mm). */
+  bbox_px: [number, number, number, number];
+  /** The same box on the board, in mm. */
+  bbox_mm: [number, number, number, number];
+  area_px: number;
+  mean_difference: number;
+  /** mean_difference / 255: difference strength, not a model confidence. */
+  confidence: number;
+  region_no: number;
+  source: "CV";
+}
+
 export interface RegionImage extends RegionGeometry {
   s3_key: string;
   image_url: string;
@@ -56,9 +71,13 @@ export interface InspectionDetail {
   regions_received: number;
   total_regions: number;
   decision: Decision | null;
+  /** Why the decision is REVIEW; empty otherwise. */
+  review_reasons: string[];
   defects: Defect[];
+  cv_candidates: CVCandidate[];
   timings: Timings;
   model_version: string | null;
+  /** Storage keys, one annotated image per region. */
   annotated_images: string[];
   annotated_image_urls: string[];
   regions: RegionImage[];

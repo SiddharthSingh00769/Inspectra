@@ -86,6 +86,21 @@ export default function InspectionDetailPage() {
         <ErrorState error={new Error(`Inspection failed: ${data.error}`)} />
       )}
 
+      {data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle>Why this board needs review</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <ul className="list-disc space-y-1 pl-5 text-sm">
+              {data.review_reasons.map((reason) => (
+                <li key={reason}>{reason}</li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
       <Card>
         <CardHeader>
           <CardTitle>Inspection Summary</CardTitle>
@@ -97,6 +112,10 @@ export default function InspectionDetailPage() {
             value={`${data.regions_received}/${data.total_regions}`}
           />
           <Field label="Defects detected" value={data.defects.length} />
+          <Field
+            label="CV differences"
+            value={(data.cv_candidates ?? []).length}
+          />
           <Field label="Model version" value={data.model_version ?? "—"} />
           <Field label="Created" value={formatDate(data.created_at)} />
           <Field

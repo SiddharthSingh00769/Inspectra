@@ -5,6 +5,7 @@
   "regions_received": 5,
   "total_regions": 5,
   "decision": "FAIL",
+  "review_reasons": [],
   "defects": [
     {
       "class": "open",
@@ -43,6 +44,28 @@
       ]
     }
   ],
+  "cv_candidates": [
+    {
+      "class": "visual_difference",
+      "bbox_px": [
+        342.0,
+        361.0,
+        394.0,
+        413.0
+      ],
+      "bbox_mm": [
+        26.45,
+        9.025,
+        27.75,
+        10.325
+      ],
+      "area_px": 2304.0,
+      "mean_difference": 112.4,
+      "confidence": 0.4408,
+      "region_no": 3,
+      "source": "CV"
+    }
+  ],
   "timings": {
     "upload_ms": 480,
     "cv_inspection_ms": 250,
@@ -51,19 +74,19 @@
   },
   "model_version": "v1",
   "annotated_images": [
-    "inspections/INS-001/annotated/region_1.jpg",
-    "inspections/INS-001/annotated/region_2.jpg",
-    "inspections/INS-001/annotated/region_3.jpg",
-    "inspections/INS-001/annotated/region_4.jpg",
-    "inspections/INS-001/annotated/region_5.jpg"
+    "inspections/INS-001/annotated/region_1.png",
+    "inspections/INS-001/annotated/region_2.png",
+    "inspections/INS-001/annotated/region_3.png",
+    "inspections/INS-001/annotated/region_4.png",
+    "inspections/INS-001/annotated/region_5.png"
   ],
   "created_at": "2026-12-04T10:30:00Z",
   "annotated_image_urls": [
-    "/files/inspections/INS-001/annotated/region_1.jpg",
-    "/files/inspections/INS-001/annotated/region_2.jpg",
-    "/files/inspections/INS-001/annotated/region_3.jpg",
-    "/files/inspections/INS-001/annotated/region_4.jpg",
-    "/files/inspections/INS-001/annotated/region_5.jpg"
+    "/files/inspections/INS-001/annotated/region_1.png",
+    "/files/inspections/INS-001/annotated/region_2.png",
+    "/files/inspections/INS-001/annotated/region_3.png",
+    "/files/inspections/INS-001/annotated/region_4.png",
+    "/files/inspections/INS-001/annotated/region_5.png"
   ],
   "regions": [
     {

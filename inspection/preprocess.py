@@ -1,18 +1,17 @@
+
 """
-Image normalisation and alignment for Inspectra (M3).
+Adaptive image normalisation and alignment for Inspectra (M3).
 
-Reference and inspection images may come in any pixel size. Before they
-are compared:
+Supports different input image resolutions while preserving physical
+scale. Images are normalized to a canonical processing resolution
+before reference comparison.
 
-1. normalize()  resamples an image to the canonical resolution
-               (processing.px_per_mm in config/machine.yaml);
-2. align()      registers the inspection region onto its golden
-               reference, absorbing belt overshoot (0-3 mm) and small
-               rotations;
-3. the comparison runs only where the aligned images overlap (the
-   returned mask).
-
-prepare_region() does all three for one region.
+Pipeline:
+1. Validate image and scale.
+2. Reject images below minimum source resolution.
+3. Normalize to canonical px/mm.
+4. Align inspection image to golden reference.
+5. Return aligned image and valid overlap mask.
 """
 
 from __future__ import annotations
@@ -24,19 +23,77 @@ import cv2
 import numpy as np
 
 
+# An inspection image may be this much smaller than its reference
+# (rounding, slight crop); the uncovered strip is masked out.
+MAX_SIZE_SHORTFALL = 0.02
+
+
 class AlignmentError(RuntimeError):
-    """The inspection image could not be aligned to its reference."""
+    """Inspection image could not be aligned to its reference."""
+
+
+class ImageValidationError(ValueError):
+    """Image dimensions, scale or quality are invalid."""
+
+
+def validate_image(image: np.ndarray, name: str = "image") -> None:
+    """Validate basic image properties."""
+
+    if not isinstance(image, np.ndarray):
+        raise ImageValidationError(f"{name} must be a NumPy array")
+
+    if image.size == 0:
+        raise ImageValidationError(f"{name} is empty")
+
+    if image.ndim not in (2, 3):
+        raise ImageValidationError(
+            f"{name} must be grayscale or color"
+        )
+
+    if image.ndim == 3 and image.shape[2] not in (1, 3, 4):
+        raise ImageValidationError(
+            f"{name} must have 1, 3 or 4 channels"
+        )
+
+    height, width = image.shape[:2]
+
+    if width < 2 or height < 2:
+        raise ImageValidationError(
+            f"{name} dimensions are too small"
+        )
+
+
+def validate_resolution(
+    source_px_per_mm: float,
+    min_px_per_mm: float = 20.0
+) -> None:
+    """Reject images with insufficient native physical resolution."""
+
+    if not np.isfinite(source_px_per_mm) or source_px_per_mm <= 0:
+        raise ImageValidationError(
+            "Source px_per_mm must be a positive finite number"
+        )
+
+    if source_px_per_mm < min_px_per_mm:
+        raise ImageValidationError(
+            f"Image resolution {source_px_per_mm:.2f} px/mm "
+            f"is below the minimum of {min_px_per_mm:.2f} px/mm"
+        )
 
 
 def resize_to_px_per_mm(
     image: np.ndarray,
     source_px_per_mm: float,
-    target_px_per_mm: float
+    target_px_per_mm: float,
+    min_px_per_mm: float = 20.0
 ) -> np.ndarray:
-    """Resamples an image from one resolution (px/mm) to another."""
+    """Resample an image while preserving its physical scale."""
 
-    if source_px_per_mm <= 0 or target_px_per_mm <= 0:
-        raise ValueError("px_per_mm values must be positive")
+    validate_image(image)
+    validate_resolution(source_px_per_mm, min_px_per_mm)
+
+    if not np.isfinite(target_px_per_mm) or target_px_per_mm <= 0:
+        raise ValueError("Target px_per_mm must be positive and finite")
 
     scale = target_px_per_mm / source_px_per_mm
 
@@ -44,11 +101,15 @@ def resize_to_px_per_mm(
         return image.copy()
 
     height, width = image.shape[:2]
-    size = (max(1, round(width * scale)), max(1, round(height * scale)))
 
-    # INTER_AREA avoids aliasing when shrinking; cubic keeps edges sharp
-    # when enlarging.
-    interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    size = (
+        max(1, round(width * scale)),
+        max(1, round(height * scale))
+    )
+
+    interpolation = (
+        cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+    )
 
     return cv2.resize(image, size, interpolation=interpolation)
 
@@ -57,53 +118,82 @@ def normalize(
     image: np.ndarray,
     width_mm: float,
     height_mm: float,
-    target_px_per_mm: float
+    target_px_per_mm: float,
+    min_px_per_mm: float = 20.0
 ) -> np.ndarray:
     """
-    Resamples an image that shows exactly width_mm x height_mm of the
-    board to the canonical size (round(width_mm * px/mm) x ...).
-    Use this for crops whose physical size is known in both directions.
+    Normalize an image representing a known physical area.
+
+    Physical width and height must be known. The input resolution is
+    validated independently in both dimensions.
     """
 
-    size = (
-        max(1, round(width_mm * target_px_per_mm)),
-        max(1, round(height_mm * target_px_per_mm)),
-    )
+    validate_image(image)
+
+    if not np.isfinite(width_mm) or not np.isfinite(height_mm):
+        raise ValueError("Physical dimensions must be finite")
+
+    if width_mm <= 0 or height_mm <= 0:
+        raise ValueError("Physical dimensions must be positive")
+
+    if not np.isfinite(target_px_per_mm) or target_px_per_mm <= 0:
+        raise ValueError("Target px_per_mm must be positive")
 
     height, width = image.shape[:2]
-    shrinking = size[0] < width or size[1] < height
+
+    source_x = width / width_mm
+    source_y = height / height_mm
+
+    validate_resolution(source_x, min_px_per_mm)
+    validate_resolution(source_y, min_px_per_mm)
+
+    # Prevent silently stretching an incorrectly proportioned image.
+    if abs(source_x - source_y) / max(source_x, source_y) > 0.02:
+        raise ImageValidationError(
+            "Image aspect ratio does not match the supplied "
+            "physical dimensions within 2%"
+        )
+
+    target_size = (
+        max(1, round(width_mm * target_px_per_mm)),
+        max(1, round(height_mm * target_px_per_mm))
+    )
+
+    shrinking = (
+        target_size[0] < width or
+        target_size[1] < height
+    )
 
     return cv2.resize(
         image,
-        size,
-        interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
+        target_size,
+        interpolation=(
+            cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
+        )
     )
 
 
 def to_gray(image: np.ndarray) -> np.ndarray:
+    validate_image(image)
 
     if image.ndim == 2:
         return image
+
+    if image.shape[2] == 1:
+        return image[:, :, 0]
+
+    if image.shape[2] == 4:
+        return cv2.cvtColor(image, cv2.COLOR_BGRA2GRAY)
 
     return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
 
 
 @dataclass
 class Alignment:
-
-    # Inspection image warped into the reference's pixel grid.
     image: np.ndarray
-
-    # 255 where the warped image has data, 0 elsewhere.
     mask: np.ndarray
-
-    # 2x3 affine transform: inspection px -> reference px.
     transform: np.ndarray
-
-    # "features" (ORB + RANSAC) or "ecc" (intensity based).
     method: str
-
-    # Feature inliers, or the ECC correlation coefficient.
     score: float
 
 
@@ -122,19 +212,32 @@ def _align_features(
     if des_moving is None or des_ref is None:
         return None
 
-    matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
-    matches = sorted(matcher.match(des_moving, des_ref), key=lambda m: m.distance)
+    matcher = cv2.BFMatcher(
+        cv2.NORM_HAMMING,
+        crossCheck=True
+    )
+
+    matches = sorted(
+        matcher.match(des_moving, des_ref),
+        key=lambda match: match.distance
+    )
 
     if len(matches) < min_inliers:
         return None
 
-    src = np.float32([kp_moving[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
-    dst = np.float32([kp_ref[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
+    src = np.float32([
+        kp_moving[m.queryIdx].pt for m in matches
+    ]).reshape(-1, 1, 2)
 
-    # Rotation + translation + uniform scale: what a camera on a rail
-    # looking at a flat board can produce.
+    dst = np.float32([
+        kp_ref[m.trainIdx].pt for m in matches
+    ]).reshape(-1, 1, 2)
+
     transform, inliers = cv2.estimateAffinePartial2D(
-        src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0
+        src,
+        dst,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=3.0
     )
 
     if transform is None or inliers is None:
@@ -148,17 +251,60 @@ def _align_features(
     return transform, float(inlier_count)
 
 
+def _locate_reference_window(
+    moving: np.ndarray,
+    reference: np.ndarray
+) -> tuple[np.ndarray, int, int]:
+    """
+    Cut a reference-sized window out of `moving` (grayscale).
+
+    Camera frames are usually larger than their reference crop (the
+    field of view is taller than the board), and may be a pixel or two
+    smaller after rounding. Smaller sides are padded by edge
+    replication; when larger, template matching finds where the
+    reference sits. Returns (window, x_offset, y_offset): a window
+    pixel (u, v) is pixel (u + x_offset, v + y_offset) of `moving`.
+    """
+
+    ref_h, ref_w = reference.shape[:2]
+
+    pad_bottom = max(0, ref_h - moving.shape[0])
+    pad_right = max(0, ref_w - moving.shape[1])
+
+    if pad_bottom or pad_right:
+        moving = cv2.copyMakeBorder(
+            moving, 0, pad_bottom, 0, pad_right, cv2.BORDER_REPLICATE
+        )
+
+    if moving.shape[:2] == (ref_h, ref_w):
+        return moving, 0, 0
+
+    scores = cv2.matchTemplate(
+        moving.astype(np.float32),
+        reference.astype(np.float32),
+        cv2.TM_CCOEFF_NORMED
+    )
+
+    _, _, _, (x, y) = cv2.minMaxLoc(scores)
+
+    return moving[y:y + ref_h, x:x + ref_w], int(x), int(y)
+
+
 def _align_ecc(
     moving: np.ndarray,
     reference: np.ndarray,
     min_correlation: float
 ) -> Optional[tuple[np.ndarray, float]]:
 
-    # ECC needs both images the same size.
-    moving = cv2.resize(moving, (reference.shape[1], reference.shape[0]))
+    moving, x_offset, y_offset = _locate_reference_window(moving, reference)
 
     warp = np.eye(2, 3, dtype=np.float32)
-    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-5)
+
+    criteria = (
+        cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
+        200,
+        1e-5
+    )
 
     try:
         correlation, warp = cv2.findTransformECC(
@@ -170,13 +316,19 @@ def _align_ecc(
             None,
             5
         )
+
     except cv2.error:
         return None
 
     if correlation < min_correlation:
         return None
 
-    # ECC maps reference -> moving; invert to get moving -> reference.
+    # ECC's warp maps reference pixels to window pixels; shift it to
+    # pixels of the full moving image, then invert (moving -> reference).
+    warp = warp.astype(np.float64)
+    warp[0, 2] += x_offset
+    warp[1, 2] += y_offset
+
     return cv2.invertAffineTransform(warp), float(correlation)
 
 
@@ -188,37 +340,58 @@ def align(
     min_correlation: float = 0.6
 ) -> Alignment:
     """
-    Aligns an inspection image to its reference (both at the canonical
-    resolution). Tries feature matching first and falls back to ECC.
-    Raises AlignmentError if neither works; the board should then go to
-    REVIEW rather than PASS.
+    Align inspection image to reference.
+
+    Both images must use the same canonical pixel resolution. The
+    inspection image may cover more than the reference (a camera frame
+    is taller than the board, or overshoot shifted it); the result is
+    always reference-sized, and `mask` marks the pixels the inspection
+    image actually covers.
     """
+
+    validate_image(image, "inspection image")
+    validate_image(reference, "reference image")
 
     moving_gray = to_gray(image)
     reference_gray = to_gray(reference)
 
-    result = _align_features(moving_gray, reference_gray, max_features, min_inliers)
+    result = _align_features(
+        moving_gray,
+        reference_gray,
+        max_features,
+        min_inliers
+    )
+
     method = "features"
 
     if result is None:
-        result = _align_ecc(moving_gray, reference_gray, min_correlation)
+        result = _align_ecc(
+            moving_gray,
+            reference_gray,
+            min_correlation
+        )
+
         method = "ecc"
 
-        if result is not None:
-            # ECC worked on a copy resized to the reference size.
-            sx = reference.shape[1] / image.shape[1]
-            sy = reference.shape[0] / image.shape[0]
-            scale = np.array([[sx, 0, 0], [0, sy, 0], [0, 0, 1]], dtype=np.float64)
-            transform = np.vstack([result[0], [0, 0, 1]]) @ scale
-            result = (transform[:2], result[1])
-
     if result is None:
-        raise AlignmentError("Could not align the image to its reference")
+        raise AlignmentError(
+            "Could not align image to reference. "
+            "Board should be sent for REVIEW."
+        )
 
     transform, score = result
-    size = (reference.shape[1], reference.shape[0])
 
-    aligned = cv2.warpAffine(image, transform, size, flags=cv2.INTER_LINEAR)
+    size = (
+        reference.shape[1],
+        reference.shape[0]
+    )
+
+    aligned = cv2.warpAffine(
+        image,
+        transform,
+        size,
+        flags=cv2.INTER_LINEAR
+    )
 
     mask = cv2.warpAffine(
         np.full(image.shape[:2], 255, dtype=np.uint8),
@@ -240,15 +413,38 @@ def prepare_region(
     image: np.ndarray,
     image_px_per_mm: float,
     reference: np.ndarray,
-    canonical_px_per_mm: float
+    canonical_px_per_mm: float,
+    min_px_per_mm: float = 20.0
 ) -> Alignment:
     """
-    Normalises an inspection region (any size, image_px_per_mm as
-    reported by the backend) and aligns it to its reference, which must
-    already be at canonical_px_per_mm (the reference builder saves them
-    that way).
+    Normalize and align one inspection region.
+
+    image_px_per_mm must describe the actual native image scale.
+    Reference must already be normalized to canonical resolution.
     """
 
-    normalized = resize_to_px_per_mm(image, image_px_per_mm, canonical_px_per_mm)
+    validate_image(image, "inspection image")
+    validate_image(reference, "reference image")
+
+    normalized = resize_to_px_per_mm(
+        image,
+        image_px_per_mm,
+        canonical_px_per_mm,
+        min_px_per_mm
+    )
+
+    # The frame may be larger than the reference (the camera's field of
+    # view is taller than the board) but must not be clearly smaller,
+    # or part of the region was never imaged.
+    for side, have, need in (
+        ("width", normalized.shape[1], reference.shape[1]),
+        ("height", normalized.shape[0], reference.shape[0]),
+    ):
+        if have < need * (1 - MAX_SIZE_SHORTFALL):
+            raise AlignmentError(
+                f"Inspection image {side} covers {have} px at canonical "
+                f"scale but its reference needs {need} px. Check the "
+                f"image and its pixel-to-mm metadata."
+            )
 
     return align(normalized, reference)
