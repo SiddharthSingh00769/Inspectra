@@ -15,7 +15,7 @@ export function Header() {
   const { data: online, isLoading } = useHealth();
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b bg-white px-4 md:px-6">
+    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md md:px-6">
       <div className="flex min-w-0 items-center gap-2">
         {/* Mobile navigation */}
         <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
@@ -32,7 +32,7 @@ export function Header() {
             <Menu className="h-5 w-5" />
           </SheetTrigger>
 
-          <SheetContent side="left" className="w-72 max-w-[85vw] bg-white p-0">
+          <SheetContent side="left" className="w-72 max-w-[85vw] bg-sidebar p-0">
             <div className="flex h-16 items-center border-b px-6">
               <SheetTitle render={<div />}>
                 <Brand />

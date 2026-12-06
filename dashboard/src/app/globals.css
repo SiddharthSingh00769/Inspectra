@@ -29,6 +29,9 @@
   --color-chart-3: var(--chart-3);
   --color-chart-4: var(--chart-4);
   --color-chart-5: var(--chart-5);
+  --color-decision-pass: var(--decision-pass);
+  --color-decision-fail: var(--decision-fail);
+  --color-decision-review: var(--decision-review);
   --color-sidebar: var(--sidebar);
   --color-sidebar-foreground: var(--sidebar-foreground);
   --color-sidebar-primary: var(--sidebar-primary);
@@ -73,6 +76,9 @@
   --chart-3: oklch(0.577 0.245 27.325);
   --chart-4: oklch(0.769 0.188 70.08);
   --chart-5: oklch(0.554 0.046 257.417);
+  --decision-pass: oklch(0.48 0.14 150);
+  --decision-fail: oklch(0.5 0.2 27);
+  --decision-review: oklch(0.52 0.14 65);
   --sidebar: oklch(1 0 0);
   --sidebar-foreground: oklch(0.208 0.042 265.755);
   --sidebar-primary: oklch(0.546 0.245 262.881);
