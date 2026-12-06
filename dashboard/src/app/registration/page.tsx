@@ -23,10 +23,16 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { Label } from "@/components/ui/label";
+import {
+  Field,
+  FieldError,
+  FieldGroup,
+  FieldLabel,
+} from "@/components/ui/field";
 
 /** Same rule as the backend's board_id validation. */
 const BOARD_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+type RegistrationField = "boardName" | "boardId" | "width" | "height";
 
 const idle: UploadState = { state: "idle" };
 
@@ -59,6 +65,9 @@ export default function RegistrationPage() {
   const [registered, setRegistered] = useState<{ id: string; plan: ScanPlan } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<
+    Partial<Record<RegistrationField, string>>
+  >({});
   const [successId, setSuccessId] = useState<string | null>(null);
 
   const widthMm = useDebounced(Number(width), 300);
@@ -80,6 +89,15 @@ export default function RegistrationPage() {
     setStatuses((current) => ({ ...current, [regionNo]: status }));
   }
 
+  function clearFieldError(field: RegistrationField) {
+    setFieldErrors((current) => {
+      if (!current[field]) return current;
+      const next = { ...current };
+      delete next[field];
+      return next;
+    });
+  }
+
   function resetForm() {
     setBoardName("");
     setBoardId("");
@@ -89,21 +107,10 @@ export default function RegistrationPage() {
     setStatuses({});
     setRegistered(null);
     setFormError(null);
+    setFieldErrors({});
   }
 
   function validate(currentPlan: ScanPlan | undefined): string | null {
-    if (!boardName.trim()) {
-      return "Enter a PCB name.";
-    }
-
-    if (!BOARD_ID_PATTERN.test(boardId.trim())) {
-      return "PCB ID may only contain letters, digits, - and _ (max 64 characters).";
-    }
-
-    if (!(Number(width) > 0 && Number(height) > 0)) {
-      return "Enter the board's width and height in mm.";
-    }
-
     if (!currentPlan) {
       return preview.isError
         ? "This board cannot be scanned; see the message under the size fields."
@@ -129,7 +136,27 @@ export default function RegistrationPage() {
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
+    setFieldErrors({});
     setSuccessId(null);
+
+    const validationErrors: Partial<Record<RegistrationField, string>> = {};
+    if (!boardName.trim()) {
+      validationErrors.boardName = "Enter a PCB name.";
+    }
+    if (!BOARD_ID_PATTERN.test(boardId.trim())) {
+      validationErrors.boardId =
+        "Use 1–64 letters, digits, hyphens, or underscores.";
+    }
+    if (!(Number.isFinite(Number(width)) && Number(width) > 0)) {
+      validationErrors.width = "Enter a width greater than 0 mm.";
+    }
+    if (!(Number.isFinite(Number(height)) && Number(height) > 0)) {
+      validationErrors.height = "Enter a height greater than 0 mm.";
+    }
+    if (Object.keys(validationErrors).length > 0) {
+      setFieldErrors(validationErrors);
+      return;
+    }
 
     // Only trust a plan made for exactly the size typed now (not a
     // debounced or previous one still on screen).
@@ -209,13 +236,17 @@ export default function RegistrationPage() {
       setSuccessId(board.id);
       resetForm();
     } catch (createError) {
-      setFormError(
-        createError instanceof ApiError && createError.status === 409
-          ? `PCB ID "${boardId}" is already registered. Choose another ID.`
-          : createError instanceof Error
+      if (createError instanceof ApiError && createError.status === 409) {
+        setFieldErrors({
+          boardId: `PCB ID "${boardId}" is already registered. Choose another ID.`,
+        });
+      } else {
+        setFormError(
+          createError instanceof Error
             ? createError.message
             : "Registration failed."
-      );
+        );
+      }
     } finally {
       setSubmitting(false);
     }
@@ -241,70 +272,97 @@ export default function RegistrationPage() {
         </CardHeader>
 
         <CardContent>
-          <form onSubmit={handleSubmit} className="space-y-6" noValidate>
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="board-name">PCB Name</Label>
+          <form
+            onSubmit={handleSubmit}
+            className="space-y-6"
+            noValidate
+            aria-label="Register a PCB"
+          >
+            <FieldGroup className="grid gap-4 sm:grid-cols-2">
+              <Field data-invalid={Boolean(fieldErrors.boardName)}>
+                <FieldLabel htmlFor="board-name">PCB Name</FieldLabel>
                 <Input
                   id="board-name"
                   required
                   disabled={boardLocked}
+                  aria-invalid={Boolean(fieldErrors.boardName)}
                   value={boardName}
-                  onChange={(e) => setBoardName(e.target.value)}
+                  onChange={(e) => {
+                    setBoardName(e.target.value);
+                    clearFieldError("boardName");
+                  }}
                   placeholder="Enter PCB name"
                   className="h-10 sm:h-8"
                 />
-              </div>
+                <FieldError>{fieldErrors.boardName}</FieldError>
+              </Field>
 
-              <div className="space-y-2">
-                <Label htmlFor="board-id">PCB ID</Label>
+              <Field data-invalid={Boolean(fieldErrors.boardId)}>
+                <FieldLabel htmlFor="board-id">PCB ID</FieldLabel>
                 <Input
                   id="board-id"
                   required
                   disabled={boardLocked}
+                  aria-invalid={Boolean(fieldErrors.boardId)}
                   value={boardId}
-                  onChange={(e) => setBoardId(e.target.value)}
+                  onChange={(e) => {
+                    setBoardId(e.target.value);
+                    clearFieldError("boardId");
+                  }}
                   placeholder="PCB-001"
                   autoCapitalize="characters"
                   autoComplete="off"
                   className="h-10 sm:h-8"
                 />
-              </div>
-            </div>
+                <FieldError>{fieldErrors.boardId}</FieldError>
+              </Field>
+            </FieldGroup>
 
-            <div className="grid grid-cols-2 gap-4">
-              <div className="space-y-2">
-                <Label htmlFor="width">Width (mm, along camera travel)</Label>
+            <FieldGroup className="grid grid-cols-2 gap-4">
+              <Field data-invalid={Boolean(fieldErrors.width)}>
+                <FieldLabel htmlFor="width">
+                  Width (mm, along camera travel)
+                </FieldLabel>
                 <Input
                   id="width"
                   required
                   disabled={boardLocked}
+                  aria-invalid={Boolean(fieldErrors.width)}
                   type="number"
                   inputMode="decimal"
                   min="0.1"
                   step="0.1"
                   value={width}
-                  onChange={(e) => setWidth(e.target.value)}
+                  onChange={(e) => {
+                    setWidth(e.target.value);
+                    clearFieldError("width");
+                  }}
                   className="h-10 sm:h-8"
                 />
-              </div>
+                <FieldError>{fieldErrors.width}</FieldError>
+              </Field>
 
-              <div className="space-y-2">
-                <Label htmlFor="height">Height (mm)</Label>
+              <Field data-invalid={Boolean(fieldErrors.height)}>
+                <FieldLabel htmlFor="height">Height (mm)</FieldLabel>
                 <Input
                   id="height"
                   required
                   disabled={boardLocked}
+                  aria-invalid={Boolean(fieldErrors.height)}
                   type="number"
                   inputMode="decimal"
                   min="0.1"
                   step="0.1"
                   value={height}
-                  onChange={(e) => setHeight(e.target.value)}
+                  onChange={(e) => {
+                    setHeight(e.target.value);
+                    clearFieldError("height");
+                  }}
                   className="h-10 sm:h-8"
                 />
-              </div>
-            </div>
+                <FieldError>{fieldErrors.height}</FieldError>
+              </Field>
+            </FieldGroup>
 
             <div>
               <p className="text-sm font-medium">Scan plan</p>

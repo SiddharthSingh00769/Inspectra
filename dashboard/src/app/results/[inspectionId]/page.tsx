@@ -87,9 +87,11 @@ export default function InspectionDetailPage() {
       )}
 
       {data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
-        <Card>
+        <Card className="border-l-4 border-l-decision-review bg-decision-review/5">
           <CardHeader>
-            <CardTitle>Why this board needs review</CardTitle>
+            <CardTitle className="text-decision-review">
+              Why this board needs review
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <ul className="list-disc space-y-1 pl-5 text-sm">
@@ -135,7 +137,12 @@ export default function InspectionDetailPage() {
           <CardTitle>Scanned Regions</CardTitle>
         </CardHeader>
         <CardContent>
-          <RegionViewer regions={data.regions} totalRegions={data.total_regions} />
+          <RegionViewer
+            regions={data.regions}
+            totalRegions={data.total_regions}
+            defects={data.defects}
+            cvCandidates={data.cv_candidates ?? []}
+          />
         </CardContent>
       </Card>
 

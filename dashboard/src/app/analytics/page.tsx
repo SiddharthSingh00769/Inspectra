@@ -1,6 +1,8 @@
 "use client";
 
-import { useDashboardStats } from "@/hooks/use-inspection";
+import { useMemo } from "react";
+
+import { useDashboardStats, useInspections } from "@/hooks/use-inspection";
 import {
   ErrorState,
   Loading,
@@ -8,7 +10,80 @@ import {
   formatLabel,
 } from "@/components/dashboard/QueryState";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { DEFECT_CLASSES } from "@/types/inspection";
+import {
+  ChartContainer,
+  ChartLegend,
+  ChartLegendContent,
+  ChartTooltip,
+  ChartTooltipContent,
+  type ChartConfig,
+} from "@/components/ui/chart";
+import {
+  Bar as RechartsBar,
+  BarChart,
+  CartesianGrid,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
+  DEFECT_CLASSES,
+  type InspectionSummary,
+} from "@/types/inspection";
+
+const DECISION_CHART_CONFIG = {
+  PASS: { label: "PASS", color: "var(--color-decision-pass)" },
+  FAIL: { label: "FAIL", color: "var(--color-decision-fail)" },
+  REVIEW: { label: "REVIEW", color: "var(--color-decision-review)" },
+} satisfies ChartConfig;
+
+interface HourlyDecisions {
+  hour: string;
+  PASS: number;
+  FAIL: number;
+  REVIEW: number;
+}
+
+function aggregateDecisionsByHour(
+  inspections: InspectionSummary[]
+): HourlyDecisions[] {
+  const buckets = new Map<number, HourlyDecisions>();
+
+  for (const inspection of inspections) {
+    if (inspection.status !== "done" || inspection.decision === null) continue;
+
+    const timestamp = Date.parse(inspection.created_at);
+    if (!Number.isFinite(timestamp)) continue;
+
+    const hour = Math.floor(timestamp / 3_600_000) * 3_600_000;
+    let bucket = buckets.get(hour);
+
+    if (!bucket) {
+      bucket = {
+        hour: new Date(hour).toISOString(),
+        PASS: 0,
+        FAIL: 0,
+        REVIEW: 0,
+      };
+      buckets.set(hour, bucket);
+    }
+
+    bucket[inspection.decision] += 1;
+  }
+
+  return Array.from(buckets.values()).sort(
+    (a, b) => Date.parse(a.hour) - Date.parse(b.hour)
+  );
+}
+
+function formatHour(value: string): string {
+  return new Date(value).toLocaleString(undefined, {
+    timeZone: "UTC",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    hour12: false,
+  });
+}
 
 function Bar({
   label,
@@ -39,6 +114,17 @@ function Bar({
 
 export default function AnalyticsPage() {
   const { data, isLoading, isError, error, refetch } = useDashboardStats();
+  const {
+    data: history,
+    isLoading: isHistoryLoading,
+    isError: isHistoryError,
+    error: historyError,
+    refetch: refetchHistory,
+  } = useInspections();
+  const hourlyDecisions = useMemo(
+    () => aggregateDecisionsByHour(history?.inspections ?? []),
+    [history]
+  );
 
   return (
     <div className="space-y-6">
@@ -46,6 +132,64 @@ export default function AnalyticsPage() {
         title="Analytics"
         description="Inspection performance and defect distribution."
       />
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Decisions over time</CardTitle>
+          <p className="text-sm text-muted-foreground">
+            Completed inspections grouped by UTC hour.
+          </p>
+        </CardHeader>
+        <CardContent>
+          {isHistoryLoading ? (
+            <Loading label="Loading inspection history..." />
+          ) : isHistoryError ? (
+            <ErrorState error={historyError} onRetry={() => refetchHistory()} />
+          ) : hourlyDecisions.length === 0 ? (
+            <p className="py-8 text-center text-sm text-muted-foreground">
+              No completed inspections with decisions to chart.
+            </p>
+          ) : (
+            <ChartContainer
+              config={DECISION_CHART_CONFIG}
+              className="h-[280px] w-full aspect-auto"
+            >
+              <BarChart
+                data={hourlyDecisions}
+                accessibilityLayer
+                margin={{ top: 8, right: 12, left: -16, bottom: 4 }}
+              >
+                <CartesianGrid vertical={false} />
+                <XAxis
+                  dataKey="hour"
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={24}
+                  tickFormatter={formatHour}
+                />
+                <YAxis
+                  allowDecimals={false}
+                  tickLine={false}
+                  axisLine={false}
+                  width={32}
+                />
+                <ChartTooltip
+                  cursor={false}
+                  content={
+                    <ChartTooltipContent
+                      labelFormatter={(value) => `${formatHour(String(value))} UTC`}
+                    />
+                  }
+                />
+                <ChartLegend content={<ChartLegendContent />} />
+                <RechartsBar dataKey="PASS" stackId="decisions" fill="var(--color-PASS)" />
+                <RechartsBar dataKey="FAIL" stackId="decisions" fill="var(--color-FAIL)" />
+                <RechartsBar dataKey="REVIEW" stackId="decisions" fill="var(--color-REVIEW)" />
+              </BarChart>
+            </ChartContainer>
+          )}
+        </CardContent>
+      </Card>
 
       {isLoading ? (
         <Loading label="Loading analytics..." />
@@ -64,9 +208,9 @@ function AnalyticsContent({
   stats: NonNullable<ReturnType<typeof useDashboardStats>["data"]>;
 }) {
   const decisions = [
-    { name: "PASS", count: stats.pass_count, color: "bg-green-500" },
-    { name: "FAIL", count: stats.fail_count, color: "bg-red-500" },
-    { name: "REVIEW", count: stats.review_count, color: "bg-amber-500" },
+    { name: "PASS", count: stats.pass_count, color: "bg-decision-pass" },
+    { name: "FAIL", count: stats.fail_count, color: "bg-decision-fail" },
+    { name: "REVIEW", count: stats.review_count, color: "bg-decision-review" },
   ];
 
   const defectsByClass = DEFECT_CLASSES.map((name) => ({

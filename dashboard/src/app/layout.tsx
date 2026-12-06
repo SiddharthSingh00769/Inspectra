@@ -28,7 +28,7 @@ export default function RootLayout({
 
           <div className="min-h-screen md:pl-64">
             <Header />
-            <main className="mx-auto w-full max-w-7xl p-4 sm:p-5 md:p-8">
+            <main className="mx-auto w-full max-w-7xl p-4 sm:p-6 lg:p-8">
               {children}
             </main>
           </div>

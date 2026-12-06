@@ -45,21 +45,21 @@ export default function OverviewPage() {
             value={stats.data.pass_count}
             icon={CheckCircle}
             description="Boards passed"
-            iconColor="text-green-600"
+            iconColor="text-decision-pass"
           />
           <KpiCard
             title="FAIL"
             value={stats.data.fail_count}
             icon={AlertTriangle}
             description="Boards rejected"
-            iconColor="text-red-600"
+            iconColor="text-decision-fail"
           />
           <KpiCard
             title="REVIEW"
             value={stats.data.review_count}
             icon={Activity}
             description="Boards requiring review"
-            iconColor="text-amber-600"
+            iconColor="text-decision-review"
           />
           <div className="col-span-2 xl:col-span-1">
             <KpiCard
