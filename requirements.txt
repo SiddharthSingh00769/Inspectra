@@ -18,6 +18,8 @@ numpy==2.4.6
 # AWS storage helpers (backend/aws/), not yet wired into main.py.
 boto3==1.44.19
 
+# Simulator (M1) extras (pygame, requests) are in sim/requirements.txt.
+
 # Testing (httpx is also used by reference_builder --api)
 pytest
 httpx

@@ -8,7 +8,9 @@ pixel differences, thresholds them and extracts defect candidates.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
+from pathlib import Path
+from typing import Optional
 
 import cv2
 import numpy as np
@@ -22,6 +24,139 @@ MIN_DIFFERENCE = 30.0
 # Pixels this close to the edge of the aligned area are ignored:
 # interpolation there blends in the black border.
 EDGE_MARGIN_PX = 4
+
+
+@dataclass(frozen=True)
+class DetectionSettings:
+    """
+    OpenCV difference-detection settings: the "cv" section of
+    config/machine.yaml. Tune them with `python -m inspection.evaluate`.
+    """
+
+    # Smallest difference (0-255) that can count as a defect.
+    min_difference: float = MIN_DIFFERENCE
+    # Smallest defect area, in px at processing.px_per_mm.
+    min_blob_area: float = 20.0
+    # Gaussian blur before differencing (odd size; 1 = none).
+    blur_kernel: int = 5
+    # Open/close kernel that removes speckle and joins fragments.
+    morphology_kernel: int = 3
+    # Compare colour, not just brightness: in grey, a green solder-mask
+    # gap on a green copper trace can almost disappear.
+    colour_difference: bool = False
+    # Remove a global brightness/contrast change (lighting) before
+    # comparing.
+    match_lighting: bool = False
+    # Keep thin features the opening would erase (opens, spurs):
+    # differences narrower than the morphology kernel survive when
+    # they are at least this strong (0 = off).
+    thin_feature_difference: float = 0.0
+
+    @classmethod
+    def from_config(cls, config: Optional[dict]) -> "DetectionSettings":
+        section = (config or {}).get("cv") or {}
+        known = {item.name for item in fields(cls)}
+        unknown = set(section) - known
+
+        if unknown:
+            raise ValueError(
+                f"Unknown cv setting(s) in machine.yaml: {sorted(unknown)}"
+            )
+
+        return cls(**section)
+
+    def replace(self, **changes) -> "DetectionSettings":
+        values = {item.name: getattr(self, item.name) for item in fields(self)}
+        values.update(changes)
+        return DetectionSettings(**values)
+
+
+def load_detection_settings(path: Optional[Path] = None) -> DetectionSettings:
+    """The cv section of config/machine.yaml (defaults when absent)."""
+
+    from inspection.scan_plan import load_config
+
+    return DetectionSettings.from_config(load_config(path))
+
+
+def match_lighting(
+    image: np.ndarray, reference: np.ndarray, mask: np.ndarray
+) -> np.ndarray:
+    """
+    Returns the reference as it would look under the capture's lighting:
+    one gain and offset per channel, fitted by least squares over the
+    valid (aligned) pixels and refitted without the worst 5 % so defects
+    do not skew it, then clipped to 0-255 like the camera clips.
+
+    Changing the reference rather than the capture means a part of the
+    capture that the brighter light saturated is saturated in both, so
+    it does not show up as a difference, while a real defect still does.
+    """
+
+    valid = mask > 0
+
+    if valid.sum() < 100:
+        return reference
+
+    adjusted = reference.astype(np.float32)
+    channels = 1 if reference.ndim == 2 else reference.shape[2]
+
+    for channel in range(channels):
+        target = image if channels == 1 else image[:, :, channel]
+        source = adjusted if channels == 1 else adjusted[:, :, channel]
+
+        y = target[valid].astype(np.float32)
+        x = source[valid]
+
+        # Clipped capture pixels say nothing about the mapping.
+        usable = (y > 2) & (y < 253)
+        x, y = x[usable], y[usable]
+
+        if x.size < 100 or float(x.std()) < 1.0:
+            continue
+
+        gain, offset = np.polyfit(x, y, 1)
+        residual = np.abs(gain * x + offset - y)
+        keep = residual <= np.percentile(residual, 95)
+        gain, offset = np.polyfit(x[keep], y[keep], 1)
+
+        # Lighting changes are modest; a wild fit means something else
+        # (e.g. a wrong board) and is better left to show as differences.
+        if not 0.6 <= gain <= 1.6 or abs(offset) > 80:
+            continue
+
+        mapped = source * gain + offset
+
+        if channels == 1:
+            adjusted = mapped
+        else:
+            adjusted[:, :, channel] = mapped
+
+    return np.clip(adjusted, 0, 255).astype(np.uint8)
+
+
+def difference_map(
+    aligned: np.ndarray, reference: np.ndarray, colour: bool
+) -> np.ndarray:
+    """
+    Per-pixel difference, 0-255. In colour mode: the largest difference
+    over the L, a and b channels of CIE Lab, so a change of hue counts
+    even when brightness stays the same.
+    """
+
+    if not colour or aligned.ndim == 2 or reference.ndim == 2:
+        return cv2.absdiff(to_gray(reference), to_gray(aligned))
+
+    reference_lab = cv2.cvtColor(reference[:, :, :3], cv2.COLOR_BGR2LAB)
+    aligned_lab = cv2.cvtColor(aligned[:, :, :3], cv2.COLOR_BGR2LAB)
+    per_channel = cv2.absdiff(reference_lab, aligned_lab)
+
+    # a and b span a smaller range than L in OpenCV's 8-bit Lab, so they
+    # are scaled up to weigh about as much as a brightness change.
+    per_channel = per_channel.astype(np.float32)
+    per_channel[:, :, 1:] *= 2.0
+
+    return np.clip(per_channel.max(axis=2), 0, 255).astype(np.uint8)
 
 
 @dataclass
@@ -42,10 +177,11 @@ def detect_defects(
     reference_image: np.ndarray,
     image_px_per_mm: float,
     canonical_px_per_mm: float = 40.0,
-    min_blob_area: float = 20.0,
-    morphology_kernel_size: int = 3,
-    min_difference: float = MIN_DIFFERENCE,
-    blur_kernel_size: int = 5,
+    min_blob_area: Optional[float] = None,
+    morphology_kernel_size: Optional[int] = None,
+    min_difference: Optional[float] = None,
+    blur_kernel_size: Optional[int] = None,
+    settings: Optional[DetectionSettings] = None,
 ) -> DefectDetectionResult:
     """
     Detect visual differences between one inspection region and its
@@ -57,7 +193,26 @@ def detect_defects(
     The difference threshold is Otsu's, but never below min_difference
     grey levels: Otsu always splits an image in two, so on a clean
     board it would otherwise turn sensor noise into candidates.
+
+    `settings` (default: DetectionSettings()) holds every tuning knob;
+    the separate keyword arguments override single values.
     """
+
+    settings = (settings or DetectionSettings()).replace(**{
+        name: value
+        for name, value in (
+            ("min_blob_area", min_blob_area),
+            ("morphology_kernel", morphology_kernel_size),
+            ("min_difference", min_difference),
+            ("blur_kernel", blur_kernel_size),
+        )
+        if value is not None
+    })
+
+    min_blob_area = settings.min_blob_area
+    morphology_kernel_size = settings.morphology_kernel
+    min_difference = settings.min_difference
+    blur_kernel_size = settings.blur_kernel
 
     if inspection_image is None or reference_image is None:
         raise ValueError("Inspection and reference images are required")
@@ -82,24 +237,40 @@ def detect_defects(
         canonical_px_per_mm=canonical_px_per_mm,
     )
 
-    reference_gray = to_gray(reference_image)
-    aligned_gray = to_gray(alignment.image)
+    reference_view = reference_image
+    aligned_view = alignment.image
+
+    if reference_view.ndim != aligned_view.ndim:
+        reference_view = to_gray(reference_view)
+        aligned_view = to_gray(aligned_view)
+
+    if settings.match_lighting:
+        reference_view = match_lighting(
+            aligned_view, reference_view, alignment.mask
+        )
 
     # A light blur stops sensor noise and sub-pixel misalignment from
     # showing up as differences.
     if blur_kernel_size > 1:
         blur = (blur_kernel_size | 1, blur_kernel_size | 1)
-        reference_gray = cv2.GaussianBlur(reference_gray, blur, 0)
-        aligned_gray = cv2.GaussianBlur(aligned_gray, blur, 0)
+        reference_view = cv2.GaussianBlur(reference_view, blur, 0)
+        aligned_view = cv2.GaussianBlur(aligned_view, blur, 0)
 
     # 2. Calculate absolute pixel differences.
-    difference = cv2.absdiff(reference_gray, aligned_gray)
+    difference = difference_map(
+        aligned_view, reference_view, settings.colour_difference
+    )
 
     # Only compare where the inspection image covers the reference,
-    # away from the interpolated border.
+    # away from the interpolated border and from the reference's own
+    # edges (the board edge, where belt can show after sub-pixel
+    # alignment). The zero border makes erode trim the image edges too;
+    # by default it treats outside pixels as valid.
     valid_mask = cv2.erode(
         alignment.mask,
         np.ones((2 * EDGE_MARGIN_PX + 1, 2 * EDGE_MARGIN_PX + 1), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
     )
 
     # 3. Use only valid pixels when calculating Otsu's threshold.
@@ -137,11 +308,22 @@ def detect_defects(
         (morphology_kernel_size, morphology_kernel_size),
     )
 
-    threshold_image = cv2.morphologyEx(
+    opened = cv2.morphologyEx(
         threshold_image,
         cv2.MORPH_OPEN,
         kernel,
     )
+
+    if settings.thin_feature_difference > 0:
+        # Top-hat: what the opening removed. Keep the parts of it that
+        # are strong differences (a thin cut or stub), drop the speckle.
+        removed = cv2.subtract(threshold_image, opened)
+        strong_thin = (
+            (removed > 0) & (difference >= settings.thin_feature_difference)
+        )
+        opened[strong_thin] = 255
+
+    threshold_image = opened
 
     threshold_image = cv2.morphologyEx(
         threshold_image,

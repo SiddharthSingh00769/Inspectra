@@ -100,10 +100,10 @@ export function ReferenceUpload({
     <div
       className={`rounded-xl border-2 border-dashed p-3 sm:p-4 ${
         status.state === "done"
-          ? "border-green-300 bg-green-50/50"
+          ? "border-decision-pass/40 bg-decision-pass/8"
           : hasError
-            ? "border-red-300 bg-red-50/50"
-            : ""
+            ? "border-decision-fail/40 bg-decision-fail/8"
+            : "border-white/12 bg-white/2 hover:border-primary/40"
       }`}
     >
       <div className="mb-1 flex items-center justify-between gap-2">
@@ -178,10 +178,10 @@ export function ReferenceUpload({
       </p>
 
       {(fileError || sizeError) && (
-        <p className="mt-1 text-xs text-red-600">{fileError ?? sizeError}</p>
+        <p className="mt-1 text-xs text-decision-fail">{fileError ?? sizeError}</p>
       )}
       {status.state === "error" && (
-        <p className="mt-1 text-xs break-words text-red-600">{status.message}</p>
+        <p className="mt-1 text-xs break-words text-decision-fail">{status.message}</p>
       )}
     </div>
   );
@@ -190,11 +190,11 @@ export function ReferenceUpload({
 function StatusIcon({ status }: { status: UploadState }) {
   switch (status.state) {
     case "uploading":
-      return <Loader2 className="h-4 w-4 animate-spin text-blue-600" aria-label="Uploading" />;
+      return <Loader2 className="h-4 w-4 animate-spin text-primary" aria-label="Uploading" />;
     case "done":
-      return <CheckCircle2 className="h-4 w-4 text-green-600" aria-label="Uploaded" />;
+      return <CheckCircle2 className="h-4 w-4 text-decision-pass" aria-label="Uploaded" />;
     case "error":
-      return <XCircle className="h-4 w-4 text-red-600" aria-label="Upload failed" />;
+      return <XCircle className="h-4 w-4 text-decision-fail" aria-label="Upload failed" />;
     default:
       return null;
   }

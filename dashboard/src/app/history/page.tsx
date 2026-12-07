@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { History as HistoryIcon } from "lucide-react";
 
 import { useBoards, useInspections } from "@/hooks/use-inspection";
 import { InspectionTable } from "@/components/inspections/InspectionTable";
@@ -53,13 +54,14 @@ export default function HistoryPage() {
   return (
     <div className="space-y-6">
       <PageHeader
+        icon={HistoryIcon}
         title="Inspection History"
-        description="Browse previous PCB inspections."
+        description="Browse previous inspections by board and date range."
       />
 
       <Card>
         <CardHeader>
-          <CardTitle>Previous Inspections</CardTitle>
+          <CardTitle className="text-base">Previous inspections</CardTitle>
         </CardHeader>
         <CardContent className="space-y-5">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

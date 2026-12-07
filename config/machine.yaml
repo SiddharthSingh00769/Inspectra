@@ -19,6 +19,36 @@ camera:
   min_overlap: 0.2
   # How far the X axis can move the camera, in mm.
   x_travel_mm: 300
+  # X-axis move speed and how long the camera waits after a move before
+  # taking a frame (vibration settling), used by the simulator's timing.
+  x_speed_mm_s: 30
+  settle_s: 0.5
+  # Repeatability of one X move (+/- mm). The camera aims relative to the
+  # board (cancelling belt overshoot); the end frames reach this far past
+  # the board's edges (inspection.scan_plan.camera_targets).
+  x_repeatability_mm: 0.1
+
+conveyor:
+  belt_speed_mm_s: 50
+  # The belt stops this far after the IR sensor sees the board's leading
+  # edge; it then overshoots by 0 to processing.max_position_error_mm.
+  # Longer than the board, so a board at the scan station has fully
+  # cleared the sensor (a 53 mm board leaves a 47 mm gap) and the next
+  # board can trigger it.
+  ir_to_stop_mm: 100
+  # Distance from the scan station's stop to the reject servo
+  # (measure on the prototype).
+  stop_to_reject_mm: 120
+  # Gap between consecutive boards fed onto the belt.
+  board_spacing_mm: 80
+  # The MVP prototype handles one board at a time: the next board is
+  # fed only after the previous one has been sorted.
+  max_boards_on_belt: 1
+
+servo:
+  # Time to push a rejected board into the FAIL tray, and to return.
+  extend_s: 0.6
+  return_s: 0.6
 
 processing:
   # Every reference and inspection image is resampled to this resolution
@@ -36,14 +66,47 @@ upload:
   max_file_size_mb: 15
   allowed_extensions: [".jpg", ".jpeg", ".png", ".webp"]
 
+cv:
+  # OpenCV difference detection (inspection/defect_detection.py).
+  # Tune with: python -m inspection.evaluate --sweep [--lighting-jitter]
+  # On 60 synthetic boards these settings found 98.6 % of defects with
+  # no false alarms, also under +/-15 % lighting changes (grey-only
+  # comparison: 84 %, and 100+ false alarms per board under lighting).
+  # Smallest difference (0-255) that can count as a defect.
+  min_difference: 30
+  # Smallest defect area in px at processing.px_per_mm (10 px = 0.006 mm2).
+  min_blob_area: 10
+  # Gaussian blur before comparing (odd; 1 = none) and the open/close
+  # kernel that removes speckle.
+  blur_kernel: 5
+  morphology_kernel: 3
+  # Compare colour (CIE Lab), not only brightness: an open or a
+  # mousebite can be nearly invisible in grey.
+  colour_difference: true
+  # Model a global brightness/contrast change from the golden reference
+  # to the capture before comparing.
+  match_lighting: true
+  # Keep thin strong differences that the opening removes (0 = off).
+  thin_feature_difference: 0
+
 decision:
-  # Defects at or above this confidence FAIL the board;
-  # defects below it send the board to REVIEW.
+  # AI detections at or above this confidence FAIL the board.
   fail_confidence: 0.5
+  # AI detections below this are ignored as noise. Between the two the
+  # board goes to REVIEW. 0 = never ignore.
+  min_confidence: 0.0
+  # Per-class fail_confidence, e.g. {short: 0.4, spur: 0.6}; classes
+  # not listed use fail_confidence.
+  class_fail_confidence: {}
+  # Suggest both thresholds from labelled detections:
+  #   python -m inspection.evaluate --calibrate
 
 mock:
   # Stub inspection settings (used until M2/M3 are integrated).
   # seed: integer for reproducible random results, or null.
   seed: null
   # decision: force PASS / FAIL / REVIEW, or null for random.
-  decision: null
+  # PASS lets OpenCV decide alone (a difference from the golden board
+  # sends it to REVIEW), so simulator batch metrics mean something.
+  # null gives random decisions, for dashboard demos only.
+  decision: PASS

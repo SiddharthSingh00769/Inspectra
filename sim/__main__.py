@@ -14,11 +14,18 @@ def main():
             "--boards 20 --defect-rate 0.4"
         )
         print()
-        print("Visual simulation:")
-        print(
-            "  python -m sim visual "
-            "--boards 3 --defect-rate 0.4"
-        )
+        print("Visual simulation (one board at a time on the belt):")
+        print("  python -m sim visual --boards 3 --defect-rate 0.4")
+        print("  python -m sim visual --view 3d   (open /simulator in the dashboard)")
+        print()
+        print("Common options:")
+        print("  --api URL              backend (default $INSPECTRA_API_URL or http://127.0.0.1:8000)")
+        print("  --dataset deeppcb --deeppcb-dir DIR   real DeepPCB test pairs")
+        print("  --seed N               reproducible boards and camera errors")
+        print("  --headless             visual run without a window")
+        print("  --port N               3D state server port (default 8765)")
+        print()
+        print("Install: pip install -r requirements.txt -r sim/requirements.txt")
 
         return 0
 

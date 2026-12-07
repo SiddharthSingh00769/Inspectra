@@ -5,48 +5,101 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
+  Box,
   ClipboardList,
   History,
   LayoutDashboard,
   PlusCircle,
+  type LucideIcon,
 } from "lucide-react";
+import { cn } from "cn";
 
-export const navigation = [
-  { name: "Overview", href: "/overview", icon: LayoutDashboard },
-  { name: "Live Monitoring", href: "/live", icon: Activity },
-  { name: "Inspection Results", href: "/results", icon: ClipboardList },
-  { name: "History", href: "/history", icon: History },
-  { name: "Analytics", href: "/analytics", icon: BarChart3 },
-  { name: "PCB Registration", href: "/registration", icon: PlusCircle },
+interface NavItem {
+  name: string;
+  href: string;
+  icon: LucideIcon;
+  /** Shown as a small "live" marker. */
+  live?: boolean;
+}
+
+export const navigationGroups: { title: string; items: NavItem[] }[] = [
+  {
+    title: "Monitor",
+    items: [
+      { name: "Overview", href: "/overview", icon: LayoutDashboard },
+      { name: "Live Monitoring", href: "/live", icon: Activity, live: true },
+      { name: "Simulator 3D", href: "/simulator", icon: Box },
+    ],
+  },
+  {
+    title: "Inspect",
+    items: [
+      { name: "Inspection Results", href: "/results", icon: ClipboardList },
+      { name: "History", href: "/history", icon: History },
+      { name: "Analytics", href: "/analytics", icon: BarChart3 },
+    ],
+  },
+  {
+    title: "Setup",
+    items: [{ name: "PCB Registration", href: "/registration", icon: PlusCircle }],
+  },
 ];
+
+export const navigation = navigationGroups.flatMap((group) => group.items);
 
 export function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
 
   return (
-    <nav className="space-y-1.5 p-4">
-      {navigation.map((item) => {
-        const Icon = item.icon;
-        const active =
-          pathname === item.href || pathname.startsWith(`${item.href}/`);
+    <nav className="space-y-6 p-4">
+      {navigationGroups.map((group) => (
+        <div key={group.title}>
+          <p className="mb-2 px-3 text-[10px] font-semibold tracking-[0.14em] text-muted-foreground/70 uppercase">
+            {group.title}
+          </p>
+          <div className="space-y-1">
+            {group.items.map((item) => {
+              const Icon = item.icon;
+              const active =
+                pathname === item.href || pathname.startsWith(`${item.href}/`);
 
-        return (
-          <Link
-            key={item.href}
-            href={item.href}
-            onClick={onNavigate}
-            aria-current={active ? "page" : undefined}
-            className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
-              active
-                ? "bg-primary/10 text-primary"
-                : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-            }`}
-          >
-            <Icon className="h-5 w-5 shrink-0" />
-            {item.name}
-          </Link>
-        );
-      })}
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={onNavigate}
+                  aria-current={active ? "page" : undefined}
+                  className={cn(
+                    "group relative flex items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    active
+                      ? "bg-gradient-to-r from-primary/18 to-primary/3 text-foreground ring-1 ring-primary/20"
+                      : "text-muted-foreground hover:bg-white/5 hover:text-foreground"
+                  )}
+                >
+                  {active && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute top-2 bottom-2 left-0 w-[3px] rounded-r-full bg-primary shadow-[0_0_12px] shadow-primary"
+                    />
+                  )}
+                  <Icon
+                    className={cn(
+                      "size-[18px] shrink-0 transition-transform group-hover:scale-110",
+                      active ? "text-primary" : ""
+                    )}
+                  />
+                  <span className="flex-1">{item.name}</span>
+                  {item.live && (
+                    <span className="rounded-md bg-decision-pass/12 px-1.5 py-px text-[10px] font-semibold text-decision-pass">
+                      LIVE
+                    </span>
+                  )}
+                </Link>
+              );
+            })}
+          </div>
+        </div>
+      ))}
     </nav>
   );
 }

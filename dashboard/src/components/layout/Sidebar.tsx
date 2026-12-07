@@ -1,11 +1,19 @@
 import { Cpu } from "lucide-react";
 import { NavLinks } from "@/components/layout/NavLinks";
+import { BackendCard } from "@/components/layout/BackendCard";
 
 export function Brand() {
   return (
     <div className="flex items-center gap-3">
-      <Cpu className="h-7 w-7 text-primary" />
-      <span className="text-xl font-bold tracking-tight">Inspectra</span>
+      <div className="relative flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-chart-2 shadow-lg shadow-primary/25">
+        <Cpu className="size-5 text-primary-foreground" />
+      </div>
+      <div className="leading-tight">
+        <span className="block text-lg font-semibold tracking-tight">Inspectra</span>
+        <span className="block text-[10px] tracking-[0.16em] text-muted-foreground uppercase">
+          PCB Optical AOI
+        </span>
+      </div>
     </div>
   );
 }
@@ -13,8 +21,8 @@ export function Brand() {
 /** Desktop sidebar. On small screens the Header shows a menu button instead. */
 export function Sidebar() {
   return (
-    <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-sidebar-border bg-sidebar md:flex">
-      <div className="flex h-16 items-center border-b border-sidebar-border px-6">
+    <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-sidebar-border bg-sidebar/95 backdrop-blur-xl md:flex">
+      <div className="flex h-16 items-center px-5">
         <Brand />
       </div>
 
@@ -22,8 +30,8 @@ export function Sidebar() {
         <NavLinks />
       </div>
 
-      <div className="border-t border-sidebar-border px-6 py-5 text-xs text-muted-foreground">
-        Inspectra · Handle. Inspect. Trust.
+      <div className="p-4">
+        <BackendCard />
       </div>
     </aside>
   );

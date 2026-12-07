@@ -12,7 +12,8 @@ export const metadata: Metadata = {
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
-  themeColor: "#ffffff",
+  themeColor: "#151b27",
+  colorScheme: "dark",
 };
 
 export default function RootLayout({
@@ -21,14 +22,14 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" className="dark">
       <body className="antialiased">
         <QueryProvider>
           <Sidebar />
 
           <div className="min-h-screen md:pl-64">
             <Header />
-            <main className="mx-auto w-full max-w-7xl p-4 sm:p-6 lg:p-8">
+            <main className="mx-auto w-full max-w-[1400px] p-4 animate-in fade-in slide-in-from-bottom-2 duration-500 sm:p-6 lg:p-8">
               {children}
             </main>
           </div>

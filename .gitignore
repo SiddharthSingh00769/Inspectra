@@ -17,10 +17,7 @@ storage/*
 # Generated golden-reference crops (inspection/reference_builder.py)
 inspection/references/
 
-# M1 Simulation exclusions
-.venv/
-__pycache__/
-*.pyc
+# Simulator (M1) output
 sim/output/
 sim/input/
 inspectra_context.txt

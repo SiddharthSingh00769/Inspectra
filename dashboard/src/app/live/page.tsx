@@ -1,125 +1,171 @@
 "use client";
 
 import Link from "next/link";
-import {
-  Activity,
-  Check,
-  CircleAlert,
-  CircleCheck,
-  Clock3,
-  type LucideIcon,
-} from "lucide-react";
+import { Activity, ArrowRight, Check, Clock3, Cpu, Radio } from "lucide-react";
+import { cn } from "cn";
 
 import { useLiveStatus } from "@/hooks/use-inspection";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { MachineStatus } from "@/components/dashboard/MachineStatus";
-import { Progress } from "@/components/ui/progress";
-import { ErrorState, Loading, PageHeader } from "@/components/dashboard/QueryState";
+import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
+import { StatusPill } from "@/components/dashboard/StatusPill";
+import { CountUp } from "@/components/dashboard/Motion";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  EmptyState,
+  ErrorState,
+  PageHeader,
+} from "@/components/dashboard/QueryState";
 import type { InspectionStatus } from "@/types/inspection";
 
-const stageDetails: Record<
-  InspectionStatus,
-  { label: string; description: string; className: string; icon: LucideIcon }
-> = {
+const STAGE_TEXT: Record<InspectionStatus, { label: string; description: string }> = {
   receiving: {
     label: "Scanning regions",
-    description: "Camera region images are being received.",
-    className: "border-blue-200 bg-blue-50 text-blue-800",
-    icon: Activity,
+    description: "The camera is moving along the board and sending each region.",
   },
   inspecting: {
     label: "Processing",
-    description: "The inspection is comparing images and evaluating results.",
-    className: "border-violet-200 bg-violet-50 text-violet-800",
-    icon: Activity,
+    description: "OpenCV and the AI model are comparing the images with the golden board.",
   },
   done: {
     label: "Completed",
-    description: "The inspection has finished.",
-    className: "border-green-200 bg-green-50 text-green-800",
-    icon: CircleCheck,
+    description: "A decision has been made for this board.",
   },
   error: {
     label: "Error",
     description: "The inspection needs attention.",
-    className: "border-red-200 bg-red-50 text-red-800",
-    icon: CircleAlert,
   },
 };
 
-function MetricCard({
+function Metric({
   label,
+  icon: Icon,
   children,
 }: {
   label: string;
+  icon: typeof Activity;
   children: React.ReactNode;
 }) {
   return (
-    <Card>
-      <CardContent className="min-w-0 p-4 sm:p-5">
-        <p className="text-sm text-muted-foreground">{label}</p>
-        <div className="mt-2 min-h-8">{children}</div>
-      </CardContent>
-    </Card>
+    <div className="rounded-2xl border border-white/7 bg-card/80 p-4 shadow-lg shadow-black/20 sm:p-5">
+      <div className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+        <Icon className="size-3.5" />
+        {label}
+      </div>
+      <div className="mt-3 min-h-8">{children}</div>
+    </div>
+  );
+}
+
+/** Circular progress with the count in the middle. */
+function ProgressRing({ value, total }: { value: number; total: number }) {
+  const radius = 40;
+  const circumference = 2 * Math.PI * radius;
+  const share = total > 0 ? value / total : 0;
+
+  return (
+    <div className="relative size-28 shrink-0">
+      <svg viewBox="0 0 100 100" className="size-full -rotate-90">
+        <defs>
+          <linearGradient id="ring-grad" x1="0" x2="1" y1="0" y2="1">
+            <stop offset="0%" stopColor="var(--color-primary)" />
+            <stop offset="100%" stopColor="var(--color-chart-2)" />
+          </linearGradient>
+        </defs>
+        <circle cx="50" cy="50" r={radius} fill="none" stroke="oklch(1 0 0 / 7%)" strokeWidth="8" />
+        <circle
+          cx="50"
+          cy="50"
+          r={radius}
+          fill="none"
+          stroke="url(#ring-grad)"
+          strokeWidth="8"
+          strokeLinecap="round"
+          strokeDasharray={`${share * circumference} ${circumference}`}
+          className="transition-all duration-700"
+        />
+      </svg>
+      <div className="absolute inset-0 flex flex-col items-center justify-center">
+        <span className="text-2xl font-semibold">
+          <CountUp value={Math.round(share * 100)} suffix="%" />
+        </span>
+        <span className="text-[10px] text-muted-foreground tabular-nums">
+          {value}/{total} regions
+        </span>
+      </div>
+    </div>
   );
 }
 
 export default function LivePage() {
   const { data, isLoading, isError, error, refetch } = useLiveStatus();
+  const busy = data?.status === "receiving" || data?.status === "inspecting";
 
   return (
     <div className="space-y-6">
       <PageHeader
+        icon={Activity}
         title="Live Monitoring"
-        description="Latest inspection status and region progress. Refreshes every 2 seconds."
+        description="The board on the machine right now. Refreshes every 2 seconds."
+        actions={
+          <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
+            {busy ? "Inspection running" : "Waiting for a board"}
+          </StatusPill>
+        }
       />
 
       {isLoading ? (
-        <Loading label="Loading live status..." />
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} className="h-28 rounded-2xl" />
+          ))}
+        </div>
       ) : isError ? (
         <ErrorState error={error} onRetry={() => refetch()} />
       ) : data ? (
         <>
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4 sm:gap-4">
-            <MetricCard label="Latest PCB">
-              <p className="truncate text-lg font-bold sm:text-xl">
-                {data.board_id ?? "—"}
-              </p>
-            </MetricCard>
+          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
+            <Metric label="Latest PCB" icon={Cpu}>
+              <p className="truncate font-mono text-xl font-semibold">{data.board_id ?? "—"}</p>
+            </Metric>
 
-            <MetricCard label="Inspection stage">
+            <Metric label="Stage" icon={Activity}>
               {data.status ? (
-                <StageIndicator status={data.status} />
+                <StatusPill
+                  tone={data.status === "error" ? "offline" : data.status === "done" ? "online" : "busy"}
+                  pulse={busy}
+                  className="text-sm"
+                >
+                  {STAGE_TEXT[data.status].label}
+                </StatusPill>
               ) : (
-                <div className="flex items-center gap-2 text-sm font-semibold text-muted-foreground">
-                  <Clock3 className="size-4" />
-                  Waiting
-                </div>
-              )}
-            </MetricCard>
-
-            <MetricCard label="Last completed decision">
-              {data.last_decision ? (
-                <DecisionBadge decision={data.last_decision} />
-              ) : (
-                <span className="text-sm text-muted-foreground">
-                  No completed decision
+                <span className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Clock3 className="size-4" /> Waiting
                 </span>
               )}
-            </MetricCard>
+            </Metric>
 
-            <MetricCard label="Machine">
+            <Metric label="Last decision" icon={Check}>
+              {data.last_decision ? (
+                <DecisionBadge decision={data.last_decision} size="lg" />
+              ) : (
+                <span className="text-sm text-muted-foreground">No completed decision</span>
+              )}
+            </Metric>
+
+            <Metric label="Machine" icon={Radio}>
               <MachineStatus status={data.machine_status} compact />
-            </MetricCard>
+            </Metric>
           </div>
 
-          <Card>
-            <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          <Card className="relative">
+            <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-50" />
+            <CardHeader className="relative flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0">
-                <CardTitle>Latest inspection progress</CardTitle>
+                <CardTitle className="text-base">Inspection pipeline</CardTitle>
                 {data.inspection_id && (
-                  <p className="mt-1 break-all text-sm text-muted-foreground">
+                  <p className="mt-1 font-mono text-xs break-all text-muted-foreground">
                     {data.inspection_id}
                     {data.board_id ? ` · ${data.board_id}` : ""}
                   </p>
@@ -128,33 +174,48 @@ export default function LivePage() {
               {data.inspection_id && (
                 <Link
                   href={`/results/${data.inspection_id}`}
-                  className="shrink-0 text-sm font-medium text-blue-600 hover:underline"
+                  className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
                 >
-                  View inspection
+                  View inspection <ArrowRight className="size-4" />
                 </Link>
               )}
             </CardHeader>
 
-            <CardContent className="space-y-5">
+            <CardContent className="relative space-y-6">
               {data.inspection_id === null ? (
-                <div className="rounded-lg border border-dashed p-6 text-center">
-                  <p className="font-medium">
-                    {data.machine_status === "ONLINE"
-                      ? "No inspections yet"
-                      : "Backend is offline"}
-                  </p>
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    {data.machine_status === "ONLINE"
-                      ? "Inspection progress will appear here when the first run starts."
-                      : "Reconnect the backend to resume live monitoring."}
-                  </p>
-                </div>
-              ) : (
-                <InspectionProgress
-                  status={data.status}
-                  regionsReceived={data.regions_received}
-                  totalRegions={data.total_regions}
+                <EmptyState
+                  icon={data.machine_status === "ONLINE" ? Clock3 : Radio}
+                  title={data.machine_status === "ONLINE" ? "No inspections yet" : "Backend is offline"}
+                  description={
+                    data.machine_status === "ONLINE"
+                      ? "Progress will appear here when the first board arrives."
+                      : "Reconnect the backend to resume live monitoring."
+                  }
                 />
+              ) : (
+                <>
+                  <PipelineSteps status={data.status} sorted={data.status === "done"} />
+
+                  <div className="flex flex-col gap-5 rounded-2xl border border-white/7 bg-black/20 p-4 sm:flex-row sm:items-center">
+                    <ProgressRing value={Math.min(data.regions_received, data.total_regions)} total={data.total_regions} />
+                    <div className="min-w-0 flex-1">
+                      {data.status && (
+                        <>
+                          <p className="text-sm font-semibold">{STAGE_TEXT[data.status].label}</p>
+                          <p className="mt-1 text-sm text-muted-foreground">
+                            {STAGE_TEXT[data.status].description}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <RegionGrid
+                    status={data.status}
+                    received={data.regions_received}
+                    total={data.total_regions}
+                  />
+                </>
               )}
             </CardContent>
           </Card>
@@ -164,116 +225,68 @@ export default function LivePage() {
   );
 }
 
-function StageIndicator({ status }: { status: InspectionStatus }) {
-  const stage = stageDetails[status];
-  const Icon = stage.icon;
-  const isActive = status === "receiving" || status === "inspecting";
-
-  return (
-    <div
-      className={`inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm font-semibold ${stage.className}`}
-      aria-live="polite"
-    >
-      <Icon className={`size-4 shrink-0 ${isActive ? "animate-pulse" : ""}`} />
-      <span className="truncate">{stage.label}</span>
-    </div>
-  );
-}
-
-function InspectionProgress({
+function RegionGrid({
   status,
-  regionsReceived,
-  totalRegions,
+  received,
+  total,
 }: {
   status: InspectionStatus | null;
-  regionsReceived: number;
-  totalRegions: number;
+  received: number;
+  total: number;
 }) {
-  const total = Math.max(0, totalRegions);
-  const received = Math.min(total, Math.max(0, regionsReceived));
-  const percent = total > 0 ? Math.round((received / total) * 100) : 0;
-  const regionNumbers = Array.from({ length: total }, (_, index) => index + 1);
-  const stage = status ? stageDetails[status] : null;
+  if (total <= 0) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        No region progress is available for this inspection.
+      </p>
+    );
+  }
+
+  const done = Math.min(total, Math.max(0, received));
 
   return (
-    <>
-      {stage && (
-        <div className={`rounded-lg border p-3 sm:p-4 ${stage.className}`}>
-          <div className="flex items-start gap-3">
-            <stage.icon className="mt-0.5 size-4 shrink-0" />
-            <div>
-              <p className="text-sm font-semibold">{stage.label}</p>
-              <p className="mt-0.5 text-sm opacity-90">{stage.description}</p>
-            </div>
-          </div>
-        </div>
-      )}
+    <div>
+      <p className="mb-3 text-xs font-medium tracking-wide text-muted-foreground uppercase">
+        Camera regions · left to right
+      </p>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 lg:grid-cols-4 xl:grid-cols-6">
+        {Array.from({ length: total }, (_, index) => index + 1).map((region) => {
+          const isReceived = region <= done;
+          const isScanning = status === "receiving" && region === done + 1;
 
-      <div className="space-y-2" aria-live="polite">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <p className="text-sm font-medium">Camera regions received</p>
-          <p className="text-sm tabular-nums text-muted-foreground">
-            {received} / {total} ({percent}%)
-          </p>
-        </div>
-        <Progress
-          value={percent}
-          aria-label={`Camera regions received: ${received} of ${total}`}
-        />
-      </div>
-
-      {total === 0 ? (
-        <p className="text-sm text-muted-foreground">
-          No region progress is available for this inspection.
-        </p>
-      ) : (
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 lg:grid-cols-4 xl:grid-cols-6">
-          {regionNumbers.map((region) => {
-            const isReceived = region <= received;
-            const isScanning =
-              status === "receiving" && region === received + 1;
-
-            return (
-              <div
-                key={region}
-                className={`min-w-0 rounded-lg border p-3 sm:p-4 ${
-                  isReceived
-                    ? "border-green-200 bg-green-50 text-green-900"
-                    : isScanning
-                      ? "border-blue-200 bg-blue-50 text-blue-900"
-                      : "bg-muted/30 text-muted-foreground"
-                }`}
-              >
-                <div className="flex items-center gap-2">
-                  {isReceived ? (
-                    <Check className="size-4 shrink-0" aria-hidden="true" />
-                  ) : isScanning ? (
-                    <Activity
-                      className="size-4 shrink-0 animate-pulse"
-                      aria-hidden="true"
-                    />
-                  ) : (
-                    <span
-                      className="size-4 shrink-0 rounded-full border"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <p className="truncate text-sm font-semibold">
-                    Region {region}
-                  </p>
-                </div>
-                <p className="mt-2 pl-6 text-xs">
-                  {isReceived
-                    ? "Received"
-                    : isScanning
-                      ? "Scanning"
-                      : "Pending"}
-                </p>
+          return (
+            <div
+              key={region}
+              className={cn(
+                "relative min-w-0 overflow-hidden rounded-xl border p-3 transition-all duration-500 sm:p-4",
+                isReceived && "border-decision-pass/30 bg-decision-pass/10",
+                isScanning && "border-primary/50 bg-primary/10 shadow-[0_0_24px_-6px] shadow-primary/60",
+                !isReceived && !isScanning && "border-white/7 bg-white/2 text-muted-foreground"
+              )}
+            >
+              {isScanning && (
+                <span
+                  aria-hidden="true"
+                  className="animate-scan-sweep absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-primary/25 to-transparent"
+                />
+              )}
+              <div className="relative flex items-center gap-2">
+                {isReceived ? (
+                  <Check className="size-4 shrink-0 text-decision-pass" aria-hidden="true" />
+                ) : isScanning ? (
+                  <Activity className="size-4 shrink-0 animate-pulse text-primary" aria-hidden="true" />
+                ) : (
+                  <span className="size-4 shrink-0 rounded-full border border-white/20" aria-hidden="true" />
+                )}
+                <p className="truncate text-sm font-semibold">Region {region}</p>
               </div>
-            );
-          })}
-        </div>
-      )}
-    </>
+              <p className="relative mt-2 pl-6 text-xs text-muted-foreground">
+                {isReceived ? "Received" : isScanning ? "Scanning…" : "Pending"}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }

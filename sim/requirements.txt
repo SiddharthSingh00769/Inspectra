@@ -1,5 +1,6 @@
-pygame
-opencv-python
-numpy
-requests
-PyYAML
+# Simulator (M1). Install with the shared requirements:
+#   pip install -r requirements.txt -r sim/requirements.txt
+# OpenCV, NumPy and PyYAML come from the root requirements.txt (the
+# simulator imports inspection.scan_plan), so the versions always match.
+pygame==2.6.1
+requests==2.34.2

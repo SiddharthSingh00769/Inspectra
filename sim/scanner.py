@@ -1,23 +1,19 @@
 
 import cv2
 import json
+from pathlib import Path
 
-from sim.config import OUTPUT_DIR
-from sim.camera import VirtualCamera
-
-
-# Temporary simulation timing parameters
-CAMERA_SPEED_MM_S = 30.0
-CAPTURE_DELAY_S = 0.5
+from sim.config import CAMERA_SPEED_MM_S, CAPTURE_DELAY_S
 
 
 class ScanController:
 
-    def __init__(self, camera):
+    def __init__(self, camera, capture_dir):
 
         self.camera = camera
 
-        self.capture_dir = OUTPUT_DIR / "captures"
+        # One folder per scan, so boards never overwrite each other.
+        self.capture_dir = Path(capture_dir)
 
         self.capture_dir.mkdir(
             parents=True,
@@ -58,33 +54,19 @@ class ScanController:
 
         return len(self.results)
 
-    @property
-    def progress(self):
-
-        return (
-            self.captured_regions
-            / self.total_regions
-        )
-
     # ======================================
     # START AUTOMATIC SCANNING
     # ======================================
 
-    def start(self):
+    def start(self, overshoot_mm=None):
 
         if self.state != "IDLE":
 
             return
 
-        # Generate fresh actual camera positions
-        # for every new scan
-        self.camera.prepare_scan()
-
-        if not self.camera.validate_positions():
-
-            raise ValueError(
-                "Invalid camera scan positions."
-            )
+        # Place the board for this scan: the conveyor's overshoot
+        # shifts every camera position relative to the board.
+        self.camera.prepare_scan(overshoot_mm=overshoot_mm)
 
         self.state = "MOVING_CAMERA"
 
@@ -303,6 +285,12 @@ class ScanController:
                     "total_regions":
                         self.total_regions,
 
+                    "overshoot_mm":
+                        self.camera.overshoot_mm,
+
+                    "skew_deg":
+                        self.camera.skew_deg,
+
                     "regions":
                         self.results
                 },
@@ -324,102 +312,3 @@ class ScanController:
             f"Metadata saved to: "
             f"{metadata_path}"
         )
-
-
-# ==========================================
-# INDEPENDENT SCANNER TEST
-# ==========================================
-
-if __name__ == "__main__":
-
-    from sim.config import ROOT_DIR
-
-    camera = VirtualCamera(
-        image_path=(
-            ROOT_DIR
-            / "data"
-            / "golden_board.png"
-        ),
-        board_width_mm=53.0,
-        board_height_mm=27.0
-    )
-
-    scanner = ScanController(camera)
-
-    print("INSPECTRA Scan Controller Test")
-    print("------------------------------")
-
-    scanner.start()
-
-    elapsed_time = 0.0
-
-    dt = 0.01
-
-    while (
-        scanner.state != "SCAN_COMPLETE"
-        and elapsed_time < 30.0
-    ):
-
-        scanner.update(dt)
-
-        elapsed_time += dt
-
-    # Verify scanning completed
-    assert scanner.state == "SCAN_COMPLETE"
-
-    assert (
-        scanner.captured_regions
-        == scanner.total_regions
-    )
-
-    assert scanner.latest_image is not None
-
-    assert scanner.progress == 1.0
-
-    assert camera.validate_positions()
-
-    # Verify all captured regions
-    for metadata in scanner.results:
-
-        assert (
-            metadata["position_error_mm"]
-            <= camera.max_position_error_mm
-        )
-
-        assert abs(
-            metadata["scan_x_mm"]
-            - camera.get_actual_position(
-                metadata["region_no"]
-            )
-        ) < 0.000001
-
-        if (
-            metadata["overlap_with_previous"]
-            is not None
-        ):
-
-            assert (
-                metadata["overlap_with_previous"]
-                >= camera.camera.min_overlap - 1e-6
-            )
-
-    print(
-        f"\nSimulated scan time: "
-        f"{elapsed_time:.2f} seconds"
-    )
-
-    print(
-        f"Final camera position: "
-        f"{scanner.camera_x_mm:.2f} mm"
-    )
-
-    print(
-        f"Final state: "
-        f"{scanner.state}"
-    )
-
-    print("------------------------------")
-
-    print("Position synchronization passed!")
-
-    print("Scanner test passed!")

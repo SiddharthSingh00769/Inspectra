@@ -321,6 +321,45 @@ def plan_scan(
     )
 
 
+def camera_targets(
+    plan: ScanPlan,
+    board_offset_mm: float = 0.0,
+    repeatability_mm: float = 0.0,
+) -> list[float]:
+    """
+    Where to drive the X axis for each region, in machine mm (0 = the
+    planned position of region 1 for a board stopped exactly on target).
+
+    board_offset_mm: how far past its target the board stopped (belt
+    overshoot, known from the belt stepper's steps after the IR
+    trigger, or an encoder). Aiming relative to the board cancels it;
+    aiming at the plan alone would leave the board's first
+    board_offset_mm uninspected.
+
+    repeatability_mm: the X axis's +/- error per move. The first and
+    last frames are moved outwards by this much so the board's edges
+    stay inside them; the plan's position tolerance absorbs it. A
+    single-frame board's window is the board itself, so it is not moved.
+    """
+
+    margin = (
+        min(repeatability_mm, plan.camera.max_position_error_mm)
+        if plan.total_regions > 1
+        else 0.0
+    )
+    targets = []
+
+    for region in plan.regions:
+        x = region.x_mm
+        if region.region_no == 1:
+            x -= margin
+        elif region.region_no == plan.total_regions:
+            x += margin
+        targets.append(round(x + board_offset_mm, 3))
+
+    return targets
+
+
 # ------------------------------------------------------------
 # Coordinates
 # ------------------------------------------------------------

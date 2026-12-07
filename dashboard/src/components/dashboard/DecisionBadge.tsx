@@ -1,13 +1,19 @@
-import { Badge } from "@/components/ui/badge";
+import { cn } from "cn";
 import type { Decision, InspectionStatus } from "@/types/inspection";
 
-const styles: Record<Decision, string> = {
-  PASS:
-    "border-decision-pass/20 bg-decision-pass/10 text-decision-pass hover:bg-decision-pass/10",
-  FAIL:
-    "border-decision-fail/20 bg-decision-fail/10 text-decision-fail hover:bg-decision-fail/10",
-  REVIEW:
-    "border-decision-review/20 bg-decision-review/10 text-decision-review hover:bg-decision-review/10",
+const styles: Record<Decision, { pill: string; dot: string }> = {
+  PASS: {
+    pill: "border-decision-pass/30 bg-decision-pass/12 text-decision-pass",
+    dot: "bg-decision-pass",
+  },
+  FAIL: {
+    pill: "border-decision-fail/30 bg-decision-fail/12 text-decision-fail",
+    dot: "bg-decision-fail",
+  },
+  REVIEW: {
+    pill: "border-decision-review/30 bg-decision-review/12 text-decision-review",
+    dot: "bg-decision-review",
+  },
 };
 
 const pendingLabels: Record<InspectionStatus, string> = {
@@ -17,29 +23,51 @@ const pendingLabels: Record<InspectionStatus, string> = {
   error: "ERROR",
 };
 
+const base =
+  "inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap";
+
 /** Shows the decision, or the inspection status while there is none yet. */
 export function DecisionBadge({
   decision,
   status,
+  size = "default",
 }: {
   decision: Decision | null;
   status?: InspectionStatus;
+  size?: "default" | "lg";
 }) {
+  const large = size === "lg" && "h-8 px-3.5 text-sm";
+
   if (decision) {
-    return <Badge className={styles[decision]}>{decision}</Badge>;
+    return (
+      <span className={cn(base, styles[decision].pill, large)}>
+        <span className={cn("size-1.5 rounded-full", styles[decision].dot)} />
+        {decision}
+      </span>
+    );
   }
 
-  const label = status ? pendingLabels[status] : "PENDING";
+  const busy = status === "receiving" || status === "inspecting";
 
   return (
-    <Badge
-      className={
+    <span
+      className={cn(
+        base,
         status === "error"
-          ? "bg-red-50 text-red-600 hover:bg-red-50"
-          : "bg-slate-100 text-slate-600 hover:bg-slate-100"
-      }
+          ? "border-decision-fail/30 bg-decision-fail/12 text-decision-fail"
+          : busy
+            ? "border-primary/30 bg-primary/12 text-primary"
+            : "border-white/10 bg-white/5 text-muted-foreground",
+        large
+      )}
     >
-      {label}
-    </Badge>
+      <span
+        className={cn(
+          "size-1.5 rounded-full bg-current",
+          busy && "animate-pulse"
+        )}
+      />
+      {status ? pendingLabels[status] : "PENDING"}
+    </span>
   );
 }

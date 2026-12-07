@@ -42,6 +42,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from inspection.defect_detection import DetectionSettings  # noqa: E402
 from inspection.inspection import inspect_regions  # noqa: E402
 from inspection.preprocess import resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
@@ -95,6 +96,28 @@ ALLOWED_EXTENSIONS = {
 FAIL_CONFIDENCE = float(
     CONFIG.get("decision", {}).get("fail_confidence", 0.5)
 )
+
+# AI detections below this are ignored as noise (0 = keep all).
+MIN_CONFIDENCE = float(
+    CONFIG.get("decision", {}).get("min_confidence", 0.0)
+)
+
+# Per-class fail_confidence overrides, e.g. {"short": 0.4}.
+CLASS_FAIL_CONFIDENCE = {
+    str(name): float(value)
+    for name, value in (
+        CONFIG.get("decision", {}).get("class_fail_confidence") or {}
+    ).items()
+}
+
+if not 0 <= MIN_CONFIDENCE <= FAIL_CONFIDENCE <= 1:
+    raise RuntimeError(
+        "machine.yaml: need 0 <= decision.min_confidence <= "
+        "decision.fail_confidence <= 1"
+    )
+
+# OpenCV detection settings (the cv section of machine.yaml).
+CV_SETTINGS = DetectionSettings.from_config(CONFIG)
 
 MOCK_SEED = CONFIG.get("mock", {}).get("seed")
 
@@ -1036,6 +1059,7 @@ def cv_inspect(region_images: list[dict], board: dict) -> dict:
         ],
         canonical_px_per_mm=CAMERA.canonical_px_per_mm,
         stitch=False,
+        settings=CV_SETTINGS,
     )
 
 
@@ -1227,6 +1251,12 @@ def unexplained_cv_candidates(cv_candidates: list, ai_defects: list) -> list:
     ]
 
 
+def fail_threshold(defect_class: str) -> float:
+    """Confidence at or above which an AI defect of this class FAILs."""
+
+    return CLASS_FAIL_CONFIDENCE.get(defect_class, FAIL_CONFIDENCE)
+
+
 def decide(
     ai_defects: list,
     cv_candidates: Optional[list] = None,
@@ -1239,13 +1269,23 @@ def decide(
     found something the AI did not explain, or a region could not be
     checked.
 
-    - an AI defect at or above fail_confidence -> FAIL
+    - AI detections below decision.min_confidence are ignored as noise
+    - an AI defect at or above its class's fail confidence
+      (decision.class_fail_confidence, else fail_confidence) -> FAIL
     - otherwise any of: a low-confidence AI defect, a CV difference no
       AI defect overlaps, a region that could not be aligned -> REVIEW
     - otherwise -> PASS
     """
 
-    if any(defect["confidence"] >= FAIL_CONFIDENCE for defect in ai_defects):
+    ai_defects = [
+        defect for defect in ai_defects
+        if defect["confidence"] >= MIN_CONFIDENCE
+    ]
+
+    if any(
+        defect["confidence"] >= fail_threshold(defect.get("class", ""))
+        for defect in ai_defects
+    ):
         return "FAIL", []
 
     reasons = [failure["reason"] for failure in alignment_failures or []]
@@ -1253,9 +1293,12 @@ def decide(
     low_confidence = len(ai_defects)
 
     if low_confidence:
-        reasons.append(
-            f"{low_confidence} AI defect(s) below {FAIL_CONFIDENCE:g} confidence"
+        thresholds = {fail_threshold(defect.get("class", "")) for defect in ai_defects}
+        limit = (
+            f"{thresholds.pop():g} confidence" if len(thresholds) == 1
+            else "their class's fail confidence"
         )
+        reasons.append(f"{low_confidence} AI defect(s) below {limit}")
 
     unexplained = unexplained_cv_candidates(cv_candidates or [], ai_defects)
 

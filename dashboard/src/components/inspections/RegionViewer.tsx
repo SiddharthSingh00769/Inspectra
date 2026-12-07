@@ -3,13 +3,13 @@
 import { useState } from "react";
 import Image from "next/image";
 
-import { Button } from "@/components/ui/button";
+import { SegmentedControl } from "@/components/dashboard/SegmentedControl";
 import { formatLabel } from "@/components/dashboard/QueryState";
 import { resolveImageUrl } from "@/lib/api";
+import { DEFECT_COLORS } from "@/lib/stats";
 import type {
   CVCandidate,
   Defect,
-  DefectClass,
   RegionImage,
 } from "@/types/inspection";
 
@@ -26,15 +26,6 @@ interface OverlayBox {
   color: string;
   tooltip: string;
 }
-
-const DEFECT_COLORS: Record<DefectClass, string> = {
-  open: "#ef4444",
-  short: "#f97316",
-  mousebite: "#eab308",
-  spur: "#22c55e",
-  spurious_copper: "#06b6d4",
-  pin_hole: "#8b5cf6",
-};
 
 const CV_COLOR = "#facc15";
 
@@ -117,9 +108,17 @@ function RegionTile({
   );
 
   return (
-    <div className="rounded-lg border p-3">
+    <div className="rounded-xl border border-white/7 bg-black/20 p-3 transition-colors hover:border-white/15">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <p className="text-sm font-medium">Region {regionNumber}</p>
+        <p className="flex items-center gap-2 text-sm font-medium">
+          <span className="rounded-md bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold text-primary">R{regionNumber}</span>
+          Region {regionNumber}
+          {boxes.length > 0 && (
+            <span className="rounded-full bg-decision-fail/15 px-2 text-[11px] text-decision-fail">
+              {boxes.length} mark{boxes.length === 1 ? "" : "s"}
+            </span>
+          )}
+        </p>
         {region && (
           <p className="text-xs text-muted-foreground">
             x = {region.scan_x_mm.toFixed(2)} mm
@@ -132,7 +131,7 @@ function RegionTile({
 
       {region?.image_url && !failed ? (
         <div
-          className="relative w-full overflow-hidden rounded-md border bg-muted"
+          className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-black/40"
           style={{ aspectRatio: `${region.width_px} / ${region.height_px}` }}
         >
           <Image
@@ -171,7 +170,7 @@ function RegionTile({
           </svg>
         </div>
       ) : (
-        <div className="flex aspect-video items-center justify-center rounded-md bg-muted text-sm text-muted-foreground">
+        <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed border-white/10 bg-white/2 text-sm text-muted-foreground">
           Region image not available
         </div>
       )}
@@ -231,24 +230,14 @@ export function RegionViewer({
 
   return (
     <div className="space-y-4">
-      <div
-        className="flex flex-wrap items-center gap-2"
-        role="group"
-        aria-label="Choose defect overlays"
-      >
-        <span className="mr-1 text-sm font-medium">Show:</span>
-        {filters.map((filter) => (
-          <Button
-            key={filter.value}
-            type="button"
-            size="sm"
-            variant={sourceFilter === filter.value ? "default" : "outline"}
-            aria-pressed={sourceFilter === filter.value}
-            onClick={() => setSourceFilter(filter.value)}
-          >
-            {filter.label}
-          </Button>
-        ))}
+      <div className="flex flex-wrap items-center gap-3">
+        <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">Overlays</span>
+        <SegmentedControl
+          label="Choose defect overlays"
+          value={sourceFilter}
+          onChange={setSourceFilter}
+          segments={filters}
+        />
       </div>
 
       <div className="grid gap-4 sm:grid-cols-2">

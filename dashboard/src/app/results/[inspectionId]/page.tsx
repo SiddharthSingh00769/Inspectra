@@ -2,40 +2,123 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
+import {
+  ArrowLeft,
+  Bug,
+  CalendarClock,
+  Cpu,
+  Images,
+  ScanSearch,
+  Split,
+  TriangleAlert,
+  type LucideIcon,
+} from "lucide-react";
+import { cn } from "cn";
 
 import { useInspection } from "@/hooks/use-inspection";
 import { ApiError } from "@/lib/api";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
+import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
+  EmptyState,
   ErrorState,
   Loading,
   formatDate,
-  formatLabel,
 } from "@/components/dashboard/QueryState";
 import { DefectTable } from "@/components/inspections/DefectTable";
 import { RegionViewer } from "@/components/inspections/RegionViewer";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import type { Decision, Timings } from "@/types/inspection";
 
-const TIMING_LABELS: Record<string, string> = {
-  upload_ms: "Upload",
-  cv_inspection_ms: "CV inspection",
-  ai_inspection_ms: "AI inspection",
-  total_inspection_ms: "Total inspection",
+const HERO_GLOW: Record<Decision, string> = {
+  PASS: "from-decision-pass/20",
+  FAIL: "from-decision-fail/20",
+  REVIEW: "from-decision-review/20",
 };
 
 function BackLink() {
   return (
-    <Link href="/results" className="text-sm text-blue-600 hover:underline">
-      ← Back to results
+    <Link
+      href="/results"
+      className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-primary"
+    >
+      <ArrowLeft className="size-4" /> Back to results
     </Link>
   );
 }
 
-function Field({ label, value }: { label: string; value: React.ReactNode }) {
+function Stat({
+  icon: Icon,
+  label,
+  value,
+}: {
+  icon: LucideIcon;
+  label: string;
+  value: React.ReactNode;
+}) {
   return (
-    <div className="min-w-0">
-      <p className="text-sm text-muted-foreground">{label}</p>
-      <p className="truncate font-semibold">{value}</p>
+    <div className="flex min-w-0 items-center gap-3 rounded-xl border border-white/7 bg-black/20 px-3 py-2.5">
+      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-white/5 ring-1 ring-white/10">
+        <Icon className="size-4 text-muted-foreground" />
+      </div>
+      <div className="min-w-0">
+        <p className="text-[11px] text-muted-foreground">{label}</p>
+        <p className="truncate text-sm font-semibold">{value}</p>
+      </div>
+    </div>
+  );
+}
+
+const TIMING_PARTS: { key: keyof Timings; label: string; color: string }[] = [
+  { key: "upload_ms", label: "Upload", color: "var(--color-chart-3)" },
+  { key: "cv_inspection_ms", label: "CV inspection", color: "var(--color-primary)" },
+  { key: "ai_inspection_ms", label: "AI inspection", color: "var(--color-chart-2)" },
+];
+
+/** One bar split into the stages, with the total on the right. */
+function TimingBar({ timings }: { timings: Timings }) {
+  const parts = TIMING_PARTS.filter((part) => (timings[part.key] ?? 0) > 0);
+  const sum = parts.reduce((total, part) => total + (timings[part.key] ?? 0), 0);
+  const total = timings.total_inspection_ms ?? sum;
+
+  if (parts.length === 0) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        Timings are available once the inspection is done.
+      </p>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-baseline justify-between">
+        <p className="text-sm text-muted-foreground">Total inspection</p>
+        <p className="text-2xl font-semibold tabular-nums">
+          {total} <span className="text-sm font-normal text-muted-foreground">ms</span>
+        </p>
+      </div>
+      <div className="flex h-3 overflow-hidden rounded-full bg-white/6">
+        {parts.map((part) => (
+          <div
+            key={part.key}
+            title={`${part.label}: ${timings[part.key]} ms`}
+            className="h-full transition-all duration-700 first:rounded-l-full last:rounded-r-full hover:brightness-125"
+            style={{
+              width: `${((timings[part.key] ?? 0) / sum) * 100}%`,
+              background: part.color,
+            }}
+          />
+        ))}
+      </div>
+      <ul className="grid gap-2 sm:grid-cols-3">
+        {parts.map((part) => (
+          <li key={part.key} className="flex items-center gap-2 text-xs">
+            <span className="size-2.5 rounded-sm" style={{ background: part.color }} />
+            <span className="text-muted-foreground">{part.label}</span>
+            <span className="ml-auto font-medium tabular-nums">{timings[part.key]} ms</span>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -46,13 +129,13 @@ export default function InspectionDetailPage() {
     params.inspectionId
   );
 
-  if (isLoading) return <Loading label="Loading inspection details..." />;
+  if (isLoading) return <Loading label="Loading inspection details..." rows={6} />;
 
   if (isError && error instanceof ApiError && error.status === 404) {
     return (
       <div className="space-y-4">
-        <p>Inspection not found.</p>
         <BackLink />
+        <EmptyState icon={ScanSearch} title="Inspection not found" description="It may have been removed, or the backend was restarted." />
       </div>
     );
   }
@@ -66,75 +149,76 @@ export default function InspectionDetailPage() {
     );
   }
 
-  const timings = Object.entries(data.timings);
+  const cvCount = (data.cv_candidates ?? []).length;
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="min-w-0">
-          <BackLink />
-          <h1 className="mt-2 text-xl font-bold break-all sm:text-2xl">
-            Inspection {data.inspection_id}
-          </h1>
-          <p className="text-sm text-muted-foreground">PCB: {data.board_id}</p>
-        </div>
+      <BackLink />
 
-        <DecisionBadge decision={data.decision} status={data.status} />
-      </div>
+      <Card className="relative">
+        <div
+          aria-hidden="true"
+          className={cn(
+            "pointer-events-none absolute inset-0 bg-gradient-to-br via-transparent to-transparent",
+            data.decision ? HERO_GLOW[data.decision] : "from-primary/15"
+          )}
+        />
+        <CardContent className="relative space-y-6 py-2">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="min-w-0">
+              <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
+                Inspection
+              </p>
+              <h1 className="mt-1 font-mono text-2xl font-semibold break-all sm:text-3xl">
+                {data.inspection_id}
+              </h1>
+              <p className="mt-1 text-sm text-muted-foreground">
+                PCB <span className="font-medium text-foreground">{data.board_id}</span>
+                {" · "}
+                {formatDate(data.created_at)}
+              </p>
+            </div>
+            <DecisionBadge decision={data.decision} status={data.status} size="lg" />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <Stat icon={Images} label="Regions" value={`${data.regions_received} / ${data.total_regions}`} />
+            <Stat icon={Bug} label="Defects" value={data.defects.length} />
+            <Stat icon={ScanSearch} label="CV differences" value={cvCount} />
+            <Stat icon={Split} label="Sorted tray" value={data.sorted_tray ?? "—"} />
+            <Stat icon={Cpu} label="Model" value={data.model_version ?? "—"} />
+            <Stat icon={CalendarClock} label="Completed" value={data.completed_at ? formatDate(data.completed_at) : "—"} />
+            <Stat icon={CalendarClock} label="Sorted at" value={data.sorted_at ? formatDate(data.sorted_at) : "—"} />
+            <Stat icon={Cpu} label="Status" value={<span className="capitalize">{data.status}</span>} />
+          </div>
+
+          <PipelineSteps status={data.status} sorted={Boolean(data.sorted_tray)} compact />
+        </CardContent>
+      </Card>
 
       {data.status === "error" && data.error && (
         <ErrorState error={new Error(`Inspection failed: ${data.error}`)} />
       )}
 
       {data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
-        <Card className="border-l-4 border-l-decision-review bg-decision-review/5">
-          <CardHeader>
-            <CardTitle className="text-decision-review">
-              Why this board needs review
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ul className="list-disc space-y-1 pl-5 text-sm">
-              {data.review_reasons.map((reason) => (
-                <li key={reason}>{reason}</li>
-              ))}
-            </ul>
-          </CardContent>
-        </Card>
+        <div className="rounded-2xl border border-decision-review/30 bg-decision-review/10 p-4">
+          <p className="flex items-center gap-2 text-sm font-semibold text-decision-review">
+            <TriangleAlert className="size-4" /> Why this board needs review
+          </p>
+          <ul className="mt-2 list-disc space-y-1 pl-6 text-sm">
+            {data.review_reasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        </div>
       )}
 
       <Card>
         <CardHeader>
-          <CardTitle>Inspection Summary</CardTitle>
-        </CardHeader>
-        <CardContent className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <Field label="Status" value={<span className="capitalize">{data.status}</span>} />
-          <Field
-            label="Regions received"
-            value={`${data.regions_received}/${data.total_regions}`}
-          />
-          <Field label="Defects detected" value={data.defects.length} />
-          <Field
-            label="CV differences"
-            value={(data.cv_candidates ?? []).length}
-          />
-          <Field label="Model version" value={data.model_version ?? "—"} />
-          <Field label="Created" value={formatDate(data.created_at)} />
-          <Field
-            label="Completed"
-            value={data.completed_at ? formatDate(data.completed_at) : "—"}
-          />
-          <Field label="Sorted tray" value={data.sorted_tray ?? "—"} />
-          <Field
-            label="Sorted at"
-            value={data.sorted_at ? formatDate(data.sorted_at) : "—"}
-          />
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Scanned Regions</CardTitle>
+          <CardTitle className="text-base">Scanned regions</CardTitle>
+          <p className="text-xs text-muted-foreground">
+            AI defects are drawn in their class colour, OpenCV differences in yellow.
+          </p>
         </CardHeader>
         <CardContent>
           <RegionViewer
@@ -146,40 +230,25 @@ export default function InspectionDetailPage() {
         </CardContent>
       </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Detected Defects</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <DefectTable defects={data.defects} />
-        </CardContent>
-      </Card>
+      <div className="grid gap-4 lg:grid-cols-3">
+        <Card className="lg:col-span-2">
+          <CardHeader>
+            <CardTitle className="text-base">Detected defects</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <DefectTable defects={data.defects} />
+          </CardContent>
+        </Card>
 
-      <Card>
-        <CardHeader>
-          <CardTitle>Inspection Timings</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {timings.length === 0 ? (
-            <p className="text-sm text-muted-foreground">
-              Timings are available once the inspection is done.
-            </p>
-          ) : (
-            <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-              {timings.map(([key, value]) => (
-                <div key={key}>
-                  <p className="text-sm text-muted-foreground capitalize">
-                    {TIMING_LABELS[key] ?? formatLabel(key)}
-                  </p>
-                  <p className="mt-1 text-lg font-semibold sm:text-xl">
-                    {value} ms
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
-        </CardContent>
-      </Card>
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">Timings</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <TimingBar timings={data.timings} />
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }

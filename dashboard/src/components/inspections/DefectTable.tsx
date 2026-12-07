@@ -1,9 +1,21 @@
+import { ShieldCheck } from "lucide-react";
+
 import type { Defect } from "@/types/inspection";
 import {
+  ConfidenceBar,
   DefectCard,
+  DefectClassLabel,
   formatBoardPosition,
 } from "@/components/inspections/DefectCard";
-import { formatLabel } from "@/components/dashboard/QueryState";
+import { EmptyState } from "@/components/dashboard/QueryState";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 
 /** Defects have no id in the API, so build a stable key from their fields. */
 function defectKey(defect: Defect, index: number) {
@@ -13,9 +25,11 @@ function defectKey(defect: Defect, index: number) {
 export function DefectTable({ defects }: { defects: Defect[] }) {
   if (defects.length === 0) {
     return (
-      <p className="py-6 text-center text-sm text-muted-foreground">
-        No defects detected.
-      </p>
+      <EmptyState
+        icon={ShieldCheck}
+        title="No defects detected"
+        description="The AI model found nothing wrong on this board."
+      />
     );
   }
 
@@ -29,36 +43,41 @@ export function DefectTable({ defects }: { defects: Defect[] }) {
       </div>
 
       {/* Larger screens: table */}
-      <div className="hidden overflow-x-auto sm:block">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="border-b text-left text-muted-foreground">
-              <th className="p-3">Defect</th>
-              <th className="p-3">Region</th>
-              <th className="p-3">Confidence</th>
-              <th className="p-3">Source</th>
-              <th className="p-3">Position on board</th>
-              <th className="p-3">Bounding box (px)</th>
-            </tr>
-          </thead>
-
-          <tbody>
+      <div className="hidden sm:block">
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead>Defect</TableHead>
+              <TableHead>Region</TableHead>
+              <TableHead>Confidence</TableHead>
+              <TableHead>Source</TableHead>
+              <TableHead>Position on board</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
             {defects.map((defect, index) => (
-              <tr key={defectKey(defect, index)} className="border-b">
-                <td className="p-3 capitalize">{formatLabel(defect.class)}</td>
-                <td className="p-3">{defect.region_no}</td>
-                <td className="p-3">{(defect.confidence * 100).toFixed(1)}%</td>
-                <td className="p-3">{defect.source}</td>
-                <td className="p-3 whitespace-nowrap">
+              <TableRow key={defectKey(defect, index)} title={`Box (px): ${defect.bbox.join(", ")}`}>
+                <TableCell>
+                  <DefectClassLabel defect={defect} />
+                </TableCell>
+                <TableCell>
+                  <span className="rounded-md bg-white/5 px-2 py-0.5 text-xs">R{defect.region_no}</span>
+                </TableCell>
+                <TableCell>
+                  <ConfidenceBar value={defect.confidence} />
+                </TableCell>
+                <TableCell>
+                  <span className="rounded-md bg-chart-2/12 px-2 py-0.5 text-xs font-medium text-chart-2">
+                    {defect.source}
+                  </span>
+                </TableCell>
+                <TableCell className="text-muted-foreground">
                   {formatBoardPosition(defect.bbox_mm) ?? "–"}
-                </td>
-                <td className="p-3 whitespace-nowrap text-muted-foreground">
-                  {defect.bbox.join(", ")}
-                </td>
-              </tr>
+                </TableCell>
+              </TableRow>
             ))}
-          </tbody>
-        </table>
+          </TableBody>
+        </Table>
       </div>
     </>
   );

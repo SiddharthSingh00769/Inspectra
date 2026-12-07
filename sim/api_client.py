@@ -4,6 +4,8 @@ from pathlib import Path
 
 import requests
 
+from sim.config import DEFAULT_API_URL
+
 
 class APIError(RuntimeError):
     pass
@@ -13,10 +15,10 @@ class InspectraAPI:
 
     def __init__(
         self,
-        base_url="http://127.0.0.1:8000",
+        base_url=None,
         timeout=30
     ):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (base_url or DEFAULT_API_URL).rstrip("/")
         self.timeout = timeout
         self.session = requests.Session()
 
@@ -49,17 +51,8 @@ class InspectraAPI:
     def health(self):
         return self.request("GET", "/health")
 
-    def get_camera(self):
-        return self.request("GET", "/camera")
-
     def get_boards(self):
         return self.request("GET", "/boards")
-
-    def get_board(self, board_id):
-        return self.request(
-            "GET",
-            f"/boards/{board_id}"
-        )
 
     def register_board(
         self,
@@ -244,51 +237,3 @@ class InspectraAPI:
     def close(self):
 
         self.session.close()
-
-
-if __name__ == "__main__":
-
-    import json
-
-    api = InspectraAPI()
-
-    try:
-        print("INSPECTRA API CONNECTION TEST")
-        print("-----------------------------")
-
-        health = api.health()
-
-        print("\nBackend health:")
-        print(json.dumps(health, indent=4))
-
-        print("\nCamera configuration:")
-        print(
-            json.dumps(
-                api.get_camera(),
-                indent=4
-            )
-        )
-
-        print("\nRegistered boards:")
-        print(
-            json.dumps(
-                api.get_boards(),
-                indent=4
-            )
-        )
-
-        print("\nBackend statistics:")
-        print(
-            json.dumps(
-                api.get_stats(),
-                indent=4
-            )
-        )
-
-        assert health["status"] == "healthy"
-
-        print("\n-----------------------------")
-        print("API connection test passed!")
-
-    finally:
-        api.close()

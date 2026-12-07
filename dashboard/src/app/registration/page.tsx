@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2 } from "lucide-react";
+import { CheckCircle2, PlusCircle } from "lucide-react";
 
 import { ApiError, createBoard, uploadReference } from "@/lib/api";
 import { useBoards, useScanPlanPreview } from "@/hooks/use-inspection";
@@ -255,12 +255,13 @@ export default function RegistrationPage() {
   return (
     <div className="space-y-6">
       <PageHeader
+        icon={PlusCircle}
         title="PCB Registration"
         description="Register a PCB and upload a golden reference image for each camera position. The number of images depends on the board's size."
       />
 
       {successId && (
-        <div className="flex items-start gap-3 rounded-lg border border-green-200 bg-green-50 p-4 text-sm text-green-800">
+        <div className="flex items-start gap-3 rounded-xl border border-decision-pass/30 bg-decision-pass/10 p-4 text-sm text-decision-pass">
           <CheckCircle2 className="h-5 w-5 shrink-0" />
           <p>PCB {successId} registered with all reference images.</p>
         </div>
@@ -268,7 +269,7 @@ export default function RegistrationPage() {
 
       <Card className="w-full max-w-4xl">
         <CardHeader>
-          <CardTitle>New PCB</CardTitle>
+          <CardTitle className="text-base">New PCB</CardTitle>
         </CardHeader>
 
         <CardContent>
@@ -454,7 +455,7 @@ function RegisteredBoards() {
   return (
     <Card className="w-full max-w-4xl">
       <CardHeader>
-        <CardTitle>Registered PCBs</CardTitle>
+        <CardTitle className="text-base">Registered PCBs</CardTitle>
       </CardHeader>
       <CardContent>
         {isLoading ? (
@@ -486,7 +487,7 @@ function RegisteredBoards() {
                   </div>
                   <span
                     className={`text-xs font-medium ${
-                      complete ? "text-green-700" : "text-amber-700"
+                      complete ? "text-decision-pass" : "text-decision-review"
                     }`}
                   >
                     {board.reference_regions.length}/{board.total_regions} references

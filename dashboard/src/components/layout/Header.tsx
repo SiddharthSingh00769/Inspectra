@@ -1,21 +1,50 @@
 "use client";
 
-import { useState } from "react";
-import { Menu } from "lucide-react";
+import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
+import { ChevronRight, Clock, Menu } from "lucide-react";
 
 import { Brand } from "@/components/layout/Sidebar";
-import { NavLinks } from "@/components/layout/NavLinks";
+import { NavLinks, navigation } from "@/components/layout/NavLinks";
 import { MachineStatus } from "@/components/dashboard/MachineStatus";
+import { StatusPill } from "@/components/dashboard/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { useHealth } from "@/hooks/use-inspection";
 
+/** Local time, updated every second. Empty on the server to avoid a hydration mismatch. */
+function LiveClock() {
+  const [now, setNow] = useState<Date | null>(null);
+
+  useEffect(() => {
+    const update = () => setNow(new Date());
+    const first = setTimeout(update, 0);
+    const timer = setInterval(update, 1000);
+    return () => {
+      clearTimeout(first);
+      clearInterval(timer);
+    };
+  }, []);
+
+  return (
+    <span className="hidden items-center gap-1.5 rounded-full border border-white/7 bg-white/3 px-2.5 py-1 font-mono text-xs text-muted-foreground tabular-nums lg:inline-flex">
+      <Clock className="size-3.5" />
+      {now ? now.toLocaleTimeString([], { hour12: false }) : "--:--:--"}
+    </span>
+  );
+}
+
 export function Header() {
   const [menuOpen, setMenuOpen] = useState(false);
   const { data: online, isLoading } = useHealth();
+  const pathname = usePathname();
+  const page = navigation.find(
+    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
+  );
+  const isDetail = page && pathname !== page.href;
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md md:px-6">
+    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-white/6 bg-background/70 px-4 backdrop-blur-xl md:px-8">
       <div className="flex min-w-0 items-center gap-2">
         {/* Mobile navigation */}
         <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
@@ -33,7 +62,7 @@ export function Header() {
           </SheetTrigger>
 
           <SheetContent side="left" className="w-72 max-w-[85vw] bg-sidebar p-0">
-            <div className="flex h-16 items-center border-b px-6">
+            <div className="flex h-16 items-center px-5">
               <SheetTitle render={<div />}>
                 <Brand />
               </SheetTitle>
@@ -46,19 +75,35 @@ export function Header() {
           <Brand />
         </div>
 
-        <div className="hidden min-w-0 md:block">
-          <p className="truncate text-sm font-medium">Inspection Control Center</p>
-          <p className="truncate text-xs text-muted-foreground">
-            PCB Optical Inspection System
-          </p>
-        </div>
+        <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1.5 text-sm md:flex">
+          <span className="text-muted-foreground">Control Center</span>
+          {page && (
+            <>
+              <ChevronRight className="size-3.5 text-muted-foreground/60" />
+              <span className={isDetail ? "text-muted-foreground" : "font-medium"}>
+                {page.name}
+              </span>
+            </>
+          )}
+          {isDetail && (
+            <>
+              <ChevronRight className="size-3.5 text-muted-foreground/60" />
+              <span className="truncate font-medium">
+                {decodeURIComponent(pathname.split("/").pop() ?? "")}
+              </span>
+            </>
+          )}
+        </nav>
       </div>
 
-      {isLoading ? (
-        <span className="text-xs text-muted-foreground">Checking…</span>
-      ) : (
-        <MachineStatus status={online ? "ONLINE" : "OFFLINE"} compact />
-      )}
+      <div className="flex items-center gap-2.5">
+        <LiveClock />
+        {isLoading ? (
+          <StatusPill tone="idle">Checking…</StatusPill>
+        ) : (
+          <MachineStatus status={online ? "ONLINE" : "OFFLINE"} compact />
+        )}
+      </div>
     </header>
   );
 }

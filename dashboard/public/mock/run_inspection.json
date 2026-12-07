@@ -1,0 +1,8 @@
+{
+  "inspection_id": "INS-001",
+  "board_id": "PCB-001",
+  "status": "inspecting",
+  "message": "Inspection started",
+  "regions_received": 5,
+  "total_regions": 5
+}

@@ -1,0 +1,80 @@
+{
+  "message": "Board registered successfully",
+  "board_id": "PCB-001",
+  "status": "registered",
+  "total_regions": 5,
+  "scan_plan": {
+    "board_width_mm": 53,
+    "board_height_mm": 27,
+    "total_regions": 5,
+    "step_mm": 8.95,
+    "overlap": 0.4797,
+    "camera": {
+      "resolution_px": [
+        800,
+        1280
+      ],
+      "mm_per_px": 0.0215,
+      "native_px_per_mm": 46.512,
+      "fov_width_mm": 17.2,
+      "fov_height_mm": 27.52,
+      "min_overlap": 0.2,
+      "x_travel_mm": 300.0,
+      "canonical_px_per_mm": 40.0,
+      "min_px_per_mm": 20.0,
+      "max_position_error_mm": 3.0
+    },
+    "regions": [
+      {
+        "region_no": 1,
+        "x_mm": 0.0,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.0,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 2,
+        "x_mm": 8.95,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 3,
+        "x_mm": 17.9,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 4,
+        "x_mm": 26.85,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      },
+      {
+        "region_no": 5,
+        "x_mm": 35.8,
+        "width_mm": 17.2,
+        "overlap_with_previous": 0.4797,
+        "min_width_px": 344,
+        "min_height_px": 540,
+        "canonical_width_px": 688,
+        "canonical_height_px": 1080
+      }
+    ]
+  }
+}

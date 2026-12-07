@@ -1,19 +1,44 @@
+"""
+Virtual X-axis camera.
 
-import cv2
+The board sits on the belt, shifted along X by the belt's overshoot and
+slightly skewed, with belt visible around it. The camera moves to each
+planned position of the shared scan plan (inspection/scan_plan.py) and
+takes a full field-of-view frame (17.2 x 27.52 mm at 800 x 1280 px),
+vertically centred on the board. Positions are reported relative to the
+board, the way the backend expects scan_x_mm.
+
+The belt overshoots by 0..max_position_error_mm per board; the camera
+aims relative to the board (scan_plan.camera_targets), so that cancels
+out and each frame is off only by the X axis's repeatability (+/- per
+move). The first and last frames reach past the board's edges by that
+much, so no strip of the board goes unseen.
+"""
+
 import json
-import random
 import math
-
+import random
 from pathlib import Path
 
-from sim.config import ROOT_DIR, OUTPUT_DIR
+import cv2
+import numpy as np
+
+from sim.config import CAMERA_REPEATABILITY_MM
 from sim.image_effects import ImageEffects
 
 from inspection.scan_plan import (
     load_camera_config,
     plan_scan,
     actual_overlap,
+    camera_targets,
 )
+
+
+# Belt colour around the board (BGR).
+BELT_COLOR = (40, 40, 40)
+
+# Largest skew of the board on the belt, in degrees.
+MAX_SKEW_DEG = 1.0
 
 
 class VirtualCamera:
@@ -22,7 +47,8 @@ class VirtualCamera:
         self,
         image_path,
         board_width_mm,
-        board_height_mm
+        board_height_mm,
+        seed=None
     ):
 
         self.image_path = Path(image_path)
@@ -32,25 +58,29 @@ class VirtualCamera:
 
         self.camera = load_camera_config()
 
-        # Camera imperfections
+        self.rng = random.Random(seed)
+
+        # Sensor noise and lens blur. Rotation is not applied to
+        # frames: the board itself is skewed on the belt instead.
         self.effects = ImageEffects(
             noise_std=3.0,
             blur_kernel=3,
-            max_rotation_deg=2.0
+            max_rotation_deg=MAX_SKEW_DEG,
+            seed=self.rng.randrange(2 ** 32)
         )
+
+        self.max_skew_deg = MAX_SKEW_DEG
 
         self.enable_effects = True
 
-        # Camera positioning errors
         self.enable_position_error = True
 
         self.max_position_error_mm = (
             self.camera.max_position_error_mm
         )
 
-        self.rng = random.Random()
+        self.repeatability_mm = CAMERA_REPEATABILITY_MM
 
-        # Load PCB image
         self.image = cv2.imread(
             str(self.image_path)
         )
@@ -89,85 +119,149 @@ class VirtualCamera:
             self.camera
         )
 
+        # Frames are sampled at the camera's own resolution.
+        self.camera_px_per_mm = 1.0 / self.camera.mm_per_px
+
+        self.fov_height_mm = (
+            self.camera.resolution_px[1] * self.camera.mm_per_px
+        )
+
+        # Belt margin around the board: room for overshoot, skew and
+        # the part of the field of view above and below the board.
+        self.margin_mm = (
+            self.max_position_error_mm
+            + max(0.0, (self.fov_height_mm - self.board_height_mm) / 2)
+            + self.board_width_mm / 2 * math.sin(math.radians(MAX_SKEW_DEG))
+            + 2.0
+        )
+
+        self._board_px = cv2.resize(
+            self.image,
+            (
+                round(self.board_width_mm * self.camera_px_per_mm),
+                round(self.board_height_mm * self.camera_px_per_mm)
+            ),
+            interpolation=cv2.INTER_CUBIC
+        )
+
         self.actual_positions = {}
+        self.overshoot_mm = 0.0
+        self.skew_deg = 0.0
+        self.world = None
 
         self.prepare_scan()
+
+    # ======================================
+    # BOARD ON THE BELT
+    # ======================================
+
+    def _build_world(self):
+        """The skewed board on the belt, at camera resolution."""
+
+        ppm = self.camera_px_per_mm
+        margin_px = self.margin_mm * ppm
+
+        board_h, board_w = self._board_px.shape[:2]
+
+        world_size = (
+            math.ceil(board_w + 2 * margin_px),
+            math.ceil(board_h + 2 * margin_px)
+        )
+
+        center = (board_w / 2, board_h / 2)
+
+        matrix = cv2.getRotationMatrix2D(
+            center,
+            self.skew_deg,
+            1.0
+        )
+
+        matrix[0, 2] += margin_px
+        matrix[1, 2] += margin_px
+
+        self.world = cv2.warpAffine(
+            self._board_px,
+            matrix,
+            world_size,
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=BELT_COLOR
+        )
 
     # ======================================
     # GENERATE ACTUAL CAMERA POSITIONS
     # ======================================
 
-    def prepare_scan(self):
+    def prepare_scan(self, overshoot_mm=None, skew_deg=None):
+        """
+        Places the board for a new scan.
+
+        overshoot_mm: belt overshoot for this board (the conveyor's);
+                      random 0..max when position error is enabled.
+        skew_deg:     board skew; random within +/- MAX_SKEW_DEG when
+                      effects are enabled.
+        """
+
+        max_error = self.max_position_error_mm
+
+        if self.enable_position_error:
+
+            if overshoot_mm is None:
+                overshoot_mm = self.rng.uniform(0.0, max_error)
+
+            self.overshoot_mm = float(overshoot_mm)
+
+        else:
+
+            self.overshoot_mm = 0.0
+
+        if self.enable_effects:
+
+            if skew_deg is None:
+                skew_deg = self.rng.uniform(
+                    -self.max_skew_deg,
+                    self.max_skew_deg
+                )
+
+            self.skew_deg = float(skew_deg)
+
+        else:
+
+            self.skew_deg = 0.0
 
         self.actual_positions = {}
 
-        for region in self.plan.regions:
+        # The controller knows the overshoot (belt steps after the IR
+        # trigger) and aims relative to the board, so only the axis's
+        # repeatability is left, and the end frames reach past it.
+        targets = camera_targets(
+            self.plan,
+            board_offset_mm=self.overshoot_mm,
+            repeatability_mm=(
+                self.repeatability_mm if self.enable_position_error else 0.0
+            ),
+        )
 
-            planned_x = region.x_mm
+        for region, target in zip(self.plan.regions, targets):
 
-            actual_x = planned_x
+            # The board sits overshoot_mm further along, so the frame's
+            # position on the board is the target minus that.
+            x_on_board = target - self.overshoot_mm
 
-            is_first = (
-                region.region_no == 1
-            )
+            if self.enable_position_error:
 
-            is_last = (
-                region.region_no
-                == self.plan.total_regions
-            )
-
-            # Keep boundary regions fixed
-            if (
-                self.enable_position_error
-                and not is_first
-                and not is_last
-            ):
-
-                error = self.rng.uniform(
-                    0.0,
-                    self.max_position_error_mm
+                x_on_board += self.rng.uniform(
+                    -self.repeatability_mm,
+                    self.repeatability_mm
                 )
 
-                actual_x = planned_x + error
-
-                # Keep entire window on the PCB
-                maximum_x = (
-                    self.board_width_mm
-                    - region.width_mm
+                x_on_board = min(
+                    max(x_on_board, region.x_mm - max_error),
+                    region.x_mm + max_error
                 )
 
-                actual_x = min(
-                    actual_x,
-                    maximum_x
-                )
-
-                # Preserve backend's 3-decimal
-                # coordinate precision
-                actual_x = round(actual_x, 3)
-
-                actual_x = min(
-                    actual_x,
-                    maximum_x
-                )
-
-            self.actual_positions[
-                region.region_no
-            ] = actual_x
-
-        # Verify all neighbouring overlaps.
-        # Fall back to ideal positions if a
-        # generated scan violates constraints.
-        if not self.validate_positions():
-
-            self.actual_positions = {
-                region.region_no: region.x_mm
-                for region in self.plan.regions
-            }
-
-            print(
-                "Position error fallback: "
-                "using planned positions."
-            )
+            # The backend keeps 3 decimals.
+            self.actual_positions[region.region_no] = round(x_on_board, 3)
 
         if not self.validate_positions():
 
@@ -175,11 +269,14 @@ class VirtualCamera:
                 "Invalid camera scan positions."
             )
 
+        self._build_world()
+
     # ======================================
     # VALIDATE CAMERA POSITIONS
     # ======================================
 
     def validate_positions(self):
+        """Same checks as the backend's upload validation."""
 
         previous_x = None
 
@@ -189,28 +286,13 @@ class VirtualCamera:
                 region.region_no
             ]
 
-            error = abs(
-                actual_x - region.x_mm
-            )
-
             if not math.isfinite(actual_x):
 
                 return False
 
             if (
-                error
-                > self.max_position_error_mm
-            ):
-
-                return False
-
-            if actual_x < -1e-9:
-
-                return False
-
-            if (
-                actual_x + region.width_mm
-                > self.board_width_mm + 1e-9
+                abs(actual_x - region.x_mm)
+                > self.max_position_error_mm + 1e-9
             ):
 
                 return False
@@ -248,7 +330,13 @@ class VirtualCamera:
     # CAPTURE SINGLE REGION
     # ======================================
 
-    def capture_region(self, region_no):
+    def capture_region(self, region_no, board_only=False):
+        """
+        One frame at the region's actual position. board_only=True
+        keeps just the board's height (no belt above and below), which
+        is what a golden reference must cover: the backend reads a
+        reference's top row as the board's top edge.
+        """
 
         region = self.plan.region(
             region_no
@@ -262,79 +350,64 @@ class VirtualCamera:
             actual_x_mm - region.x_mm
         )
 
-        # Virtual camera output resolution
-        output_width = round(
-            region.width_mm
-            / self.camera.mm_per_px
-        )
+        ppm = self.camera_px_per_mm
 
-        output_height = round(
-            self.board_height_mm
-            / self.camera.mm_per_px
-        )
+        # Full field of view: the region's width (the whole FOV except
+        # on boards narrower than one frame) by the FOV height.
+        output_width = round(region.width_mm * ppm)
+        output_height = self.camera.resolution_px[1]
 
-        # Extract the actual physical window.
-        # Subpixel sampling preserves the
-        # intended window size and position.
-        scale_x = (
-            region.width_mm
-            * self.px_per_mm_x
-            / output_width
-        )
+        # Top-left of the frame on the board, in mm.
+        frame_x_mm = actual_x_mm
+        frame_y_mm = -(self.fov_height_mm - self.board_height_mm) / 2
 
-        scale_y = (
-            self.board_height_mm
-            * self.px_per_mm_y
-            / output_height
-        )
-
-        import numpy as np
-
+        # Frame pixel (u, v) shows world pixel (u + tx, v + ty).
         transform = np.array(
             [
-                [
-                    scale_x,
-                    0.0,
-                    actual_x_mm * self.px_per_mm_x
-                    + scale_x / 2 - 0.5
-                ],
-                [
-                    0.0,
-                    scale_y,
-                    scale_y / 2 - 0.5
-                ]
+                [1.0, 0.0, (frame_x_mm + self.margin_mm) * ppm],
+                [0.0, 1.0, (frame_y_mm + self.margin_mm) * ppm]
             ],
             dtype=np.float64
         )
 
         captured = cv2.warpAffine(
-            self.image,
+            self.world,
             transform,
             (output_width, output_height),
             flags=(
                 cv2.INTER_LINEAR
                 | cv2.WARP_INVERSE_MAP
             ),
-            borderMode=cv2.BORDER_REPLICATE
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=BELT_COLOR
         )
 
-        # Default ideal image metadata
         effects_metadata = {
-            "rotation_deg": 0.0,
             "noise_std": 0.0,
             "blur_kernel": 1
         }
 
-        # Apply camera imperfections
         if self.enable_effects:
 
-            captured, effects_metadata = (
-                self.effects.apply(captured)
+            captured, applied = self.effects.apply(
+                captured,
+                rotate=False
             )
+
+            effects_metadata = {
+                "noise_std": applied["noise_std"],
+                "blur_kernel": applied["blur_kernel"]
+            }
+
+        if board_only:
+
+            top = round(-frame_y_mm * ppm)
+            captured = captured[
+                top:top + round(self.board_height_mm * ppm)
+            ].copy()
 
         height, width = captured.shape[:2]
 
-        # Minimum resolution validation
         if (
             width < region.min_width_px
             or height < region.min_height_px
@@ -344,52 +417,30 @@ class VirtualCamera:
                 f"Region {region_no} is too small."
             )
 
-        # Calculate overlap with previous region
         overlap_with_previous = None
 
         if region_no > 1:
 
-            previous_x = (
-                self.get_actual_position(
-                    region_no - 1
-                )
-            )
-
-            overlap_with_previous = (
-                actual_overlap(
-                    previous_x,
-                    actual_x_mm,
-                    region.width_mm
-                )
+            overlap_with_previous = actual_overlap(
+                self.get_actual_position(region_no - 1),
+                actual_x_mm,
+                region.width_mm
             )
 
         metadata = {
             "region_no": region.region_no,
-
             "planned_x_mm": region.x_mm,
-
             "scan_x_mm": actual_x_mm,
-
             "width_mm": region.width_mm,
-
-            "position_error_mm": round(
-                position_error_mm,
-                6
-            ),
-
-            "overlap_with_previous":
-                overlap_with_previous,
-
+            "position_error_mm": round(position_error_mm, 6),
+            "overshoot_mm": round(self.overshoot_mm, 4),
+            "overlap_with_previous": overlap_with_previous,
             "image_width_px": width,
-
             "image_height_px": height,
-
-            "effects_enabled":
-                self.enable_effects,
-
-            "position_error_enabled":
-                self.enable_position_error,
-
+            "effects_enabled": self.enable_effects,
+            "position_error_enabled": self.enable_position_error,
+            # Skew of the board on the belt (the frame is not rotated).
+            "rotation_deg": round(self.skew_deg, 4),
             **effects_metadata
         }
 
@@ -399,13 +450,15 @@ class VirtualCamera:
     # CAPTURE ALL REGIONS
     # ======================================
 
-    def capture_all(self):
+    def capture_all(self, capture_dir, overshoot_mm=None):
+        """
+        Scans the whole board into capture_dir (one folder per scan, so
+        boards never share or overwrite each other's frames).
+        """
 
-        self.prepare_scan()
+        self.prepare_scan(overshoot_mm=overshoot_mm)
 
-        capture_dir = (
-            OUTPUT_DIR / "captures"
-        )
+        capture_dir = Path(capture_dir)
 
         capture_dir.mkdir(
             parents=True,
@@ -414,7 +467,11 @@ class VirtualCamera:
 
         results = []
 
-        print("\nStarting camera scan...")
+        print(
+            f"\nStarting camera scan "
+            f"(overshoot {self.overshoot_mm:.2f} mm, "
+            f"skew {self.skew_deg:+.2f} deg)..."
+        )
 
         for region in self.plan.regions:
 
@@ -432,12 +489,10 @@ class VirtualCamera:
                 capture_dir / filename
             )
 
-            saved = cv2.imwrite(
+            if not cv2.imwrite(
                 str(output_path),
                 captured
-            )
-
-            if not saved:
+            ):
 
                 raise IOError(
                     f"Cannot save {output_path}"
@@ -457,137 +512,25 @@ class VirtualCamera:
                 f"{metadata['position_error_mm']:.2f} mm"
             )
 
-            if (
-                metadata["overlap_with_previous"]
-                is not None
-            ):
-
-                print(
-                    f"  Actual overlap: "
-                    f"{metadata['overlap_with_previous'] * 100:.2f}%"
-                )
-
-        metadata_path = (
-            capture_dir
-            / "capture_metadata.json"
-        )
-
         with open(
-            metadata_path,
+            capture_dir / "capture_metadata.json",
             "w",
             encoding="utf-8"
         ) as file:
 
             json.dump(
                 {
-                    "board_width_mm":
-                        self.board_width_mm,
-
-                    "board_height_mm":
-                        self.board_height_mm,
-
-                    "total_regions":
-                        self.plan.total_regions,
-
-                    "regions":
-                        results
+                    "board_width_mm": self.board_width_mm,
+                    "board_height_mm": self.board_height_mm,
+                    "total_regions": self.plan.total_regions,
+                    "overshoot_mm": self.overshoot_mm,
+                    "skew_deg": self.skew_deg,
+                    "regions": results
                 },
                 file,
                 indent=4
             )
 
-        print("\nCamera scan completed!")
-
-        print(
-            f"Images saved to: {capture_dir}"
-        )
+        print("Camera scan completed")
 
         return results
-
-
-# ==========================================
-# INDEPENDENT CAMERA TEST
-# ==========================================
-
-if __name__ == "__main__":
-
-    camera = VirtualCamera(
-        image_path=(
-            ROOT_DIR
-            / "data"
-            / "golden_board.png"
-        ),
-        board_width_mm=53.0,
-        board_height_mm=27.0
-    )
-
-    print("INSPECTRA Camera Position Test")
-    print("------------------------------")
-
-    print(
-        f"Source image: "
-        f"{camera.image_width} x "
-        f"{camera.image_height} px"
-    )
-
-    print(
-        f"Total regions: "
-        f"{camera.plan.total_regions}"
-    )
-
-    print(
-        f"Maximum position error: "
-        f"{camera.max_position_error_mm} mm"
-    )
-
-    print(
-        f"Minimum overlap: "
-        f"{camera.camera.min_overlap * 100:.0f}%"
-    )
-
-    print(
-        f"Position errors enabled: "
-        f"{camera.enable_position_error}"
-    )
-
-    results = camera.capture_all()
-
-    assert (
-        len(results)
-        == camera.plan.total_regions
-    )
-
-    assert camera.validate_positions()
-
-    for metadata in results:
-
-        assert (
-            0.0
-            <= metadata["position_error_mm"]
-            <= camera.max_position_error_mm
-        )
-
-        assert abs(
-            metadata["rotation_deg"]
-        ) <= camera.effects.max_rotation_deg
-
-        if (
-            metadata["overlap_with_previous"]
-            is not None
-        ):
-
-            assert (
-                metadata["overlap_with_previous"]
-                >= camera.camera.min_overlap - 1e-6
-            )
-
-    # Test 100 additional random scan plans
-    for _ in range(100):
-
-        camera.prepare_scan()
-
-        assert camera.validate_positions()
-
-    print("------------------------------")
-    print("100 random position plans passed!")
-    print("Camera position test passed!")

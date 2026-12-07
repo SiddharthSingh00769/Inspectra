@@ -476,6 +476,20 @@ def test_decision_rules(monkeypatch):
     ]
 
 
+def test_decision_thresholds_from_config(monkeypatch):
+    noise = {"class": "spur", "confidence": 0.1, "bbox_mm": [0, 0, 1, 1]}
+    short = {"class": "short", "confidence": 0.42, "bbox_mm": [0, 0, 1, 1]}
+
+    # Below min_confidence: ignored, so the board passes.
+    monkeypatch.setattr(main, "MIN_CONFIDENCE", 0.2)
+    assert main.decide([noise], [], []) == ("PASS", [])
+
+    # 0.42 is under the general 0.5 but over the class's own 0.4.
+    assert main.decide([short], [], [])[0] == "REVIEW"
+    monkeypatch.setattr(main, "CLASS_FAIL_CONFIDENCE", {"short": 0.4})
+    assert main.decide([short], [], [])[0] == "FAIL"
+
+
 def test_mock_decision_is_random_when_not_configured(monkeypatch):
     monkeypatch.setattr(main, "MOCK_DECISION", None)
     monkeypatch.setattr(main, "mock_rng", __import__("random").Random(1))

@@ -38,6 +38,7 @@ For a board of `W x H` mm and a camera field of view `FOV_x x FOV_y` mm (`resolu
 
 - The board must fit the field of view vertically (`H <= FOV_y`); otherwise registration fails with `422`.
 - Neighbouring frames must overlap so the region images can be **stitched** into one board image. The plan keeps at least `min_overlap` even when two neighbouring frames are off by up to `max_position_error_mm` (belt overshoot): `max_step = FOV_x * (1 - min_overlap) - max_position_error_mm`.
+- The camera aims **relative to the board**: `inspection.scan_plan.camera_targets(plan, board_offset_mm, repeatability_mm)` adds the measured belt overshoot to every planned position, and moves the first and last frames outwards by the X axis's repeatability, so the board's edges are always inside a frame. Aiming at the plan alone would leave the first 0-3 mm of every board uninspected.
 - `total_regions` = `1` if `W <= FOV_x`, else `ceil((W - FOV_x) / max_step) + 1`.
 - Frames are spaced evenly: `step_mm = (W - FOV_x) / (total_regions - 1)` and region `n` is taken at `x_mm = (n - 1) * step_mm`. The last frame ends exactly at the board edge. `overlap` is the planned overlap (`1 - step_mm / FOV_x`).
 - On upload, the backend checks the **actual** overlap between a frame and its already-uploaded neighbours (from their `scan_x_mm`) and rejects the frame (`422`) if it is below `min_overlap`.
@@ -349,6 +350,8 @@ Also available:
   "status": "uploaded"
 }
 ```
+
+A reference image covers exactly the board area of its region: the region's width by the board's full height, top row = the board's top edge (no belt above or below). Camera frames may be taller; the backend finds the reference inside them.
 
 The board's `reference_regions` list is updated automatically. `python -m inspection.reference_builder` cuts these crops from one golden-board image and can upload them (`--api`).
 

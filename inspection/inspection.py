@@ -19,7 +19,9 @@ sent to REVIEW with a reason.
 
 from __future__ import annotations
 
-from inspection.defect_detection import detect_defects
+from typing import Optional
+
+from inspection.defect_detection import DetectionSettings, detect_defects
 from inspection.preprocess import AlignmentError
 from inspection.scan_plan import (
     region_bbox_to_board_mm,
@@ -34,10 +36,11 @@ CV_CLASS = "visual_difference"
 def inspect_regions(
     regions: list[dict],
     canonical_px_per_mm: float = 40.0,
-    min_blob_area: float = 20.0,
+    min_blob_area: Optional[float] = None,
     duplicate_iou_threshold: float = 0.5,
     stitch: bool = True,
     refine_stitching: bool = True,
+    settings: Optional[DetectionSettings] = None,
 ) -> dict:
     """
     Process captured PCB regions against golden references.
@@ -57,6 +60,9 @@ def inspect_regions(
     canonical_px_per_mm (the reference's frame); "bbox_mm" is on the
     board, measured from the planned position, because alignment has
     already removed any camera overshoot.
+
+    `settings` are the OpenCV detection settings (the cv section of
+    machine.yaml); min_blob_area, when given, overrides theirs.
     """
 
     if not regions:
@@ -112,6 +118,7 @@ def inspect_regions(
                 image_px_per_mm=image_px_per_mm,
                 canonical_px_per_mm=canonical_px_per_mm,
                 min_blob_area=min_blob_area,
+                settings=settings,
             )
 
         except (AlignmentError, ValueError) as exc:
@@ -229,7 +236,8 @@ def inspect_region(
     scan_x_mm: float,
     image_px_per_mm: float,
     canonical_px_per_mm: float = 40.0,
-    min_blob_area: float = 20.0,
+    min_blob_area: Optional[float] = None,
+    settings: Optional[DetectionSettings] = None,
 ) -> dict:
     """Convenience function for inspecting one region (no stitching)."""
 
@@ -244,4 +252,5 @@ def inspect_region(
         canonical_px_per_mm=canonical_px_per_mm,
         min_blob_area=min_blob_area,
         stitch=False,
+        settings=settings,
     )
