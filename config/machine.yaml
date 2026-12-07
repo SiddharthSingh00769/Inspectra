@@ -89,6 +89,48 @@ cv:
   # Keep thin strong differences that the opening removes (0 = off).
   thin_feature_difference: 0
 
+overview:
+  # Stage A: the preliminary sweep that finds an unknown board's size
+  # and identifies it (inspection/overview_scanner.py). Machine X = 0 is
+  # the stopper (the board's nominal leading edge); the board stays still.
+  # First camera position, mm. Before the stopper, so the board's leading
+  # edge is inside the first frame even if the board sits a little early.
+  start_x_mm: -5.0
+  # Camera step between overview frames, mm. null = camera.max_step_mm
+  # (FOV x (1 - min_overlap) - max_position_error_mm); larger is refused.
+  step_mm: null
+  # Background needed after the board's far edge to call it found, mm.
+  end_margin_mm: 1.0
+  # Resolution the overview is stitched and measured at (px/mm).
+  px_per_mm: 20
+  # Colour of the fixture / belt around the board (BGR), measured with
+  # the fixture empty. The board must contrast with it in colour.
+  background_bgr: [40, 40, 40]
+  # Lab distance (lightness weighted 0.5) above which a pixel is board.
+  board_colour_distance: 30
+  # Size estimates below this confidence are not used (0..1).
+  min_boundary_confidence: 0.8
+  # Relative uncertainty of camera.mm_per_px (calibration), used in the
+  # reported size uncertainty.
+  scale_uncertainty: 0.005
+
+identification:
+  # Matching the overview against registered designs
+  # (inspection/board_identifier.py).
+  # Resolution designs are compared at (px/mm).
+  px_per_mm: 8
+  # Combined score (0..1) needed for MATCH.
+  match_score: 0.7
+  # Best score below this: UNKNOWN (no registered design matches).
+  unknown_score: 0.4
+  # MATCH also needs the best design to beat the runner-up by this much;
+  # otherwise UNCERTAIN (similar-looking designs).
+  min_margin: 0.08
+  # Largest accepted difference between the measured size and the
+  # registered size, mm, on top of the measurement's own uncertainty.
+  # Bigger differences send the board to the operator.
+  dimension_tolerance_mm: 1.0
+
 decision:
   # AI detections at or above this confidence FAIL the board.
   fail_confidence: 0.5

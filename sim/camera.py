@@ -194,7 +194,8 @@ class VirtualCamera:
 
     def prepare_scan(self, overshoot_mm=None, skew_deg=None):
         """
-        Places the board for a new scan.
+        Places the board for a new scan and aims the camera at the plan,
+        assuming the overshoot is known exactly (see aim()).
 
         overshoot_mm: belt overshoot for this board (the conveyor's);
                       random 0..max when position error is enabled.
@@ -229,14 +230,38 @@ class VirtualCamera:
 
             self.skew_deg = 0.0
 
+        self._build_world()
+        self.aim()
+
+    def aim(self, board_offset_mm=None, plan=None):
+        """
+        Works out where each detailed frame lands on the board, without
+        moving the board.
+
+        board_offset_mm: where the controller believes the board's
+                         leading edge is (machine mm): measured by the
+                         overview sweep for an identified board, else
+                         the true overshoot (belt steps after the IR
+                         trigger).
+        plan:            the scan plan to follow, e.g. the identified
+                         design's registered plan; default: this board's.
+        """
+
+        if plan is not None:
+            self.plan = plan
+
+        max_error = self.max_position_error_mm
+        offset = self.overshoot_mm if board_offset_mm is None else board_offset_mm
+        self.aimed_offset_mm = float(offset)
+
         self.actual_positions = {}
 
-        # The controller knows the overshoot (belt steps after the IR
-        # trigger) and aims relative to the board, so only the axis's
-        # repeatability is left, and the end frames reach past it.
+        # The controller aims relative to the board, so only the axis's
+        # repeatability (and any error in the offset) is left, and the
+        # end frames reach past it.
         targets = camera_targets(
             self.plan,
-            board_offset_mm=self.overshoot_mm,
+            board_offset_mm=offset,
             repeatability_mm=(
                 self.repeatability_mm if self.enable_position_error else 0.0
             ),
@@ -268,8 +293,6 @@ class VirtualCamera:
             raise ValueError(
                 "Invalid camera scan positions."
             )
-
-        self._build_world()
 
     # ======================================
     # VALIDATE CAMERA POSITIONS
@@ -325,6 +348,51 @@ class VirtualCamera:
         return self.actual_positions[
             region_no
         ]
+
+    # ======================================
+    # OVERVIEW FRAME AT ANY X (identification sweep)
+    # ======================================
+
+    def capture_at(self, machine_x_mm):
+        """
+        Moves the camera to machine_x_mm (0 = the stopper, where the
+        board's leading edge would be with no overshoot) and takes a
+        whole field-of-view frame. Returns (frame, reported machine x):
+        the axis lands within +/- repeatability of the target and its
+        encoder reports where it really is. Knows nothing about which
+        board this is; the frame just shows what lies there.
+        """
+
+        actual_mm = float(machine_x_mm)
+
+        if self.enable_position_error:
+            actual_mm += self.rng.uniform(-self.repeatability_mm, self.repeatability_mm)
+
+        ppm = self.camera_px_per_mm
+        frame_x_mm = actual_mm - self.overshoot_mm
+        frame_y_mm = -(self.fov_height_mm - self.board_height_mm) / 2
+
+        transform = np.array(
+            [
+                [1.0, 0.0, (frame_x_mm + self.margin_mm) * ppm],
+                [0.0, 1.0, (frame_y_mm + self.margin_mm) * ppm]
+            ],
+            dtype=np.float64
+        )
+
+        captured = cv2.warpAffine(
+            self.world,
+            transform,
+            tuple(self.camera.resolution_px),
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=BELT_COLOR
+        )
+
+        if self.enable_effects:
+            captured, _ = self.effects.apply(captured, rotate=False)
+
+        return captured, round(actual_mm, 3)
 
     # ======================================
     # CAPTURE SINGLE REGION
@@ -450,13 +518,16 @@ class VirtualCamera:
     # CAPTURE ALL REGIONS
     # ======================================
 
-    def capture_all(self, capture_dir, overshoot_mm=None):
+    def capture_all(self, capture_dir, overshoot_mm=None, place=True):
         """
         Scans the whole board into capture_dir (one folder per scan, so
         boards never share or overwrite each other's frames).
+        place=False keeps the board where it is and the camera aimed as
+        it is (after an identification sweep and aim()).
         """
 
-        self.prepare_scan(overshoot_mm=overshoot_mm)
+        if place:
+            self.prepare_scan(overshoot_mm=overshoot_mm)
 
         capture_dir = Path(capture_dir)
 

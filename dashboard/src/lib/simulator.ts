@@ -43,14 +43,39 @@ export interface SimCamera {
   /** Left edge of the camera window, in board mm. */
   x_mm: number;
   fov_width_mm: number;
+  /**
+   * "overview": the identification sweep of a board whose design the
+   * machine does not know yet; "inspection": the region scan of the
+   * identified design.
+   */
+  stage: "overview" | "inspection";
   phase: string;
+  /** Regions captured (inspection stage). */
   captured: number;
-  total: number;
+  /** Regions in the plan; null during the sweep (it ends at the board's far edge). */
+  total: number | null;
   regions: { region_no: number; x_mm: number; width_mm: number }[];
+  /** Overview frames taken so far, in board mm. */
+  overview_frames: { frame_no: number; x_mm: number; width_mm: number }[];
+}
+
+/** What the station knows about a board's design. */
+export interface SimIdentification {
+  status: "sweeping" | "identifying" | "done" | "failed";
+  result: "MATCH" | "UNCERTAIN" | "UNKNOWN" | null;
+  /** Identified design (MATCH only). */
+  board_id: string | null;
+  confidence: number | null;
+  /** Size measured in the overview, mm. */
+  width_mm: number | null;
+  height_mm: number | null;
+  reasons: string[];
+  identification_id: string | null;
 }
 
 export interface SimBoard {
   sample_id: string;
+  /** The board's true design: simulator ground truth, never sent to the machine. */
   board_id: string;
   x_mm: number;
   width_mm: number;
@@ -61,6 +86,9 @@ export interface SimBoard {
   inspecting: boolean;
   overshoot_mm: number;
   inspection_id: string | null;
+  /** Not identified: not inspected, held for the operator (FAIL tray). */
+  held: boolean;
+  identification: SimIdentification | null;
   image_url: string;
   camera: SimCamera | null;
 }
@@ -69,7 +97,10 @@ export interface SimSorted {
   sample_id: string;
   tray: "PASS" | "FAIL";
   decision: Decision;
-  inspection_id: string;
+  held: boolean;
+  identified_as: string | null;
+  /** null for a held board (never inspected). */
+  inspection_id: string | null;
   image_url: string;
   width_mm: number;
   height_mm: number;
@@ -102,6 +133,10 @@ export interface SimSnapshot {
   pass_count: number;
   fail_count: number;
   review_count: number;
+  /** Boards arrive without their design and are identified first. */
+  identify: boolean;
+  identified_count: number;
+  held_count: number;
   capture_count: number;
   last_decision: string;
   last_tray: string;

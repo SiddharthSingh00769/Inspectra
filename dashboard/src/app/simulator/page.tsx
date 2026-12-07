@@ -4,7 +4,7 @@ import { Suspense, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { Box, Boxes, Camera, CheckCircle2, Eye, Pause, Play, Tags, XCircle } from "lucide-react";
+import { Box, Boxes, Camera, CheckCircle2, Eye, Fingerprint, Pause, Play, Tags, XCircle } from "lucide-react";
 
 import { PageHeader } from "@/components/dashboard/QueryState";
 import { KpiCard } from "@/components/dashboard/KpiCard";
@@ -20,6 +20,7 @@ import {
   simulatorUrl,
   useSimulatorFeed,
   type SimBoard,
+  type SimIdentification,
   type SimLayout,
   type SimSnapshot,
 } from "@/lib/simulator";
@@ -53,6 +54,93 @@ const STAGE_LABELS: Record<SimBoard["state"], string> = {
   CONFIRMING: "Confirming",
 };
 
+/** Where a board is in the line, including the identification stage. */
+function stageLabel(board: SimBoard): string {
+  if (board.held) return "Held: not identified";
+  if (board.inspecting) return "Inspecting…";
+  if (board.state === "SCANNING" && board.camera?.stage === "overview") {
+    return board.identification?.status === "identifying" ? "Identifying…" : "Overview sweep";
+  }
+  if (board.state === "SCANNING") return "Scanning regions";
+  return STAGE_LABELS[board.state];
+}
+
+const RESULT_STYLES: Record<NonNullable<SimIdentification["result"]>, string> = {
+  MATCH: "border-decision-pass/30 bg-decision-pass/12 text-decision-pass",
+  UNCERTAIN: "border-decision-review/30 bg-decision-review/12 text-decision-review",
+  UNKNOWN: "border-violet-400/30 bg-violet-400/12 text-violet-300",
+};
+
+/** The station's latest identification: sweeping, identifying, or its result. */
+function IdentificationCard({ board }: { board: SimBoard | null }) {
+  const identification = board?.identification ?? null;
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <Fingerprint className="size-4" /> Identification
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-2 text-sm">
+        {!board || !identification ? (
+          <p className="text-muted-foreground">
+            Each board arrives without its design. The camera sweeps it, then the
+            backend matches it against the registered designs.
+          </p>
+        ) : (
+          <>
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-medium">{board.sample_id}</span>
+              {identification.result ? (
+                <span
+                  className={`inline-flex h-6 items-center rounded-full border px-2.5 text-[11px] font-semibold tracking-wide ${RESULT_STYLES[identification.result]}`}
+                >
+                  {identification.result}
+                </span>
+              ) : (
+                <Badge variant="outline">
+                  {identification.status === "identifying" ? "Identifying…" : "Sweeping…"}
+                </Badge>
+              )}
+            </div>
+            {identification.status === "sweeping" && board.camera && (
+              <p className="text-xs text-muted-foreground">
+                Overview frame {board.camera.overview_frames.length + 1}: the sweep stops
+                at the board&apos;s far edge.
+              </p>
+            )}
+            {identification.width_mm != null && identification.height_mm != null && (
+              <p className="text-xs text-muted-foreground tabular-nums">
+                Measured {identification.width_mm.toFixed(2)} × {identification.height_mm.toFixed(2)} mm
+                {identification.confidence != null &&
+                  ` · score ${(identification.confidence * 100).toFixed(0)}%`}
+              </p>
+            )}
+            {identification.board_id && (
+              <p>
+                Design <span className="font-medium">{identification.board_id}</span>: its
+                golden references and scan plan are used.
+              </p>
+            )}
+            {identification.result && identification.result !== "MATCH" && (
+              <p className="text-xs text-decision-review">
+                Not inspected: no golden reference is guessed. The board goes to
+                the FAIL tray for an operator.
+              </p>
+            )}
+            {identification.reasons.slice(0, 2).map((reason) => (
+              <p key={reason} className="text-xs text-muted-foreground">
+                {reason}
+              </p>
+            ))}
+          </>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 function NotRunning({ simUrl }: { simUrl: string }) {
   return (
     <Card>
@@ -78,7 +166,7 @@ export default function SimulatorPage() {
       <PageHeader
         icon={Box}
         title="Simulator 3D"
-        description="Live model of the MVP prototype: one board at a time is detected, scanned by the X-axis camera, inspected by the real backend and sorted."
+        description="Live model of the MVP prototype: one board at a time is detected, swept by the X-axis camera to identify its design, scanned region by region, inspected by the real backend and sorted."
       />
       {/* Reads ?sim= from the URL, so it renders in the browser. */}
       <Suspense fallback={<p className="text-sm text-muted-foreground">Connecting…</p>}>
@@ -173,12 +261,19 @@ function SimulatorView({
   onToggleLabels: () => void;
 }) {
   const scanning = snapshot.boards.find((b) => b.state === "SCANNING") ?? null;
+  // The board whose identification to show: the one at the station, else
+  // the most recent one on the belt that has been identified.
+  const identifiedBoard =
+    (scanning?.identification ? scanning : null) ??
+    [...snapshot.boards].reverse().find((b) => b.identification) ??
+    null;
+  const sweeping = scanning?.camera?.stage === "overview";
   const finished = snapshot.state === "COMPLETE" || snapshot.state === "ERROR";
   const recent = [...snapshot.sorted].reverse().slice(0, 8);
 
   return (
     <>
-      <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
+      <div className={`grid grid-cols-2 gap-3 sm:gap-4 ${snapshot.identify ? "xl:grid-cols-5" : "xl:grid-cols-4"}`}>
         <KpiCard
           title="Processed"
           value={snapshot.completed}
@@ -189,7 +284,16 @@ function SimulatorView({
         />
         <KpiCard title="PASS tray" value={snapshot.pass_count} icon={CheckCircle2} tone="pass" description="Sorted as good" />
         <KpiCard title="FAIL tray" value={snapshot.fail_count} icon={XCircle} tone="fail" description="Rejected by the servo" />
-        <KpiCard title="Review" value={snapshot.review_count} icon={Eye} tone="review" description="Sent for an operator" />
+        <KpiCard title="Review" value={snapshot.review_count} icon={Eye} tone="review" description="Inspected, sent for an operator" />
+        {snapshot.identify && (
+          <KpiCard
+            title="Identified"
+            value={snapshot.identified_count}
+            icon={Fingerprint}
+            tone="violet"
+            description={`${snapshot.held_count} held: design not identified`}
+          />
+        )}
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_320px]">
@@ -263,7 +367,8 @@ function SimulatorView({
             />
             <p className="text-xs text-muted-foreground">
               Drag to orbit, scroll to zoom, right-drag to pan. Board outlines:
-              blue = being scanned, green = PASS, amber = REVIEW, red = FAIL.
+              violet = identification sweep or held (not identified), blue =
+              region scan, green = PASS, amber = REVIEW, red = FAIL.
             </p>
             {(actionError || snapshot.error) && (
               <p className="text-sm text-decision-fail">{actionError || snapshot.error}</p>
@@ -272,6 +377,7 @@ function SimulatorView({
         </Card>
 
         <div className="space-y-4">
+          {snapshot.identify && <IdentificationCard board={identifiedBoard} />}
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
@@ -298,13 +404,21 @@ function SimulatorView({
                   <div className="flex justify-between text-sm">
                     <span className="font-medium">{scanning.sample_id}</span>
                     <span className="tabular-nums text-muted-foreground">
-                      region {scanning.camera.captured} / {scanning.camera.total}
+                      {sweeping
+                        ? `sweep frame ${scanning.camera.overview_frames.length}`
+                        : `region ${scanning.camera.captured} / ${scanning.camera.total ?? "?"}`}
                     </span>
                   </div>
-                  <Progress
-                    value={(scanning.camera.captured / scanning.camera.total) * 100}
-                    aria-label="Regions captured"
-                  />
+                  {sweeping ? (
+                    <p className="text-xs text-violet-300">
+                      Overview sweep: the machine does not know this board&apos;s design yet.
+                    </p>
+                  ) : (
+                    <Progress
+                      value={(scanning.camera.captured / (scanning.camera.total || 1)) * 100}
+                      aria-label="Regions captured"
+                    />
+                  )}
                   <p className="text-xs text-muted-foreground">
                     Belt overshoot {scanning.overshoot_mm.toFixed(2)} mm
                   </p>
@@ -330,10 +444,17 @@ function SimulatorView({
                     .sort((a, b) => b.x_mm - a.x_mm)
                     .map((board) => (
                       <li key={board.sample_id} className="flex items-center justify-between gap-2 text-sm">
-                        <span className="font-medium">{board.sample_id}</span>
+                        <span className="font-medium">
+                          {board.sample_id}
+                          {board.identification?.board_id && (
+                            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                              → {board.identification.board_id}
+                            </span>
+                          )}
+                        </span>
                         <span className="flex items-center gap-2 text-xs text-muted-foreground">
-                          {board.inspecting ? "Inspecting…" : STAGE_LABELS[board.state]}
-                          {board.decision && <DecisionBadge decision={board.decision} />}
+                          {stageLabel(board)}
+                          {board.decision && !board.held && <DecisionBadge decision={board.decision} />}
                         </span>
                       </li>
                     ))}
@@ -353,15 +474,30 @@ function SimulatorView({
                 <ul className="space-y-2">
                   {recent.map((item) => (
                     <li key={item.sample_id} className="flex items-center justify-between gap-2 text-sm">
-                      <Link
-                        href={`/results/${item.inspection_id}`}
-                        className="font-medium text-primary hover:underline"
-                      >
-                        {item.sample_id}
-                      </Link>
+                      {item.inspection_id ? (
+                        <Link
+                          href={`/results/${item.inspection_id}`}
+                          className="font-medium text-primary hover:underline"
+                        >
+                          {item.sample_id}
+                          {item.identified_as && (
+                            <span className="ml-1.5 text-xs font-normal text-muted-foreground">
+                              {item.identified_as}
+                            </span>
+                          )}
+                        </Link>
+                      ) : (
+                        <span className="font-medium">{item.sample_id}</span>
+                      )}
                       <span className="flex items-center gap-2 text-xs text-muted-foreground">
                         {item.tray} tray
-                        <DecisionBadge decision={item.decision} />
+                        {item.held ? (
+                          <span className="inline-flex h-6 items-center rounded-full border border-violet-400/30 bg-violet-400/12 px-2.5 text-[11px] font-semibold tracking-wide text-violet-300">
+                            HELD
+                          </span>
+                        ) : (
+                          <DecisionBadge decision={item.decision} />
+                        )}
                       </span>
                     </li>
                   ))}

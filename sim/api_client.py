@@ -136,13 +136,44 @@ class InspectraAPI:
             scan_x_mm
         )
 
-    def create_inspection(self, board_id):
+    def create_inspection(self, board_id=None, identification_id=None):
 
-        return self.request(
-            "POST",
-            "/inspections",
-            json={"board_id": board_id}
-        )
+        body = {}
+
+        if board_id is not None:
+            body["board_id"] = board_id
+
+        if identification_id is not None:
+            body["identification_id"] = identification_id
+
+        return self.request("POST", "/inspections", json=body)
+
+    # Identification of unknown boards (overview sweep)
+
+    def create_identification(self):
+        return self.request("POST", "/identifications")
+
+    def upload_overview_frame(self, identification_id, image_path, frame_no, camera_x_mm):
+
+        image_path = Path(image_path)
+
+        with image_path.open("rb") as image_file:
+
+            return self.request(
+                "POST",
+                f"/identifications/{identification_id}/frames",
+                data={
+                    "frame_no": str(frame_no),
+                    "camera_x_mm": str(camera_x_mm)
+                },
+                files={"file": (image_path.name, image_file, "image/png")}
+            )
+
+    def run_identification(self, identification_id):
+        return self.request("POST", f"/identifications/{identification_id}/run")
+
+    def get_identification(self, identification_id):
+        return self.request("GET", f"/identifications/{identification_id}")
 
     def upload_region(
         self,

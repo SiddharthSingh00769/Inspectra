@@ -3,6 +3,7 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import {
+  analyzeGolden,
   getBoards,
   getDashboardStats,
   getHealth,
@@ -11,6 +12,7 @@ import {
   getLiveStatus,
   getScanPlanPreview,
 } from "@/lib/api";
+import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
 
 export function useHealth() {
@@ -77,5 +79,26 @@ export function useScanPlanPreview(widthMm: number, heightMm: number) {
     placeholderData: keepPreviousData,
     retry: false,
     staleTime: Infinity,
+  });
+}
+
+/**
+ * Analysis of a whole-board golden image (POST /boards/golden/analyze)
+ * for the size fields as typed now. fileKey identifies the file (name,
+ * size, date), so a new file or new values analyse again.
+ */
+export function useGoldenAnalysis(upload: GoldenUpload | null, fileKey: string) {
+  return useQuery({
+    queryKey: [
+      "golden-analysis",
+      fileKey,
+      upload?.width_mm ?? null,
+      upload?.height_mm ?? null,
+    ],
+    queryFn: () => analyzeGolden(upload as GoldenUpload),
+    enabled: upload !== null,
+    retry: false,
+    staleTime: Infinity,
+    placeholderData: keepPreviousData,
   });
 }

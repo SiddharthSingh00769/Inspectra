@@ -11,6 +11,12 @@ neighbours shares a strip of the board. Stitching:
    the previous frame (fixes encoder / overshoot errors of a few mm);
 4. blends the overlaps with linear feathering so no seams show.
 
+The result keeps the mapping from stitched pixels to the scan's mm
+coordinates (origin_mm, px_per_mm), which pixels any frame covered,
+and a quality report per joint. Used for the detailed regions and for
+the overview sweep that identifies unknown boards
+(inspection/overview_scanner.py).
+
     from inspection.stitch import stitch_regions
     result = stitch_regions(images, scan_x_mm, px_per_mm, canonical_px_per_mm=40)
     cv2.imwrite("board.png", result.image)
@@ -18,7 +24,7 @@ neighbours shares a strip of the board. Stitching:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import cv2
@@ -28,6 +34,11 @@ from inspection.preprocess import resize_to_px_per_mm, to_gray
 
 # Phase-correlation peaks below this are treated as unreliable.
 MIN_RESPONSE = 0.05
+
+# An overlap strip with less grey-level spread than this has nothing to
+# align on (bare belt or fixture), so its joint is placed from the
+# camera positions alone, and that is not counted as a weak joint.
+MIN_TEXTURE_STD = 6.0
 
 
 @dataclass
@@ -46,6 +57,54 @@ class StitchResult:
     # Phase-correlation response per joint (region i with i-1); 0 for the
     # first region, None where the refinement was not used.
     joint_scores: list[float | None]
+
+    # Stitched pixel (u, v) is at scan mm
+    # (origin_mm[0] + u / px_per_mm, origin_mm[1] + v / px_per_mm),
+    # in the coordinates scan_x_mm was given in (y = 0 at the first
+    # frame's top edge).
+    origin_mm: tuple[float, float] = (0.0, 0.0)
+    px_per_mm: float = 0.0
+
+    # True where at least one frame covers the stitched image.
+    coverage: np.ndarray | None = None
+
+    # Per joint (frame i with i-1): overlap_mm, response, correction_mm,
+    # textured (anything to align on), refined (correction applied).
+    joints: list[dict] = field(default_factory=list)
+
+    def to_mm(self, u: float, v: float) -> tuple[float, float]:
+        """Stitched pixel -> scan mm."""
+        return (
+            self.origin_mm[0] + u / self.px_per_mm,
+            self.origin_mm[1] + v / self.px_per_mm,
+        )
+
+    @property
+    def status(self) -> str:
+        """
+        "failed": neighbours do not overlap enough to be placed reliably;
+        "low_quality": a joint with board content could not be verified
+        by its image content (placed from camera positions only);
+        "ok": otherwise.
+        """
+        if any(not j["overlap_ok"] for j in self.joints):
+            return "failed"
+        if any(j["textured"] and not j["refined"] for j in self.joints):
+            return "low_quality"
+        return "ok"
+
+    def quality(self) -> dict:
+        textured = [j for j in self.joints if j["textured"]]
+        return {
+            "status": self.status,
+            "frames": len(self.offsets_px),
+            "joints": self.joints,
+            "verified_joints": sum(j["refined"] for j in textured),
+            "textured_joints": len(textured),
+            "max_correction_mm": round(max(
+                (max(abs(j["correction_mm"][0]), abs(j["correction_mm"][1]))
+                 for j in self.joints), default=0.0), 3),
+        }
 
 
 def _measure_shift(
@@ -88,12 +147,18 @@ def stitch_regions(
     px_per_mm: Sequence[float],
     canonical_px_per_mm: float,
     max_correction_mm: float = 3.0,
-    refine: bool = True
+    refine: bool = True,
+    min_overlap: float = 0.0,
 ) -> StitchResult:
     """
     images, scan_x_mm and px_per_mm are per region, in region order
     (left to right). scan_x_mm and px_per_mm are the values the backend
     stores for each uploaded region image.
+
+    The reported positions place every frame first; image content only
+    refines them (by at most max_correction_mm). A joint whose frames
+    overlap by less than min_overlap (fraction of the frame width) is
+    reported as failed, since its placement cannot be checked.
     """
 
     if not (len(images) == len(scan_x_mm) == len(px_per_mm)) or not images:
@@ -111,6 +176,7 @@ def stitch_regions(
     positions: list[list[float]] = [[scan_x_mm[0] * scale, 0.0]]
     corrections: list[tuple[float, float]] = [(0.0, 0.0)]
     scores: list[float | None] = [0.0]
+    joints: list[dict] = []
 
     for index in range(1, len(frames)):
 
@@ -122,11 +188,17 @@ def stitch_regions(
 
         correction = (0.0, 0.0)
         score: float | None = None
+        applied = False
+
+        overlap_px = int(round(frames[index - 1].shape[1] - moved_px))
+        overlap_px = min(overlap_px, frames[index].shape[1])
+        frame_width = min(frames[index - 1].shape[1], frames[index].shape[1])
+        textured = overlap_px >= 16 and float(
+            to_gray(frames[index])[:, :overlap_px].std()
+        ) >= MIN_TEXTURE_STD
 
         if refine:
 
-            overlap_px = int(round(frames[index - 1].shape[1] - moved_px))
-            overlap_px = min(overlap_px, frames[index].shape[1])
             measured = _measure_shift(frames[index - 1], frames[index], overlap_px)
 
             if measured is not None:
@@ -144,10 +216,21 @@ def stitch_regions(
                     x += dx
                     y += dy
                     correction = (dx / scale, dy / scale)
+                    applied = True
 
         positions.append([x, y])
         corrections.append((round(correction[0], 3), round(correction[1], 3)))
         scores.append(score)
+        joints.append({
+            "frames": [index, index + 1],
+            "overlap_mm": round(overlap_px / scale, 3),
+            "overlap_ok": overlap_px >= 16
+            and overlap_px >= min_overlap * frame_width - 1,
+            "response": None if score is None else round(score, 4),
+            "correction_mm": [round(correction[0], 3), round(correction[1], 3)],
+            "textured": textured,
+            "refined": applied,
+        })
 
     # Shift everything so the stitched image starts at (0, 0).
     min_x = min(position[0] for position in positions)
@@ -183,5 +266,12 @@ def stitch_regions(
         image=stitched,
         offsets_px=offsets,
         corrections_mm=corrections,
-        joint_scores=scores
+        joint_scores=scores,
+        origin_mm=(
+            min_x / scale,
+            min_y / scale,
+        ),
+        px_per_mm=scale,
+        coverage=weights[..., 0] > 0,
+        joints=joints,
     )

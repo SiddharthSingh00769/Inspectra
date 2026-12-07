@@ -49,6 +49,8 @@ const STACK_LIMIT = 10;
 const COLORS = {
   idle: 0x475569,
   scanning: 0x2563eb,
+  // Identification sweep, and boards held because they were not identified.
+  overview: 0x8b5cf6,
   PASS: 0x16a34a,
   FAIL: 0xdc2626,
   REVIEW: 0xd97706,
@@ -538,6 +540,19 @@ export function FactoryScene({
       scene.add(tile);
       tiles.push(tile);
     }
+    // Frames of the identification sweep (the machine does not know the
+    // board's design yet), outlined in violet.
+    const sweepMaterial = track(
+      new THREE.MeshBasicMaterial({ color: 0x8b5cf6, transparent: true, opacity: 0.12, depthWrite: false })
+    );
+    const sweepTiles: THREE.Mesh[] = [];
+    for (let i = 0; i < 32; i += 1) {
+      const tile = new THREE.Mesh(tileGeometry, sweepMaterial);
+      tile.rotation.x = -Math.PI / 2;
+      tile.visible = false;
+      scene.add(tile);
+      sweepTiles.push(tile);
+    }
 
     // ---------- servo sorter, FAIL tray, PASS bin ----------
     const servoZ = -(BELT_W / 2 + 16);
@@ -694,32 +709,44 @@ export function FactoryScene({
       view.label.element.remove();
     }
 
-    function setBoardLook(view: BoardView, board: SimBoard | null, decision: string | null) {
+    /** What the board's label says about the station's progress. */
+    function boardText(board: SimBoard, decision: string | null): string {
+      const identified = board.identification?.board_id;
+      const design = identified ? ` → ${identified}` : "";
+      if (board.held) return `${board.sample_id} · HELD (${board.identification?.result ?? "not identified"})`;
+      if (decision) return `${board.sample_id}${design} · ${decision}`;
+      if (board.state === "SCANNING" && board.camera?.stage === "overview") {
+        return board.identification?.status === "identifying"
+          ? `${board.sample_id} · identifying…`
+          : `${board.sample_id} · sweep frame ${board.camera.overview_frames.length + 1}`;
+      }
+      if (board.state === "SCANNING") {
+        return `${board.sample_id}${design} · scanning ${board.camera?.captured ?? 0}/${board.camera?.total ?? 0}`;
+      }
+      return `${board.sample_id}${design}${board.inspecting ? " · inspecting…" : ""}`;
+    }
+
+    function setBoardLook(view: BoardView, board: SimBoard | null, decision: string | null, held = false) {
       const scanning = board?.state === "SCANNING";
-      const colour =
-        decision && decision in COLORS
+      const sweeping = scanning && board?.camera?.stage === "overview";
+      const colour = held
+        ? COLORS.overview
+        : decision && decision in COLORS
           ? COLORS[decision as keyof typeof COLORS]
-          : scanning ? COLORS.scanning : COLORS.idle;
+          : sweeping ? COLORS.overview : scanning ? COLORS.scanning : COLORS.idle;
       (view.edges.material as THREE.LineBasicMaterial).color.setHex(colour);
       const glowMaterial = view.glow.material as THREE.MeshBasicMaterial;
       glowMaterial.color.setHex(colour);
       glowMaterial.opacity = decision || scanning ? 0.5 : 0;
 
-      const text = board
-        ? `${board.sample_id}${
-            decision
-              ? ` · ${decision}`
-              : scanning
-                ? ` · scanning ${board.camera?.captured ?? 0}/${board.camera?.total ?? 0}`
-                : board.inspecting ? " · inspecting…" : ""
-          }`
-        : "";
+      const text = board ? boardText(board, decision) : "";
       if (view.labelEl.textContent !== text) view.labelEl.textContent = text;
       view.labelEl.style.background =
-        decision === "PASS" ? "rgba(21,128,61,0.92)"
-          : decision === "FAIL" ? "rgba(185,28,28,0.92)"
-            : decision === "REVIEW" ? "rgba(180,83,9,0.92)"
-              : scanning ? "rgba(29,78,216,0.92)" : "rgba(15,23,42,0.85)";
+        held || sweeping ? "rgba(109,40,217,0.92)"
+          : decision === "PASS" ? "rgba(21,128,61,0.92)"
+            : decision === "FAIL" ? "rgba(185,28,28,0.92)"
+              : decision === "REVIEW" ? "rgba(180,83,9,0.92)"
+                : scanning ? "rgba(29,78,216,0.92)" : "rgba(15,23,42,0.85)";
       view.label.visible = Boolean(board);
     }
 
@@ -848,7 +875,7 @@ export function FactoryScene({
           g.rotation.z = ease(g.rotation.z, tilt, 8, dt);
           g.rotation.y = ease(g.rotation.y, 0, 6, dt);
 
-          setBoardLook(view, board, board.decision);
+          setBoardLook(view, board, board.decision, board.held);
           if (board.state === "SCANNING") scanningBoard = board;
         }
 
@@ -880,7 +907,7 @@ export function FactoryScene({
           g.position.z = ease(g.position.z, tz, 6, dt);
           g.rotation.z = ease(g.rotation.z, 0, 8, dt);
           g.rotation.y = ease(g.rotation.y, ((level * 37) % 11) / 60 - 0.09, 4, dt);
-          setBoardLook(view, null, item.decision);
+          setBoardLook(view, null, item.decision, item.held);
         }
 
         for (const [key, view] of boardViews) {
@@ -903,6 +930,11 @@ export function FactoryScene({
         piCamCallout.position.set(X(cameraX) - 48, lensY + 2, 0);
 
         const showFov = Boolean(cam);
+        const sweeping = cam?.stage === "overview";
+        const fovColour = sweeping ? 0x8b5cf6 : 0x3b82f6;
+        fovMaterial.color.setHex(fovColour);
+        (frustumEdges.material as THREE.LineBasicMaterial).color.setHex(fovColour);
+        (footprint.material as THREE.MeshBasicMaterial).color.setHex(fovColour);
         const coneHeight = lensY - BOARD_T;
         frustum.visible = frustumEdges.visible = footprint.visible = showFov;
         if (showFov) {
@@ -920,8 +952,21 @@ export function FactoryScene({
         flash.position.set(X(cameraX), lensY - 2, 0);
         flash.target.position.set(X(cameraX), 0, 0);
 
+        sweepTiles.forEach((tile, i) => {
+          const frame = sweeping ? cam?.overview_frames[i] : undefined;
+          tile.visible = Boolean(frame && scanningBoard);
+          if (frame && scanningBoard) {
+            tile.position.set(
+              X(scanningBoard.x_mm + frame.x_mm + frame.width_mm / 2),
+              BOARD_T + 0.15 + i * 0.01,
+              0
+            );
+            tile.scale.set(frame.width_mm, fovHeight, 1);
+          }
+        });
+
         tiles.forEach((tile, i) => {
-          const region = cam?.regions[i];
+          const region = sweeping ? undefined : cam?.regions[i];
           tile.visible = Boolean(region && scanningBoard);
           if (region && scanningBoard) {
             tile.position.set(

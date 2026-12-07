@@ -18,6 +18,9 @@ def main():
         print("  python -m sim visual --boards 3 --defect-rate 0.4")
         print("  python -m sim visual --view 3d   (open /simulator in the dashboard)")
         print()
+        print("Audit a run's node event CSVs:")
+        print("  python -m sim audit sim/output/runs/<run_id> [--api URL] [--show PCB-001]")
+        print()
         print("Common options:")
         print("  --api URL              backend (default $INSPECTRA_API_URL or http://127.0.0.1:8000)")
         print("  --dataset deeppcb --deeppcb-dir DIR   real DeepPCB test pairs")
@@ -41,9 +44,14 @@ def main():
 
         from sim.integrated import main
 
-        main()
+        # 1 when the run ended in ERROR, so scripts and CI see it.
+        return main()
 
-        return 0
+    elif command == "audit":
+
+        from sim.event_audit import main
+
+        return main()
 
     else:
 

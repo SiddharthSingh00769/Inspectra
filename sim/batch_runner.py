@@ -4,6 +4,13 @@ Headless batch run: N boards through the real backend, then metrics.
     python -m sim run --boards 20 --defect-rate 0.4
     python -m sim run --api http://<ec2-host>:8000
     python -m sim run --dataset deeppcb --deeppcb-dir path/to/DeepPCB
+    python -m sim run --identify --designs 4 --unknown-boards 2
+
+--identify: several designs are registered and boards of all of them
+(plus unregistered ones) arrive mixed; the machine is never told which
+design a board is. It sweeps, identifies and only then inspects (see
+InspectionRunner.inspect_board). The source design stays in the results
+as ground truth for scoring the identification.
 
 Decision metrics depend on the AI. While the backend uses its mock AI
 (model "stub-..."), set mock.decision: PASS in config/machine.yaml so
@@ -14,13 +21,18 @@ way, since they only use the OpenCV differences.
 import argparse
 import csv
 import json
+import random
 import time
 from datetime import datetime
 from statistics import mean
 from uuid import uuid4
 
+from backend.event_logger.event_schema import SCHEMA_VERSION, now_ist
+from backend.event_logger.event_service import RunEvents
 from sim.config import OUTPUT_DIR, DEFAULT_API_URL
-from sim.board_builder import BoardBuilder, DeepPCBSource
+from sim.events import pcb_input_data
+from sim.board_builder import BoardBuilder, DeepPCBSource, defect_flags, write_manifest
+from sim.design_generator import generate_design, save_design
 from inspection.evaluation import summarize
 from sim.inspection_runner import InspectionRunner
 
@@ -111,8 +123,10 @@ def calculate_metrics(rows, elapsed, dataset):
     if dataset.startswith("synthetic"):
         limitations.insert(
             0,
-            "Synthetic defects drawn on one golden board; use "
-            "--dataset deeppcb for model accuracy"
+            "Synthetic defects drawn on "
+            + ("generated designs and the golden board"
+               if dataset == "synthetic_multi_design" else "one golden board")
+            + "; use --dataset deeppcb for model accuracy"
         )
 
     if mock_ai:
@@ -175,7 +189,130 @@ def calculate_metrics(rows, elapsed, dataset):
     }
 
 
+# Sizes (mm) of the generated designs for --identify, after the golden
+# board (53 x 27): small, similar-sized pairs and one longer board.
+DESIGN_SIZES = [(40, 20), (40, 20), (25, 15), (12, 9), (70, 24), (30, 18)]
+
+
+def build_identification_boards(args, output_dir):
+    """
+    Boards of several designs: the golden board and generated ones, all
+    registered, plus --unknown-boards of designs that are never
+    registered. Shuffled; each board keeps its design as ground truth.
+    """
+
+    rng = random.Random(args.seed)
+    design_dir = output_dir / "designs"
+
+    designs = [{
+        "board_id": args.board_id, "golden_path": None,
+        "width_mm": 53.0, "height_mm": 27.0, "registered": True,
+    }]
+
+    for index in range(args.designs - 1):
+        width, height = DESIGN_SIZES[index % len(DESIGN_SIZES)]
+        board_id = f"SIM-PCB-{index + 2:03d}"
+        path = save_design(
+            generate_design(args.seed * 100 + index, width, height),
+            design_dir / f"{board_id}.png",
+        )
+        designs.append({
+            "board_id": board_id, "golden_path": path,
+            "width_mm": float(width), "height_mm": float(height), "registered": True,
+        })
+
+    for index in range(args.unknown_boards):
+        width, height = DESIGN_SIZES[index % len(DESIGN_SIZES)]
+        board_id = f"UNREGISTERED-{index + 1}"
+        path = save_design(
+            generate_design(args.seed * 100 + 50 + index, width, height),
+            design_dir / f"{board_id}.png",
+        )
+        designs.append({
+            "board_id": board_id, "golden_path": path,
+            "width_mm": float(width), "height_mm": float(height), "registered": False,
+        })
+
+    registered = [d for d in designs if d["registered"]]
+    flags, defective_count = defect_flags(rng, args.boards, args.defect_rate)
+    boards = []
+
+    for index, defective in enumerate(flags):
+        design = registered[index % len(registered)]
+        boards.append((design, defective))
+
+    for design in designs:
+        if not design["registered"]:
+            boards.append((design, False))
+
+    rng.shuffle(boards)
+    builders = {}
+    built = []
+
+    for number, (design, defective) in enumerate(boards, start=1):
+        builder = builders.get(design["board_id"])
+        if builder is None:
+            builder = builders[design["board_id"]] = BoardBuilder(
+                golden_path=design["golden_path"],
+                width_mm=design["width_mm"],
+                height_mm=design["height_mm"],
+                board_id=design["board_id"],
+                seed=rng.randrange(2 ** 32),
+                output_dir=output_dir / "boards",
+            )
+        board = builder.build_board(f"PCB-{number:03d}", defective=defective)
+        board["registered"] = design["registered"]
+        built.append(board)
+
+    return write_manifest(
+        output_dir / "boards", "synthetic_multi_design", built,
+        len(built), sum(b["is_defective"] for b in built),
+    )
+
+
+def identification_metrics(rows):
+    """How well boards were identified (ground truth: their design)."""
+
+    rows = [r for r in rows if r.get("identification_result")]
+    registered = [r for r in rows if r["registered"]]
+    unregistered = [r for r in rows if not r["registered"]]
+    matched = [r for r in rows if r["identification_result"] == "MATCH"]
+    wrong = [r for r in matched if r["identified_as"] != r["board_id"]]
+    width_errors = [abs(r["measured_width_error_mm"]) for r in rows
+                    if r.get("measured_width_error_mm") is not None]
+    height_errors = [abs(r["measured_height_error_mm"]) for r in rows
+                     if r.get("measured_height_error_mm") is not None]
+    times = [r["identification_ms"] for r in rows if r.get("identification_ms") is not None]
+
+    return {
+        "boards": len(rows),
+        "registered_boards": len(registered),
+        "unregistered_boards": len(unregistered),
+        "match": len(matched),
+        "uncertain": sum(r["identification_result"] == "UNCERTAIN" for r in rows),
+        "unknown": sum(r["identification_result"] == "UNKNOWN" for r in rows),
+        # Registered boards matched to their own design.
+        "correct_matches": len(matched) - len(wrong),
+        "registered_identified_percent": percentage(
+            sum(r["identified_as"] == r["board_id"] for r in registered), len(registered)
+        ),
+        # Must stay 0: a wrong match would inspect against the wrong
+        # golden reference.
+        "wrong_matches": len(wrong),
+        "unregistered_refused": sum(
+            r["identification_result"] != "MATCH" for r in unregistered
+        ),
+        "held_for_operator": sum(r["status"] == "held_for_operator" for r in rows),
+        "max_width_error_mm": round(max(width_errors), 3) if width_errors else None,
+        "max_height_error_mm": round(max(height_errors), 3) if height_errors else None,
+        "average_identification_ms": round(mean(times), 1) if times else None,
+    }
+
+
 def build_boards(args, output_dir):
+
+    if getattr(args, "identify", False) and args.dataset == "synthetic":
+        return build_identification_boards(args, output_dir)
 
     if args.dataset == "deeppcb":
 
@@ -220,6 +357,34 @@ def run_batch(args):
         seed=args.seed
     )
 
+    # Node events of this run (pcb_input, camera and tray CSVs; there is
+    # no conveyor model in a batch run), as in the visual simulator.
+    runner.events = RunEvents(run_id, output_dir, simulation=True)
+
+    run_record = {
+        "run_id": run_id,
+        "schema_version": SCHEMA_VERSION,
+        "simulation": True,
+        "mode": "batch",
+        "conveyor_modelled": False,
+        "identify": getattr(args, "identify", False),
+        "seed": args.seed,
+        "api": runner.api.base_url,
+        "requested_boards": args.boards,
+        "defect_rate": args.defect_rate,
+        "started_at": now_ist(),
+        "finished_at": None,
+        "status": "RUNNING",
+        "error": None,
+    }
+
+    def write_run_record(**changes):
+        run_record.update(changes)
+        (output_dir / "run.json").write_text(
+            json.dumps(run_record, indent=2), encoding="utf-8")
+
+    write_run_record()
+
     rows = []
 
     try:
@@ -237,12 +402,31 @@ def run_batch(args):
         print(f"Defect rate: {args.defect_rate:.0%}")
         print(f"Seed: {args.seed}")
 
+        identify = getattr(args, "identify", False)
+
+        if identify:
+            # Register each design and its golden references once, from
+            # the clean design; unregistered designs stay unknown.
+            prepared = set()
+            for board in manifest["boards"]:
+                if board.get("registered", True) and board["board_id"] not in prepared:
+                    runner.prepare_design(board)
+                    prepared.add(board["board_id"])
+            print(f"\nRegistered designs: {', '.join(sorted(prepared))}")
+
         batch_start = time.perf_counter()
 
         for index, board in enumerate(manifest["boards"], start=1):
 
             print("\n" + "=" * 50)
-            print(f"PCB {index}/{args.boards}: {board['sample_id']}")
+            print(f"PCB {index}/{len(manifest['boards'])}: {board['sample_id']}")
+
+            input_data, output_data = pcb_input_data(board, identify)
+            runner.events.emit(
+                "pcb_input", "pcb_received",
+                sample_id=board["sample_id"], board_id=board["board_id"],
+                input_data=input_data, output_data=output_data,
+            )
 
             row = {
                 "sample_id": board["sample_id"],
@@ -271,9 +455,56 @@ def run_batch(args):
                 "_detection": None
             }
 
+            if identify:
+                row.update({
+                    "registered": board.get("registered", True),
+                    "identification_id": None,
+                    "identification_result": None,
+                    "identified_as": None,
+                    "identification_confidence": None,
+                    "measured_width_error_mm": None,
+                    "measured_height_error_mm": None,
+                    "identification_ms": None,
+                })
+
             try:
 
-                report = runner.inspect_board(board)
+                report = runner.inspect_board(board, identify=identify)
+
+                if identify:
+                    identification = report["identification"]
+                    outcome = identification.get("result") or {}
+                    boundary = (identification.get("overview") or {}).get("boundary") or {}
+                    row.update({
+                        "identification_id": identification["identification_id"],
+                        "identification_result": outcome.get("result"),
+                        "identified_as": identification.get("board_id"),
+                        "identification_confidence": outcome.get("confidence"),
+                        "measured_width_error_mm": (
+                            None if boundary.get("width_mm") is None
+                            else round(boundary["width_mm"] - board["width_mm"], 3)
+                        ),
+                        "measured_height_error_mm": (
+                            None if boundary.get("height_mm") is None
+                            else round(boundary["height_mm"] - board["height_mm"], 3)
+                        ),
+                        "identification_ms": report["timings"].get("identification_ms"),
+                    })
+
+                    print(
+                        f"Truth: {board['board_id']}"
+                        f"{'' if row['registered'] else ' (unregistered)'} | "
+                        f"Identified: {row['identification_result']} "
+                        f"{row['identified_as'] or ''}"
+                    )
+
+                    if report["inspection_id"] is None:
+                        row.update({
+                            "actual_decision": report["actual_decision"],
+                            "sorted_tray": report["sorted_tray"],
+                            "status": "held_for_operator",
+                        })
+                        raise _Held()
 
                 saved = runner.api.get_inspection(report["inspection_id"])
 
@@ -316,6 +547,10 @@ def run_batch(args):
                     f"defects found)"
                 )
 
+            except _Held:
+
+                pass
+
             except Exception as exc:
 
                 row["error"] = str(exc)
@@ -338,6 +573,16 @@ def run_batch(args):
         elapsed = time.perf_counter() - batch_start
 
         metrics = calculate_metrics(rows, elapsed, manifest["dataset"])
+
+        if identify:
+            metrics["identification"] = identification_metrics(rows)
+            held = metrics["identification"]["held_for_operator"]
+            metrics["error_count"] -= held
+            metrics["limitations"].append(
+                "Boards not identified (UNCERTAIN / UNKNOWN) are not inspected: "
+                "they go to the FAIL tray for the operator and are left out of "
+                "the inspection metrics"
+            )
 
         metrics["run_id"] = run_id
         metrics["backend"] = runner.api.base_url
@@ -372,14 +617,32 @@ def run_batch(args):
         else:
             print("\nBATCH COMPLETED WITH ERRORS!")
 
+        write_run_record(
+            finished_at=now_ist(),
+            status="COMPLETE" if metrics["error_count"] == 0 else "COMPLETE_WITH_ERRORS",
+            error_count=metrics["error_count"],
+        )
+
         return metrics
+
+    except BaseException as exc:
+
+        write_run_record(
+            finished_at=now_ist(), status="ERROR",
+            error=str(exc) or type(exc).__name__,
+        )
+        raise
 
     finally:
 
         runner.close()
 
 
-def add_common_arguments(parser, default_boards):
+class _Held(Exception):
+    """A board that was not identified: held, not inspected."""
+
+
+def add_common_arguments(parser, default_boards, identify_default=False):
 
     parser.add_argument("--boards", type=int, default=default_boards)
     parser.add_argument("--defect-rate", type=float, default=0.4)
@@ -403,6 +666,21 @@ def add_common_arguments(parser, default_boards):
         default="SIM-PCB-001",
         help="Design ID for synthetic boards"
     )
+    parser.add_argument(
+        "--identify",
+        action=argparse.BooleanOptionalAction,
+        default=identify_default,
+        help="Do not tell the machine the design: sweep, identify, then "
+             "inspect (several designs, some unregistered)"
+    )
+    parser.add_argument(
+        "--designs", type=int, default=3,
+        help="Registered designs with --identify (golden board + generated)"
+    )
+    parser.add_argument(
+        "--unknown-boards", type=int, default=1,
+        help="Boards of unregistered designs mixed in with --identify"
+    )
 
 
 def validate_arguments(parser, args):
@@ -415,6 +693,9 @@ def validate_arguments(parser, args):
 
     if args.dataset == "deeppcb" and not args.deeppcb_dir:
         parser.error("--dataset deeppcb needs --deeppcb-dir")
+
+    if args.designs < 1 or args.unknown_boards < 0:
+        parser.error("--designs must be >= 1 and --unknown-boards >= 0")
 
 
 def main():

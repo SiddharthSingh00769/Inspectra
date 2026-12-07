@@ -16,6 +16,15 @@ from sim.config import DEFAULT_API_URL, OUTPUT_DIR
 from sim.api_client import InspectraAPI
 from sim.camera import VirtualCamera
 from sim.servo import ServoController
+from sim.events import (
+    confirmation_output,
+    error_output,
+    identification_output,
+    inspection_output,
+)
+
+from inspection.overview_scanner import OverviewScanner, OverviewSettings
+from inspection.scan_plan import load_camera_config, load_config, plan_scan
 
 
 class InspectionRunner:
@@ -39,6 +48,10 @@ class InspectionRunner:
 
         # board_id -> backend scan plan, for designs ready this run.
         self.scan_plans = {}
+
+        # RunEvents (backend/event_logger) when the run logs node
+        # events; set by the batch runner.
+        self.events = None
 
     # ==========================================
     # VERIFY LOCAL AND BACKEND SCAN PLANS
@@ -300,7 +313,7 @@ class InspectionRunner:
     # SAVE FINAL INSPECTION REPORT
     # ==========================================
 
-    def save_report(self, board, result, tray, timings, scan=None):
+    def save_report(self, board, result, tray, timings, scan=None, identification=None):
 
         report = {
             "sample_id": board["sample_id"],
@@ -317,6 +330,7 @@ class InspectionRunner:
             "review_reasons": result.get("review_reasons") or [],
             "scan": scan or {},
             "timings": timings,
+            "identification": identification,
             "backend_result": result
         }
 
@@ -332,59 +346,138 @@ class InspectionRunner:
         return report
 
     # ==========================================
+    # IDENTIFY AN UNKNOWN BOARD (overview sweep)
+    # ==========================================
+
+    def physical_camera(self, board):
+        """
+        The camera over a board lying on the fixture. The board's true
+        size only shapes the simulated scene (what the camera sees);
+        nothing about the board is sent to the identification.
+        """
+
+        return VirtualCamera(
+            image_path=board["image_path"],
+            board_width_mm=board["width_mm"],
+            board_height_mm=board["height_mm"],
+            seed=self.rng.randrange(2 ** 32)
+        )
+
+    def identify(self, camera, capture_root):
+        """
+        Sweeps the camera over the board from the stopper until the
+        board's far edge is seen (inspection/overview_scanner.py),
+        uploads the frames and lets the backend identify the board.
+        Returns the backend's identification.
+        """
+
+        scan = self.overview_scanner().run(camera.capture_at)
+
+        print(
+            f"\nOverview sweep: {len(scan.frames)} frames, "
+            f"{scan.status} ({scan.reason})"
+        )
+
+        return self.send_identification(scan.frames, capture_root)
+
+    def overview_scanner(self):
+        """The sweep for an unknown board, from machine.yaml."""
+
+        return OverviewScanner(
+            load_camera_config(), OverviewSettings.from_config(load_config())
+        )
+
+    def send_identification(self, frames, capture_root):
+        """
+        Uploads overview frames (OverviewFrame: frame_no, camera_x_mm,
+        image) to a new identification and runs it. Returns the
+        backend's identification.
+        """
+
+        identification_id = self.api.create_identification()["identification_id"]
+
+        frame_dir = Path(capture_root) / identification_id
+        frame_dir.mkdir(parents=True, exist_ok=True)
+
+        for frame in frames:
+
+            path = frame_dir / f"frame_{frame.frame_no:02d}.png"
+
+            if not cv2.imwrite(str(path), frame.image):
+                raise IOError(f"Cannot save {path}")
+
+            self.api.upload_overview_frame(
+                identification_id, path, frame.frame_no, frame.camera_x_mm
+            )
+
+        result = self.api.run_identification(identification_id)
+
+        outcome = (result.get("result") or {}).get("result", result["status"])
+        boundary = (result.get("overview") or {}).get("boundary") or {}
+
+        if boundary.get("width_mm") is not None:
+            print(
+                f"Measured {boundary['width_mm']:.2f} x {boundary['height_mm']:.2f} mm, "
+                f"leading edge at {boundary['x_start_mm']:.2f} mm "
+                f"(confidence {boundary['confidence']:.2f})"
+            )
+
+        print(
+            f"Identification {identification_id}: {outcome} "
+            f"{result.get('board_id') or ''}".rstrip()
+        )
+
+        for reason in (result.get("result") or {}).get("reasons") or []:
+            print(f"  - {reason}")
+
+        return result
+
+    def open_identified_inspection(self, identification, camera):
+        """
+        For a settled identification (MATCH, or the operator's choice):
+        opens the inspection and aims the camera at the registered
+        design's plan, relative to where the overview measured the
+        board. Returns the created inspection, or None when the board
+        was not identified (then nothing is opened).
+        """
+
+        board_id = identification.get("board_id")
+
+        if board_id is None:
+            return None
+
+        matched = identification["matched_board"]
+
+        self.scan_plans[board_id] = matched["scan_plan"]
+
+        created = self.api.create_inspection(
+            identification_id=identification["identification_id"]
+        )
+
+        print(f"\nInspection created: {created['inspection_id']} ({board_id})")
+
+        camera.aim(
+            board_offset_mm=created["board_offset_mm"],
+            plan=plan_scan(
+                matched["width_mm"], matched["height_mm"], load_camera_config()
+            )
+        )
+
+        self.verify_scan_plan(camera, board_id)
+
+        return created
+
+    # ==========================================
     # HEADLESS INSPECTION CYCLE
     # Used by the batch runner
     # ==========================================
 
-    def inspect_board(self, board, overshoot_mm=None):
+    def sort(self, decision):
+        """Runs the simulated servo; returns (tray, simulated ms)."""
 
-        cycle_start = time.perf_counter()
-
-        timings = {}
-
-        camera = self.create_camera(board)
-
-        inspection_id = self.create_inspection(board["board_id"])
-
-        # Each inspection gets its own capture folder.
-        capture_dir = self.capture_root / inspection_id
-
-        start = time.perf_counter()
-
-        captures = camera.capture_all(
-            capture_dir,
-            overshoot_mm=overshoot_mm
-        )
-
-        timings["capture_ms"] = round(
-            (time.perf_counter() - start) * 1000, 2
-        )
-
-        start = time.perf_counter()
-
-        self.upload_captures(
-            inspection_id=inspection_id,
-            board_id=board["board_id"],
-            captures=captures,
-            capture_dir=capture_dir
-        )
-
-        timings["upload_ms"] = round(
-            (time.perf_counter() - start) * 1000, 2
-        )
-
-        start = time.perf_counter()
-
-        result = self.process_inspection(inspection_id)
-
-        timings["backend_wait_ms"] = round(
-            (time.perf_counter() - start) * 1000, 2
-        )
-
-        # Simulate sorting
         servo = ServoController()
 
-        servo.start(result["decision"])
+        servo.start(decision)
 
         simulated_servo_time = 0.0
 
@@ -399,30 +492,300 @@ class InspectionRunner:
             if simulated_servo_time > 10.0:
                 raise RuntimeError("Servo operation timed out")
 
-        timings["simulated_servo_ms"] = round(
-            simulated_servo_time * 1000, 2
+        return servo.tray, round(simulated_servo_time * 1000, 2)
+
+    def emit(self, node, action, board, status="SUCCESS", **ids_and_data):
+        """A node event about this board, when the run logs events."""
+
+        if self.events is None:
+            return None
+
+        return self.events.emit(
+            node, action, sample_id=board["sample_id"], status=status,
+            **ids_and_data
         )
 
-        sorting_response = self.confirm_sorting(inspection_id, servo.tray)
+    def inspect_board(self, board, overshoot_mm=None, identify=False):
+        """
+        One board through the machine. identify=True: the machine is not
+        told which design it is; it sweeps, identifies the board, and
+        inspects it only if the identification settled (a MATCH). Any
+        other outcome sends the board to the FAIL tray for the operator,
+        with no inspection against a guessed golden reference.
 
-        if sorting_response["sorted_tray"] != servo.tray:
+        With self.events set, each step is logged as a camera / tray
+        event (the batch runner has no conveyor model, so no conveyor
+        events); a failed step is logged FAILED before its error is
+        raised.
+        """
+
+        cycle_start = time.perf_counter()
+
+        timings = {}
+
+        identification = None
+
+        # What the machine knows: (board_id, inspection_id,
+        # identification_id), updated as they become known.
+        known = {"board_id": None if identify else board["board_id"],
+                 "inspection_id": None, "identification_id": None}
+
+        def emit(node, action, status="SUCCESS", **data):
+            return self.emit(node, action, board, status=status, **known, **data)
+
+        def failed(node, action, exc, **extra):
+            emit(node, action, status="FAILED", output_data=error_output(exc, **extra))
+
+        if identify:
+
+            camera = self.physical_camera(board)
+
+            # The board stops on the fixture and stays there for both
+            # the overview sweep and the detailed scan.
+            camera.prepare_scan(overshoot_mm=overshoot_mm)
+
+            emit("camera", "scan_started",
+                 input_data={"design_known": False},
+                 output_data={"scan_stage": "overview", "identification_enabled": True})
+
+            start = time.perf_counter()
+
+            try:
+                identification = self.identify(camera, self.capture_root / "overview")
+            except Exception as exc:
+                failed("camera", "pcb_identification_failed", exc)
+                raise
+
+            timings["identification_ms"] = round(
+                (time.perf_counter() - start) * 1000, 2
+            )
+
+            known["identification_id"] = identification.get("identification_id")
+
+            board_id = identification.get("board_id")
+
+            if board_id is None:
+
+                emit("camera", "pcb_identification_completed", status="HELD",
+                     output_data=identification_output(identification, False))
+
+                tray, timings["simulated_servo_ms"] = self.sort("REVIEW")
+
+                emit("tray", "sorting_started", status="HELD",
+                     input_data={"inspection_decision": None,
+                                 "sort_reason": "UNIDENTIFIED",
+                                 "servo_required": True},
+                     output_data={"assigned_tray": tray, "servo_status": "ACTIVATED",
+                                  "simulated_servo_ms": timings["simulated_servo_ms"]})
+
+                timings["headless_wall_clock_ms"] = round(
+                    (time.perf_counter() - cycle_start) * 1000, 2
+                )
+
+                report = self.save_unidentified_report(
+                    board, identification, tray, timings, camera
+                )
+
+                emit("tray", "pcb_sorting_completed", status="HELD",
+                     input_data={"assigned_tray": tray, "inspection_decision": None},
+                     output_data={
+                         "final_tray": tray, "confirmed_tray": None,
+                         "sorting_verified": False,
+                         "verification": "none: no backend inspection to confirm "
+                                         "against; held for the operator",
+                         "board_held": True,
+                         "report_decision": report["actual_decision"],
+                         "report_path": str(self.report_dir / f"{known['identification_id']}.json"),
+                     })
+
+                return report
+
+            # Follow the registered design's plan, aimed at where the
+            # overview measured the board.
+            try:
+                created = self.open_identified_inspection(identification, camera)
+            except Exception as exc:
+                failed("camera", "pcb_identification_failed", exc,
+                       stage="opening the inspection")
+                raise
+
+            inspection_id = created["inspection_id"]
+            known.update(board_id=board_id, inspection_id=inspection_id)
+
+            emit("camera", "pcb_identification_completed",
+                 output_data=identification_output(identification, True))
+
+        else:
+
+            camera = self.create_camera(board)
+
+            board_id = board["board_id"]
+
+            emit("camera", "scan_started",
+                 input_data={"design_known": True,
+                             "board_width_mm": board["width_mm"],
+                             "board_height_mm": board["height_mm"],
+                             "planned_regions": camera.plan.total_regions},
+                 output_data={"scan_stage": "regions", "identification_enabled": False})
+
+            inspection_id = self.create_inspection(board_id)
+            known["inspection_id"] = inspection_id
+
+        # Each inspection gets its own capture folder.
+        capture_dir = self.capture_root / inspection_id
+
+        start = time.perf_counter()
+
+        try:
+            captures = camera.capture_all(
+                capture_dir,
+                overshoot_mm=overshoot_mm,
+                place=not identify
+            )
+        except Exception as exc:
+            failed("camera", "scan_failed", exc)
+            raise
+
+        timings["capture_ms"] = round(
+            (time.perf_counter() - start) * 1000, 2
+        )
+
+        emit("camera", "scan_completed",
+             output_data={"captured_regions": len(captures),
+                          "region_numbers": [c["region_no"] for c in captures],
+                          "capture_dir": str(capture_dir)})
+
+        try:
+
+            start = time.perf_counter()
+
+            self.upload_captures(
+                inspection_id=inspection_id,
+                board_id=board_id,
+                captures=captures,
+                capture_dir=capture_dir
+            )
+
+            timings["upload_ms"] = round(
+                (time.perf_counter() - start) * 1000, 2
+            )
+
+            start = time.perf_counter()
+
+            result = self.process_inspection(inspection_id)
+
+        except Exception as exc:
+            failed("camera", "inspection_failed", exc)
+            raise
+
+        timings["backend_wait_ms"] = round(
+            (time.perf_counter() - start) * 1000, 2
+        )
+
+        emit("camera", "inspection_completed",
+             input_data={"capture_count": len(captures)},
+             output_data=inspection_output(result))
+
+        decision = result["decision"]
+
+        tray, timings["simulated_servo_ms"] = self.sort(decision)
+
+        emit("tray", "sorting_started",
+             input_data={"inspection_decision": decision, "sort_reason": decision,
+                         "servo_required": decision != "PASS"},
+             output_data={"assigned_tray": tray,
+                          "servo_status": "ACTIVATED" if decision != "PASS" else "NOT_REQUIRED",
+                          "simulated_servo_ms": timings["simulated_servo_ms"]})
+
+        emit("tray", "sorting_confirmation_started",
+             input_data={"assigned_tray": tray})
+
+        try:
+            sorting_response = self.confirm_sorting(inspection_id, tray)
+        except Exception as exc:
+            failed("tray", "sorting_confirmation_failed", exc)
+            raise
+
+        confirmation = confirmation_output(sorting_response, tray)
+
+        emit("tray", "sorting_confirmation_completed",
+             status="SUCCESS" if confirmation["matches_assigned_tray"] else "FAILED",
+             input_data={"assigned_tray": tray},
+             output_data=confirmation)
+
+        if not confirmation["matches_assigned_tray"]:
             raise RuntimeError("Backend sorting confirmation mismatch")
 
         timings["headless_wall_clock_ms"] = round(
             (time.perf_counter() - cycle_start) * 1000, 2
         )
 
-        return self.save_report(
+        report = self.save_report(
             board=board,
             result=result,
-            tray=servo.tray,
+            tray=tray,
             timings=timings,
             scan={
                 "overshoot_mm": camera.overshoot_mm,
+                "aimed_offset_mm": camera.aimed_offset_mm,
                 "skew_deg": camera.skew_deg,
                 "capture_dir": str(capture_dir)
-            }
+            },
+            identification=identification
         )
+
+        emit("tray", "pcb_sorting_completed",
+             input_data={"assigned_tray": tray, "inspection_decision": decision},
+             output_data={
+                 "final_tray": tray,
+                 "confirmed_tray": confirmation["confirmed_tray"],
+                 "sorting_verified": True,
+                 "verification": "backend sorting record",
+                 "board_held": False,
+                 "report_decision": report["actual_decision"],
+                 "report_path": str(self.report_dir / f"{inspection_id}.json"),
+             })
+
+        return report
+
+    def save_unidentified_report(self, board, identification, tray, timings, camera):
+        """Report for a board that was not inspected (not identified)."""
+
+        outcome = (identification.get("result") or {}).get("result") or identification["status"]
+
+        report = {
+            "sample_id": board["sample_id"],
+            # Ground truth, kept for evaluation only.
+            "board_id": board["board_id"],
+            "inspection_id": None,
+            "dataset": board["dataset"],
+            "ground_truth": board,
+            "expected_decision": board["expected_decision"],
+            "actual_decision": "UNIDENTIFIED",
+            "sorted_tray": tray,
+            "model_version": None,
+            "ai_defect_count": None,
+            "cv_candidate_count": None,
+            "review_reasons": [f"Identification {outcome}: held for the operator"],
+            "scan": {
+                "overshoot_mm": camera.overshoot_mm,
+                "skew_deg": camera.skew_deg,
+            },
+            "timings": timings,
+            "identification": identification,
+            "backend_result": None
+        }
+
+        self.report_dir.mkdir(parents=True, exist_ok=True)
+
+        report_path = self.report_dir / f"{identification['identification_id']}.json"
+
+        with report_path.open("w", encoding="utf-8") as file:
+            json.dump(report, file, indent=4)
+
+        print(f"Not inspected ({outcome}); board sent to the {tray} tray for the operator")
+
+        return report
 
     def close(self):
 

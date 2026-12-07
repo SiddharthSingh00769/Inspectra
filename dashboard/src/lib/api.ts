@@ -8,8 +8,11 @@ import type {
   BoardCreate,
   BoardList,
   CreateBoardResponse,
+  GoldenReport,
+  GoldenUpload,
   ReferenceUpload,
   ReferenceUploadResponse,
+  RegisterFromGoldenResponse,
   ScanPlan,
 } from "@/types/board";
 import type { LiveStatus } from "@/types/dashboard";
@@ -176,7 +179,8 @@ export async function createBoard(board: BoardCreate): Promise<CreateBoardRespon
     const scanPlan = await getScanPlanPreview(board.width_mm, board.height_mm);
     return {
       message: "Board registered successfully",
-      board_id: board.board_id,
+      // The backend assigns the ID; the mock makes one up.
+      board_id: `PCB-${String(Date.now() % 10_000).padStart(4, "0")}`,
       status: "registered",
       total_regions: scanPlan.total_regions,
       scan_plan: scanPlan,
@@ -210,6 +214,44 @@ export async function uploadReference(
     method: "POST",
     body: form,
   });
+}
+
+function goldenForm(upload: GoldenUpload): FormData {
+  const form = new FormData();
+  form.set("file", upload.file);
+  if (upload.board_name !== undefined) form.set("board_name", upload.board_name);
+  if (upload.width_mm !== undefined) form.set("width_mm", String(upload.width_mm));
+  if (upload.height_mm !== undefined) form.set("height_mm", String(upload.height_mm));
+  return form;
+}
+
+const GOLDEN_NEEDS_BACKEND =
+  "Registering from a golden image needs the backend (mock mode is on).";
+
+/**
+ * POST /boards/golden/analyze: finds the board in a whole-board golden
+ * image of any pixel size, measures it when the image can give its size
+ * (else the machine measures the first board) and extracts its
+ * features. Registers nothing.
+ */
+export async function analyzeGolden(upload: GoldenUpload): Promise<GoldenReport> {
+  if (USE_MOCKS) throw new ApiError(GOLDEN_NEEDS_BACKEND, 503);
+
+  return request("/boards/golden/analyze", { method: "POST", body: goldenForm(upload) });
+}
+
+/**
+ * POST /boards/golden: registers the design (the backend assigns its
+ * PCB ID) and extracts the features identification compares new boards
+ * with. The per-region golden references are cut from the image once
+ * the size is known: now, or when the machine measures the first board.
+ */
+export async function registerFromGolden(
+  upload: GoldenUpload & { board_name: string }
+): Promise<RegisterFromGoldenResponse> {
+  if (USE_MOCKS) throw new ApiError(GOLDEN_NEEDS_BACKEND, 503);
+
+  return request("/boards/golden", { method: "POST", body: goldenForm(upload) });
 }
 
 /**

@@ -1,4 +1,20 @@
 
+"""
+Camera movement at the scan station, animated in simulated time.
+
+Two stages for a board whose design is not given (identification):
+  OVERVIEW_MOVING / OVERVIEW_CAPTURING  sweep from the stopper, frame by
+                                        frame, until the board's far
+                                        edge is seen (the shared
+                                        OverviewScanner decides);
+  OVERVIEW_COMPLETE -> IDENTIFYING      frames go to the backend; the
+                                        caller waits for its answer;
+  MOVING_CAMERA / CAPTURING             the detailed region scan of the
+                                        identified design (start_regions);
+  SCAN_COMPLETE.
+start() runs only the detailed scan (design given), as before.
+"""
+
 import cv2
 import json
 from pathlib import Path
@@ -39,6 +55,17 @@ class ScanController:
         self.latest_image = None
 
         self.results = []
+
+        # "overview" while sweeping / identifying, then "inspection".
+        self.stage = "inspection"
+
+        self.sweep = None
+
+        # Machine-mm target of the next overview frame.
+        self.sweep_target = None
+
+        # Overview frames taken so far, in board mm (for drawing).
+        self.overview_frames = []
 
     # ======================================
     # SCAN PROPERTIES
@@ -88,14 +115,128 @@ class ScanController:
         )
 
     # ======================================
+    # OVERVIEW SWEEP (unknown board)
+    # ======================================
+
+    def start_overview(self, sweep, overshoot_mm=None):
+        """
+        Places the board and starts the identification sweep. sweep is
+        an inspection.overview_scanner.OverviewScanner; it is given only
+        the frames, never the board's design or size.
+        """
+
+        if self.state != "IDLE":
+            return
+
+        self.camera.prepare_scan(overshoot_mm=overshoot_mm)
+
+        self.stage = "overview"
+        self.sweep = sweep
+        self.overview_frames = []
+        self.sweep_target = sweep.begin()
+        self.state = "OVERVIEW_MOVING"
+
+        print("\nOVERVIEW SWEEP STARTED (design unknown)")
+
+    @property
+    def overview_scan(self):
+        """The finished sweep (OverviewScan), or None while sweeping."""
+
+        return self.sweep.result if self.sweep is not None else None
+
+    def start_regions(self):
+        """
+        Starts the detailed region scan after identification. The
+        camera has been aimed (VirtualCamera.aim) at the identified
+        design's plan; the board has not moved.
+        """
+
+        self.stage = "inspection"
+        self.region_index = 0
+        self.results = []
+        self.state = "MOVING_CAMERA"
+
+        print(f"\nREGION SCAN STARTED ({self.total_regions} regions)")
+
+    def _move_towards(self, target_x, dt):
+        """Moves the camera; True once it is there."""
+
+        difference = target_x - self.camera_x_mm
+        movement = CAMERA_SPEED_MM_S * dt
+
+        if abs(difference) <= movement:
+            self.camera_x_mm = target_x
+            return True
+
+        self.camera_x_mm += movement if difference > 0 else -movement
+        return False
+
+    def _update_overview(self, dt):
+
+        # Overview targets are machine mm; the camera is drawn in board
+        # mm, and the board lies overshoot_mm past the stopper.
+        target_x = self.sweep_target - self.camera.overshoot_mm
+
+        if self.state == "OVERVIEW_MOVING":
+
+            if self._move_towards(target_x, dt):
+                self.capture_timer = 0.0
+                self.state = "OVERVIEW_CAPTURING"
+
+        elif self.state == "OVERVIEW_CAPTURING":
+
+            self.capture_timer += dt
+
+            if self.capture_timer < CAPTURE_DELAY_S:
+                return
+
+            image, machine_x = self.camera.capture_at(self.sweep_target)
+
+            # Where the axis really stopped (encoder).
+            self.camera_x_mm = machine_x - self.camera.overshoot_mm
+            self.latest_image = image
+
+            self.overview_frames.append({
+                "frame_no": len(self.overview_frames) + 1,
+                "x_mm": round(self.camera_x_mm, 3),
+                "width_mm": self.camera.camera.fov_width_mm,
+            })
+
+            print(
+                f"Overview frame {len(self.overview_frames)} at "
+                f"{machine_x:.2f} mm (machine)"
+            )
+
+            self.sweep_target = self.sweep.record(image, machine_x)
+
+            if self.sweep_target is None:
+
+                scan = self.sweep.result
+                print(f"OVERVIEW SWEEP {scan.status.upper()}: {scan.reason}")
+                self.state = "OVERVIEW_COMPLETE"
+
+            else:
+
+                self.state = "OVERVIEW_MOVING"
+
+    # ======================================
     # UPDATE CAMERA MOVEMENT
     # ======================================
 
     def update(self, dt):
 
+        if self.state in ("OVERVIEW_MOVING", "OVERVIEW_CAPTURING"):
+
+            self._update_overview(dt)
+
+            return
+
         if self.state in (
             "IDLE",
-            "SCAN_COMPLETE"
+            "SCAN_COMPLETE",
+            "OVERVIEW_COMPLETE",
+            "IDENTIFYING",
+            "NOT_IDENTIFIED"
         ):
 
             return
@@ -115,29 +256,11 @@ class ScanController:
         # Move camera towards target
         if self.state == "MOVING_CAMERA":
 
-            difference = (
-                target_x - self.camera_x_mm
-            )
-
-            movement = (
-                CAMERA_SPEED_MM_S * dt
-            )
-
-            if abs(difference) <= movement:
-
-                self.camera_x_mm = target_x
+            if self._move_towards(target_x, dt):
 
                 self.capture_timer = 0.0
 
                 self.state = "CAPTURING"
-
-            elif difference > 0:
-
-                self.camera_x_mm += movement
-
-            else:
-
-                self.camera_x_mm -= movement
 
         # Wait briefly before capturing
         elif self.state == "CAPTURING":
