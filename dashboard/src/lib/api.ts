@@ -3,7 +3,9 @@ import type {
   InspectionDetail,
   InspectionFilters,
   InspectionHistory,
+  MachineLogs,
   PhotoInspectionResponse,
+  SortingResponse,
 } from "@/types/inspection";
 import type {
   BoardCreate,
@@ -147,6 +149,40 @@ export async function getInspectionById(
   }
 
   return request(`/inspections/${encodeURIComponent(id)}`);
+}
+
+/**
+ * POST /inspections/{id}/sorted: records the tray the board went into
+ * (REVIEW goes to FAIL). The backend then records the tray event and
+ * uploads the four node CSVs; their outcome is in machine_logs. Sorting
+ * is recorded even when the upload fails.
+ */
+export function recordSorting(
+  id: string,
+  tray: "PASS" | "FAIL"
+): Promise<SortingResponse> {
+  if (USE_MOCKS) {
+    return Promise.reject(new ApiError("Sorting needs the backend (mock mode is on).", 503));
+  }
+
+  return request(`/inspections/${encodeURIComponent(id)}/sorted`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tray }),
+  });
+}
+
+/** POST /inspections/{id}/machine-logs: retries a failed log upload. */
+export function retryMachineLogs(
+  id: string
+): Promise<{ inspection_id: string; machine_logs: MachineLogs }> {
+  if (USE_MOCKS) {
+    return Promise.reject(new ApiError("Log upload needs the backend (mock mode is on).", 503));
+  }
+
+  return request(`/inspections/${encodeURIComponent(id)}/machine-logs`, {
+    method: "POST",
+  });
 }
 
 export function getBoards(): Promise<BoardList> {

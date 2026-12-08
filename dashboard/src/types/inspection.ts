@@ -87,6 +87,38 @@ export interface InspectionDetail {
   created_at: string;
   completed_at: string | null;
   sorted_at: string | null;
+  /** Outcome of the node CSV upload, set once the board is sorted. */
+  machine_logs?: MachineLogs | null;
+}
+
+export type MachineNode = "input" | "camera" | "conveyor" | "tray";
+
+/**
+ * The four node CSVs (inspections/{id}/{node}_log.csv in S3), built from
+ * the backend's workflow events (not hardware signals) after sorting.
+ * "incomplete": uploaded, but expected events are missing.
+ */
+export interface MachineLogs {
+  status: "uploaded" | "incomplete" | "failed";
+  total_files: number;
+  uploaded_files: Partial<
+    Record<MachineNode, { s3_key: string; s3_uri: string; events: number }>
+  >;
+  failed_files: Partial<Record<MachineNode, string>>;
+  event_counts: Partial<Record<MachineNode, number>>;
+  missing_events: string[];
+  error: string | null;
+  attempted_at: string;
+}
+
+/** POST /inspections/{id}/sorted */
+export interface SortingResponse {
+  inspection_id: string;
+  decision: Decision;
+  sorted_tray: "PASS" | "FAIL";
+  status: "sorting_recorded";
+  sorted_at: string;
+  machine_logs: MachineLogs;
 }
 
 /** One row of GET /inspections */

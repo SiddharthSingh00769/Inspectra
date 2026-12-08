@@ -71,6 +71,16 @@ def test_photo_is_identified_and_inspected(client, design):
     assert detail["identification_id"] == body["identification_id"]
     assert detail["decision"] == "PASS", detail["review_reasons"]
 
+    # The camera node logs the regions as cut from a photo, not captured.
+    from backend.aws.dynamodb_client import get_node_events
+
+    captured = [
+        event for event in get_node_events(body["inspection_id"], "camera")
+        if event["operation"] == "image_captured"
+    ]
+    assert len(captured) == detail["total_regions"]
+    assert {event["details"]["image_source"] for event in captured} == {"photo"}
+
 
 def test_defect_in_the_photo_is_found(client, design):
     register(client, png(design), width_mm=40, height_mm=20)

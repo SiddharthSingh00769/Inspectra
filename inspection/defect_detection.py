@@ -55,6 +55,11 @@ class DetectionSettings:
     # are one candidate: the fragments of one scratch or burn. Farther
     # apart they stay separate defects. 0 = no grouping.
     group_distance_mm: float = 0.0
+    # A capture pixel is compared with the range of the reference's values
+    # within this many px (at the canonical resolution), so edges
+    # misplaced by less are not differences (see difference_map). 0 = a
+    # plain pixel-to-pixel difference.
+    edge_tolerance_px: int = 0
     # After lighting is matched, a golden reference taken with the same
     # camera and lighting differs from a good board by noise only (90 %
     # of pixels within 1-2 levels). Above this (90th percentile, levels,
@@ -167,21 +172,50 @@ def match_lighting(
     return np.clip(adjusted, 0, 255).astype(np.uint8)
 
 
+def _beyond(capture: np.ndarray, reference: np.ndarray, tolerance_px: int) -> np.ndarray:
+    """
+    How far each capture value lies outside the range of the reference's
+    values within tolerance_px of the pixel (per channel, float32).
+    0 tolerance: the plain absolute difference.
+    """
+    capture = capture.astype(np.float32)
+    reference = reference.astype(np.float32)
+    if tolerance_px <= 0:
+        return np.abs(capture - reference)
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * tolerance_px + 1, 2 * tolerance_px + 1)
+    )
+    low = cv2.erode(reference, kernel, borderType=cv2.BORDER_REPLICATE)
+    high = cv2.dilate(reference, kernel, borderType=cv2.BORDER_REPLICATE)
+    return np.maximum(low - capture, 0) + np.maximum(capture - high, 0)
+
+
 def difference_map(
-    aligned: np.ndarray, reference: np.ndarray, colour: bool
+    aligned: np.ndarray, reference: np.ndarray, colour: bool,
+    tolerance_px: int = 0,
 ) -> np.ndarray:
     """
     Per-pixel difference, 0-255. In colour mode: the largest difference
     over the L, a and b channels of CIE Lab, so a change of hue counts
     even when brightness stays the same.
+
+    tolerance_px: a capture pixel differs only by how far it lies outside
+    the range of the reference's values within this distance. An edge
+    misplaced by less (sub-pixel residual of the alignment, different
+    resampling of the two images) is not a difference: at a bright pad
+    ring next to a dark drill hole, half a pixel moves a pixel by 80
+    levels. A real defect (a missing pad, an extra spur, a burn, a gap
+    in a trace wider than the tolerance) differs from every reference
+    value around it and still shows.
     """
 
     if not colour or aligned.ndim == 2 or reference.ndim == 2:
-        return cv2.absdiff(to_gray(reference), to_gray(aligned))
+        beyond = _beyond(to_gray(aligned), to_gray(reference), tolerance_px)
+        return np.clip(beyond, 0, 255).astype(np.uint8)
 
     reference_lab = cv2.cvtColor(reference[:, :, :3], cv2.COLOR_BGR2LAB)
     aligned_lab = cv2.cvtColor(aligned[:, :, :3], cv2.COLOR_BGR2LAB)
-    per_channel = cv2.absdiff(reference_lab, aligned_lab)
+    per_channel = _beyond(aligned_lab, reference_lab, tolerance_px)
 
     # a and b span a smaller range than L in OpenCV's 8-bit Lab, so they
     # are scaled up to weigh about as much as a brightness change.
@@ -301,7 +335,8 @@ def detect_defects(
 
     # 2. Calculate absolute pixel differences.
     difference = difference_map(
-        aligned_view, reference_view, settings.colour_difference
+        aligned_view, reference_view, settings.colour_difference,
+        settings.edge_tolerance_px,
     )
 
     # Only compare where the inspection image covers the reference,

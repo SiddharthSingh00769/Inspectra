@@ -39,15 +39,19 @@ export function useInspections(filters: InspectionFilters = {}) {
   });
 }
 
-/** Polls every 2 s while the inspection is still in progress. */
+/**
+ * Polls every 2 s while the inspection is still in progress, and after it
+ * is done until its machine logs have been uploaded (machine_logs null).
+ */
 export function useInspection(id: string) {
   return useQuery({
     queryKey: ["inspection", id],
     queryFn: () => getInspectionById(id),
     enabled: Boolean(id),
     refetchInterval: (query) => {
-      const status = query.state.data?.status;
-      return status === "receiving" || status === "inspecting" ? 2_000 : false;
+      const data = query.state.data;
+      if (data?.status === "receiving" || data?.status === "inspecting") return 2_000;
+      return data?.status === "done" && data.machine_logs === null ? 2_000 : false;
     },
   });
 }

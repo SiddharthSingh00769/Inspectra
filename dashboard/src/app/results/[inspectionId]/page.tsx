@@ -27,6 +27,7 @@ import {
 } from "@/components/dashboard/QueryState";
 import { DefectTable } from "@/components/inspections/DefectTable";
 import { RegionViewer } from "@/components/inspections/RegionViewer";
+import { SortingCard } from "@/components/inspections/SortingCard";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Decision, Timings } from "@/types/inspection";
 
@@ -199,6 +200,8 @@ export default function InspectionDetailPage() {
       {data.status === "error" && data.error && (
         <ErrorState error={new Error(`Inspection failed: ${data.error}`)} />
       )}
+
+      <SortingCard inspection={data} onChange={() => refetch()} />
 
       {data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
         <div className="rounded-2xl border border-decision-review/30 bg-decision-review/10 p-4">

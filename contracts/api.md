@@ -743,11 +743,94 @@ Possible tray values:
   "decision": "FAIL",
   "sorted_tray": "FAIL",
   "status": "sorting_recorded",
-  "sorted_at": "2026-12-04T10:31:00Z"
+  "sorted_at": "2026-12-04T10:31:00Z",
+  "machine_logs": {
+    "status": "uploaded",
+    "total_files": 4,
+    "uploaded_files": {
+      "input": {
+        "local_path": "storage/machine_logs/INS-001/input_log.csv",
+        "s3_key": "inspections/INS-001/input_log.csv",
+        "s3_uri": "s3://inspectra-pcb-storage-2026/inspections/INS-001/input_log.csv",
+        "events": 1
+      }
+    },
+    "failed_files": {},
+    "event_counts": { "conveyor": 2, "camera": 7, "tray": 2, "input": 1 },
+    "missing_events": [],
+    "error": null,
+    "attempted_at": "2026-12-04T10:31:01Z"
+  }
 }
 ```
 
-**Errors:** `409` if the inspection is not `done` or was already sorted. `400` if the tray does not match the decision.
+(`uploaded_files` lists all four nodes; one is shown.)
+
+**Sorting is not needed for the machine logs.** They are uploaded automatically when the inspection completes (see [3.9a](#39a-machine-node-event-logs)). Recording the tray adds the tray node's `pcb_sorted` event and uploads the four CSVs again, overwriting the same keys, so they include the sort. **The sort is recorded whatever happens to the logs**: an S3 or DynamoDB failure only shows in `machine_logs`:
+
+- `status`: `uploaded` (all four files in S3, every expected event present), `incomplete` (all four in S3, but expected events are missing, listed in `missing_events` as `node:operation`), or `failed` (at least one file not uploaded, listed in `failed_files` with the reason; or events still not saved to DynamoDB, in which case nothing is built or uploaded and `error` says so).
+- `uploaded_files` lists only files S3 accepted; `total_files` is their number.
+
+`GET /inspections/{id}` returns the same `machine_logs` object: `null` until the inspection is `done` and its automatic upload has run (a moment after `done`), and for inspections that ended in `error`.
+
+**Errors:** `409` if the inspection is not `done` or was already sorted (sorting happens once; retry a failed log upload with 3.9b). `400` if the tray does not match the decision.
+
+---
+
+## 3.9a Machine-Node Event Logs
+
+The backend records one event per workflow step, per machine node, in the DynamoDB table `InspectraMachineEvents` (partition key `inspection_id`, sort key `event_key` = `timestamp#event_id`). **These are backend workflow events, not hardware signals**: no sensor, camera, motor or actuator confirms them. Events the backend records itself carry `"source": "backend_workflow"` in `details`.
+
+| Node | Operation | Status | When |
+|------|-----------|--------|------|
+| `input` | `inspection_created` | SUCCESS | `POST /inspections` (also via `/inspections/from-photo`) |
+| `camera` | `image_captured` | SUCCESS | each region image stored; `details.image_source` is `region_upload` or `photo` (cut from one photo). Rejected uploads are not logged. |
+| `conveyor` | `conveyor_started` | SUCCESS | `POST /inspections/{id}/run` accepted |
+| `camera` | `inspection_processing_started` | STARTED | background processing begins |
+| `camera` | `inspection_processing_completed` | SUCCESS / FAILED | result stored / processing failed (`details.error`) |
+| `conveyor` | `conveyor_stopped` | SUCCESS / FAILED | after processing ends |
+| `tray` | `tray_assigned` | SUCCESS | result stored: the tray the decision routes the board to (`details.tray`, REVIEW → FAIL, `physical_sorting_confirmed: false`) |
+| `tray` | `pcb_sorted` | SUCCESS | only if `POST /inspections/{id}/sorted` is called (optional) |
+
+A re-run after an error logs the run events again. Timestamps are UTC with microseconds (`2026-12-04T10:31:00.123456Z`) and strictly increasing, so events read back in the order they happened.
+
+**Logging never changes an inspection.** If DynamoDB cannot be reached, the request succeeds as usual; the event is kept in memory and retried (same `event_id`, conditional write, so never stored twice) before the next event of that inspection and before its logs are built. Pending events are lost if the backend restarts first, like the in-memory inspections themselves.
+
+**CSV logs.** Four files per inspection, `input_log.csv`, `camera_log.csv`, `conveyor_log.csv` and `tray_log.csv`, with columns `timestamp, event_id, inspection_id, node_id, operation, status, details` (`details` as JSON). Each file has its header even when its node has no events; an empty file means no events, never success. They are written to `{storage}/machine_logs/{inspection_id}/` and uploaded to `s3://{bucket}/inspections/{inspection_id}/{node}_log.csv` (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`, region `ap-south-1`) **automatically, for every inspection that completes (`done`)**, in the background right after its result is stored; no operator action is needed. Each upload rebuilds them from DynamoDB and overwrites the same keys. Inspections that end in `error` get the FAILED events above but no upload.
+
+---
+
+## 3.9b Retry the Log Upload
+
+**Endpoint:** `POST /inspections/{id}/machine-logs`
+
+Builds the four CSVs again and uploads them, for a completed (`done`) inspection whose `machine_logs.status` is `failed` or `incomplete`. Saves pending events first and records no new event, so retrying duplicates nothing.
+
+**Success Response: `200 OK`:** `{"inspection_id": "INS-001", "machine_logs": { ... as in 3.9 }}`. A retry that fails again is still `200`, with `status: "failed"`.
+
+**Errors:** `404` unknown inspection; `409` if it is not `done`.
+
+---
+
+## 3.9c Machine Events API
+
+For machine nodes or tools that report their own events. The backend records the workflow events in 3.9a itself; normal operation needs no call here.
+
+`POST /machine-events` (`201`):
+
+```json
+{
+  "inspection_id": "INS-001",
+  "node_id": "camera",
+  "operation": "image_captured",
+  "status": "SUCCESS",
+  "details": { "region_no": 1 }
+}
+```
+
+`node_id` is `input`, `camera`, `conveyor` or `tray`; `status` is `STARTED`, `SUCCESS` or `FAILED`; `operation` 1–100 characters. The backend sets `event_id` and `timestamp` and returns `{"message": ..., "event": {...}}`. Errors: `422` invalid fields, `503` DynamoDB unavailable (retry), `409` duplicate event.
+
+`GET /machine-events/{inspection_id}?node_id=camera` (`node_id` optional): `{"inspection_id", "node_id", "total_events", "events": [...]}`, oldest first. Errors: `422` invalid `node_id`, `503` DynamoDB unavailable.
 
 ---
 

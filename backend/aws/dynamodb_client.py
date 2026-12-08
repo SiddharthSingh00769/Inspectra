@@ -1,7 +1,8 @@
 
 """
-DynamoDB helpers for Inspectra. Not yet used by main.py, which still
-keeps boards and inspections in memory.
+DynamoDB helpers for Inspectra. main.py keeps boards and inspections in
+memory; it uses this module only for machine-node events
+(InspectraMachineEvents, via services/machine_event_recorder.py).
 
 Names come from the environment so they can match the tables actually
 created (check the index name against the AWS console):
@@ -11,14 +12,19 @@ created (check the index name against the AWS console):
     INSPECTRA_MODELS_TABLE           default Models
     INSPECTRA_BOARD_INSPECTIONS_INDEX
                                      default board_id-created_at-index
+    INSPECTRA_MACHINE_EVENTS_TABLE   default InspectraMachineEvents
+                                     (key: inspection_id + event_key)
 """
 
+import math
 import os
 from decimal import Decimal
 from functools import lru_cache
 
 import boto3
-from botocore.exceptions import ClientError
+from boto3.dynamodb.conditions import Key
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 AWS_REGION = os.environ.get(
     "INSPECTRA_AWS_REGION", os.environ.get("AWS_REGION", "ap-south-1")
@@ -30,13 +36,27 @@ MODELS_TABLE = os.environ.get("INSPECTRA_MODELS_TABLE", "Models")
 BOARD_INSPECTIONS_INDEX = os.environ.get(
     "INSPECTRA_BOARD_INSPECTIONS_INDEX", "board_id-created_at-index"
 )
+MACHINE_EVENTS_TABLE = os.environ.get(
+    "INSPECTRA_MACHINE_EVENTS_TABLE",
+    "InspectraMachineEvents"
+)
 
 
 @lru_cache(maxsize=1)
 def resource():
     """The DynamoDB resource, created on first use (not at import)."""
 
-    return boto3.resource("dynamodb", region_name=AWS_REGION)
+    # Short timeouts: events are written inside API requests, so an
+    # unreachable DynamoDB must fail fast rather than stall the workflow.
+    return boto3.resource(
+        "dynamodb",
+        region_name=AWS_REGION,
+        config=Config(
+            connect_timeout=3,
+            read_timeout=10,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
+    )
 
 
 def table(name: str):
@@ -150,3 +170,147 @@ def get_board_inspections(board_id):
         raise RuntimeError(
             f"DynamoDB query failed: {error}"
         ) from error
+
+
+MACHINE_NODES = {"conveyor", "camera", "tray", "input"}
+MACHINE_EVENT_STATUSES = {"STARTED", "SUCCESS", "FAILED"}
+
+
+def to_dynamodb(value):
+    """
+    Any JSON-like value as DynamoDB accepts it: finite floats as Decimal,
+    NaN / infinity and unknown types as text, numpy scalars as Python
+    numbers, tuples and sets as lists. (boto3 rejects float, numpy types
+    and NaN outright.)
+    """
+
+    if value is None or isinstance(value, (bool, str, Decimal)):
+        return value
+
+    if isinstance(value, int):
+        return value
+
+    if isinstance(value, float):
+        return Decimal(str(value)) if math.isfinite(value) else str(value)
+
+    if isinstance(value, dict):
+        return {str(key): to_dynamodb(item) for key, item in value.items()}
+
+    if isinstance(value, (list, tuple, set)):
+        return [to_dynamodb(item) for item in value]
+
+    if hasattr(value, "item") and callable(value.item):  # numpy scalar
+        try:
+            return to_dynamodb(value.item())
+        except (TypeError, ValueError):
+            pass
+
+    return str(value)
+
+
+def save_machine_event(event: dict) -> bool:
+    """
+    Save one machine-node event.
+
+    Returns True when saved.
+    Returns False when the same event already exists.
+    """
+
+    required_fields = [
+        "inspection_id",
+        "event_id",
+        "node_id",
+        "timestamp",
+        "operation",
+        "status"
+    ]
+
+    for field in required_fields:
+        if not event.get(field):
+            raise ValueError(f"Missing event field: {field}")
+
+    if event["node_id"] not in MACHINE_NODES:
+        raise ValueError("Invalid machine node ID")
+
+    if event["status"] not in MACHINE_EVENT_STATUSES:
+        raise ValueError("Invalid machine event status")
+
+    event_item = dict(event)
+
+    # Sortable key: timestamp followed by unique event ID
+    event_item["event_key"] = (
+        f"{event_item['timestamp']}#{event_item['event_id']}"
+    )
+
+    event_item.setdefault("details", {})
+
+    try:
+        table(MACHINE_EVENTS_TABLE).put_item(
+            Item=to_dynamodb(event_item),
+            ConditionExpression=(
+                "attribute_not_exists(inspection_id) "
+                "AND attribute_not_exists(event_key)"
+            )
+        )
+        return True
+
+    except ClientError as error:
+        error_code = error.response["Error"]["Code"]
+
+        if error_code == "ConditionalCheckFailedException":
+            return False
+
+        raise RuntimeError(
+            f"Machine event save failed: {error}"
+        ) from error
+
+    except BotoCoreError as error:
+        # No network, no credentials, timeouts...
+        raise RuntimeError(
+            f"Machine event save failed: {error}"
+        ) from error
+
+
+def get_inspection_events(inspection_id: str) -> list:
+    """Retrieve all events for an inspection in chronological order."""
+
+    query = {
+        "KeyConditionExpression": Key("inspection_id").eq(
+            inspection_id
+        ),
+        "ScanIndexForward": True
+    }
+
+    items = []
+
+    try:
+        while True:
+            response = table(MACHINE_EVENTS_TABLE).query(**query)
+
+            items.extend(response.get("Items", []))
+
+            if "LastEvaluatedKey" not in response:
+                break
+
+            query["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+        return convert_decimals(items)
+
+    except (ClientError, BotoCoreError) as error:
+        raise RuntimeError(
+            f"Machine event retrieval failed: {error}"
+        ) from error
+
+
+def get_node_events(inspection_id: str, node_id: str) -> list:
+    """Retrieve events belonging to one node within an inspection."""
+
+    if node_id not in MACHINE_NODES:
+        raise ValueError("Invalid machine node ID")
+
+    events = get_inspection_events(inspection_id)
+
+    return [
+        event for event in events
+        if event.get("node_id") == node_id
+    ]
