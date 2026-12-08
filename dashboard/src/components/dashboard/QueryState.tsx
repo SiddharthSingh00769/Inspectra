@@ -53,8 +53,8 @@ export function EmptyState({
   children?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-white/10 bg-white/2 px-6 py-10 text-center">
-      <div className="mb-1 flex size-11 items-center justify-center rounded-xl bg-white/5 ring-1 ring-white/10">
+    <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-foreground/10 bg-foreground/2 px-6 py-10 text-center">
+      <div className="mb-1 flex size-11 items-center justify-center rounded-xl bg-foreground/5 ring-1 ring-foreground/10">
         <Icon className="size-5 text-muted-foreground" />
       </div>
       <p className="text-sm font-medium">{title}</p>
@@ -81,7 +81,7 @@ export function PageHeader({
     <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
       <div className="flex min-w-0 items-start gap-3.5">
         {Icon && (
-          <div className="hidden size-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary/25 to-chart-2/20 ring-1 ring-white/10 sm:flex">
+          <div className="hidden size-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary/25 to-chart-2/20 ring-1 ring-foreground/10 sm:flex">
             <Icon className="size-5 text-primary" />
           </div>
         )}

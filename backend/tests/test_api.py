@@ -235,7 +235,7 @@ def test_board_id_rejects_path_characters(client):
     assert register_board(client, "../evil").status_code == 422
 
 
-def test_reference_upload(client):
+def test_reference_upload(client, no_aws):
     register_board(client)
     response = client.post(
         "/boards/PCB-001/references",
@@ -248,6 +248,8 @@ def test_reference_upload(client):
     assert body["px_per_mm"] == pytest.approx(40)
     board = client.get("/boards/PCB-001").json()
     assert board["reference_regions"] == ["references/PCB-001/region_1.png"]
+    assert no_aws == []
+    assert (main.STORAGE_ROOT / board["reference_regions"][0]).is_file()
 
 
 def test_reference_upload_rejects_region_outside_plan(client):

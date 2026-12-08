@@ -280,7 +280,7 @@ function MachineCard() {
         ) : (
           <>
             <PipelineSteps status={data.status} sorted={data.status === "done"} compact />
-            <div className="flex items-center justify-between gap-2 rounded-xl border border-white/7 bg-black/20 px-3 py-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-foreground/7 bg-muted/50 px-3 py-2.5 text-xs">
               <div className="min-w-0">
                 <p className="text-muted-foreground">Latest board</p>
                 <p className="truncate font-medium">
@@ -328,7 +328,7 @@ function TopDefects({ stats }: { stats: DashboardStats }) {
             </span>
             <span className="tabular-nums text-muted-foreground">{row.count}</span>
           </div>
-          <div className="h-1.5 overflow-hidden rounded-full bg-white/6">
+          <div className="h-1.5 overflow-hidden rounded-full bg-foreground/6">
             <div
               className="h-full rounded-full transition-all duration-700 group-hover:brightness-125"
               style={{ width: `${(row.count / max) * 100}%`, background: DEFECT_COLORS[row.name] }}

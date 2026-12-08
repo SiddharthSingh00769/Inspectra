@@ -12,9 +12,9 @@ export function BackendCard() {
   const host = API_URL.replace(/^https?:\/\//, "");
 
   return (
-    <div className="rounded-xl border border-white/7 bg-white/3 p-3">
+    <div className="rounded-xl border border-foreground/7 bg-foreground/3 p-3">
       <div className="flex items-center gap-2.5">
-        <div className="flex size-8 items-center justify-center rounded-lg bg-white/5 ring-1 ring-white/10">
+        <div className="flex size-8 items-center justify-center rounded-lg bg-foreground/5 ring-1 ring-foreground/10">
           <Server className="size-4 text-muted-foreground" />
         </div>
         <div className="min-w-0 flex-1">

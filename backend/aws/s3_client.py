@@ -1,12 +1,8 @@
 
 """
-S3 storage helpers for Inspectra. main.py keeps its images under
-STORAGE_ROOT; this module uploads files that must leave the machine, such
-as the machine-node CSV logs (services/machine_event_storage.py).
-
-Every helper raises RuntimeError when the S3 operation did not succeed,
-whatever boto3 raised (an AWS error, no network or credentials, a failed
-multipart upload), so a caller never reports success it did not get.
+Optional S3 upload helpers for Inspectra. The backend stores files locally
+under STORAGE_ROOT by default and mirrors reference images to S3 only when
+INSPECTRA_STORAGE_MODE=s3.
 
 Bucket and region come from the environment so other deployments (and
 tests) need no code change:

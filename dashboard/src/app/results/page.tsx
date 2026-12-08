@@ -75,7 +75,7 @@ export default function ResultsPage() {
                   type="button"
                   onClick={() => setSearch("")}
                   aria-label="Clear search"
-                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:bg-white/10 hover:text-foreground"
+                  className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
                 >
                   <X className="size-3.5" />
                 </button>

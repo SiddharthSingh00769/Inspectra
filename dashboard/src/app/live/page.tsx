@@ -48,7 +48,7 @@ function Metric({
   children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-2xl border border-white/7 bg-card/80 p-4 shadow-lg shadow-black/20 sm:p-5">
+    <div className="rounded-2xl border border-foreground/7 bg-card/80 p-4 shadow-lg shadow-black/20 sm:p-5">
       <div className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
         <Icon className="size-3.5" />
         {label}
@@ -196,7 +196,7 @@ export default function LivePage() {
                 <>
                   <PipelineSteps status={data.status} sorted={data.status === "done"} />
 
-                  <div className="flex flex-col gap-5 rounded-2xl border border-white/7 bg-black/20 p-4 sm:flex-row sm:items-center">
+                  <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                     <ProgressRing value={Math.min(data.regions_received, data.total_regions)} total={data.total_regions} />
                     <div className="min-w-0 flex-1">
                       {data.status && (
@@ -261,7 +261,7 @@ function RegionGrid({
                 "relative min-w-0 overflow-hidden rounded-xl border p-3 transition-all duration-500 sm:p-4",
                 isReceived && "border-decision-pass/30 bg-decision-pass/10",
                 isScanning && "border-primary/50 bg-primary/10 shadow-[0_0_24px_-6px] shadow-primary/60",
-                !isReceived && !isScanning && "border-white/7 bg-white/2 text-muted-foreground"
+                !isReceived && !isScanning && "border-foreground/7 bg-foreground/2 text-muted-foreground"
               )}
             >
               {isScanning && (
@@ -276,7 +276,7 @@ function RegionGrid({
                 ) : isScanning ? (
                   <Activity className="size-4 shrink-0 animate-pulse text-primary" aria-hidden="true" />
                 ) : (
-                  <span className="size-4 shrink-0 rounded-full border border-white/20" aria-hidden="true" />
+                  <span className="size-4 shrink-0 rounded-full border border-foreground/20" aria-hidden="true" />
                 )}
                 <p className="truncate text-sm font-semibold">Region {region}</p>
               </div>

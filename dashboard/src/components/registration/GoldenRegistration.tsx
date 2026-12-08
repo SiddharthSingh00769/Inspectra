@@ -388,7 +388,7 @@ function AnalysisPanel({
 
   return (
     <div
-      className={`space-y-4 rounded-xl border border-white/7 bg-black/20 p-3 sm:p-4 ${
+      className={`space-y-4 rounded-xl border border-foreground/7 bg-muted/50 p-3 sm:p-4 ${
         refreshing ? "opacity-60" : ""
       }`}
       aria-busy={refreshing}
@@ -406,7 +406,7 @@ function AnalysisPanel({
           </figcaption>
         </figure>
         <figure className="space-y-1.5">
-          <div className="relative h-48 w-full overflow-hidden rounded-lg border border-white/7 bg-black/40">
+          <div className="relative h-48 w-full overflow-hidden rounded-lg border border-foreground/7 bg-muted/70">
             <Image
               src={report.board_preview}
               alt="The board as found in the image, straightened"
@@ -473,7 +473,7 @@ function AnalysisPanel({
       )}
 
       {report.ready && (
-        <div className="flex flex-col gap-3 border-t border-white/7 pt-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-3 border-t border-foreground/7 pt-3 sm:flex-row sm:items-center sm:justify-between">
           <label className="flex items-start gap-2 text-sm">
             <input
               type="checkbox"
@@ -513,7 +513,7 @@ function BoundaryOverlay({ imageUrl, analysis }: { imageUrl: string; analysis: G
   return (
     <svg
       viewBox={`0 0 ${width} ${height}`}
-      className="h-48 w-full rounded-lg border border-white/7 bg-black/40"
+      className="h-48 w-full rounded-lg border border-foreground/7 bg-muted/70"
       role="img"
       aria-label={`Detected board outline, ${analysis.board_px[0]} × ${analysis.board_px[1]} px`}
     >

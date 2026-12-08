@@ -89,7 +89,7 @@ export function YieldRing({
               onBlur={() => setActive(null)}
               className={cn(
                 "flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-sm transition-colors",
-                active === key ? "bg-white/6" : "hover:bg-white/4"
+                active === key ? "bg-foreground/6" : "hover:bg-foreground/4"
               )}
             >
               <span className="size-2.5 rounded-full" style={{ background: DECISION_COLORS[key] }} />

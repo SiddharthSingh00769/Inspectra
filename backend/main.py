@@ -216,6 +216,10 @@ app.add_middleware(
 # 3. LOCAL STORAGE CONFIGURATION
 # ============================================================
 
+STORAGE_MODE = os.environ.get("INSPECTRA_STORAGE_MODE", "local").strip().lower()
+if STORAGE_MODE not in {"local", "s3"}:
+    raise ValueError("INSPECTRA_STORAGE_MODE must be 'local' or 's3'")
+
 # Storage keys (e.g. "inspections/INS-1/region_1.jpg") are paths
 # relative to STORAGE_ROOT, mirroring the future S3 key layout.
 STORAGE_ROOT = Path(
@@ -1081,8 +1085,8 @@ def store_reference(board: dict, region_no: int, scan_x_mm: Optional[float],
         "s3_key": f"references/{board_id}/{image_name}"
     }
 
-    # Upload the locally saved golden reference to S3.
-    upload_file(str(local_path), reference["s3_key"])
+    if STORAGE_MODE == "s3":
+        upload_file(str(local_path), reference["s3_key"])
 
     with STATE_LOCK:
 

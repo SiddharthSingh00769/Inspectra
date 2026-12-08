@@ -8,7 +8,7 @@ export function ScanPlanPreview({ plan }: { plan: ScanPlan }) {
   const { board_width_mm: width, board_height_mm: height, camera } = plan;
 
   return (
-    <div className="space-y-3 rounded-xl border border-white/7 bg-black/20 p-3 sm:p-4">
+    <div className="space-y-3 rounded-xl border border-foreground/7 bg-muted/50 p-3 sm:p-4">
       <dl className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs sm:grid-cols-4">
         <div>
           <dt className="text-muted-foreground">Images needed</dt>

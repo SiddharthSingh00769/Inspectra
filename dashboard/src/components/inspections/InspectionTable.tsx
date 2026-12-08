@@ -28,7 +28,7 @@ function DefectCount({ count }: { count: number }) {
         "inline-flex min-w-7 justify-center rounded-md px-1.5 py-0.5 text-xs font-semibold tabular-nums",
         count > 0
           ? "bg-decision-fail/12 text-decision-fail"
-          : "bg-white/5 text-muted-foreground"
+          : "bg-foreground/5 text-muted-foreground"
       )}
     >
       {count}
@@ -61,7 +61,7 @@ export function InspectionTable({
           <li key={item.inspection_id}>
             <Link
               href={`/results/${item.inspection_id}`}
-              className="flex items-center gap-3 rounded-xl border border-white/6 bg-white/2 p-3 transition-colors active:bg-white/5"
+              className="flex items-center gap-3 rounded-xl border border-foreground/6 bg-foreground/2 p-3 transition-colors active:bg-foreground/5"
             >
               <div className="min-w-0 flex-1 space-y-1">
                 <div className="flex items-center justify-between gap-2">
@@ -113,7 +113,7 @@ export function InspectionTable({
                   </Link>
                 </TableCell>
                 <TableCell>
-                  <span className="rounded-md bg-white/5 px-2 py-0.5 text-xs">
+                  <span className="rounded-md bg-foreground/5 px-2 py-0.5 text-xs">
                     {item.board_id}
                   </span>
                 </TableCell>

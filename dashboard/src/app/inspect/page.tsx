@@ -200,7 +200,7 @@ export default function InspectPage() {
               addFiles(e.dataTransfer.files);
             }}
             className={`flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed p-6 text-center text-sm transition-colors ${
-              dragging ? "border-primary bg-primary/10" : "border-white/15 hover:bg-white/5"
+              dragging ? "border-primary bg-primary/10" : "border-foreground/15 hover:bg-foreground/5"
             }`}
           >
             <ImagePlus className="size-6 text-muted-foreground" />
@@ -314,7 +314,7 @@ function PhotoRow({
         <img
           src={response?.board_preview ?? photo.url}
           alt={`Photo ${photo.file.name}`}
-          className="h-28 w-full shrink-0 rounded-lg border border-white/7 bg-black/40 object-contain sm:w-40"
+          className="h-28 w-full shrink-0 rounded-lg border border-foreground/7 bg-muted/70 object-contain sm:w-40"
         />
 
         <div className="min-w-0 flex-1 space-y-2">

@@ -103,7 +103,7 @@ export function ReferenceUpload({
           ? "border-decision-pass/40 bg-decision-pass/8"
           : hasError
             ? "border-decision-fail/40 bg-decision-fail/8"
-            : "border-white/12 bg-white/2 hover:border-primary/40"
+            : "border-foreground/12 bg-foreground/2 hover:border-primary/40"
       }`}
     >
       <div className="mb-1 flex items-center justify-between gap-2">

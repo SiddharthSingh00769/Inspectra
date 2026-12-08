@@ -61,7 +61,7 @@ export function DefectTable({ defects }: { defects: Defect[] }) {
                   <DefectClassLabel defect={defect} />
                 </TableCell>
                 <TableCell>
-                  <span className="rounded-md bg-white/5 px-2 py-0.5 text-xs">R{defect.region_no}</span>
+                  <span className="rounded-md bg-foreground/5 px-2 py-0.5 text-xs">R{defect.region_no}</span>
                 </TableCell>
                 <TableCell>
                   <ConfidenceBar value={defect.confidence} />

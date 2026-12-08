@@ -51,7 +51,7 @@
   --radius-xl: calc(var(--radius) + 4px);
 }
 
-/* One theme: a soft dark "control room" look. */
+/* Default to the dark control-room palette; .light overrides it. */
 :root {
   color-scheme: dark;
   --radius: 0.75rem;
@@ -95,6 +95,47 @@
   --sidebar-ring: oklch(0.74 0.14 225);
 }
 
+.light {
+  color-scheme: light;
+  --background: oklch(0.985 0.004 250);
+  --foreground: oklch(0.23 0.02 262);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.23 0.02 262);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.23 0.02 262);
+  --primary: oklch(0.58 0.15 230);
+  --primary-foreground: oklch(0.99 0.003 250);
+  --secondary: oklch(0.94 0.012 255);
+  --secondary-foreground: oklch(0.28 0.025 262);
+  --muted: oklch(0.95 0.01 255);
+  --muted-foreground: oklch(0.5 0.025 256);
+  --accent: oklch(0.93 0.025 235);
+  --accent-foreground: oklch(0.25 0.04 255);
+  --destructive: oklch(0.58 0.21 25);
+  --border: oklch(0.87 0.015 260);
+  --input: oklch(0.87 0.015 260);
+  --ring: oklch(0.58 0.15 230);
+
+  --chart-1: oklch(0.56 0.16 230);
+  --chart-2: oklch(0.56 0.17 290);
+  --chart-3: oklch(0.58 0.14 180);
+  --chart-4: oklch(0.66 0.14 80);
+  --chart-5: oklch(0.58 0.18 350);
+
+  --decision-pass: oklch(0.55 0.16 158);
+  --decision-fail: oklch(0.58 0.21 22);
+  --decision-review: oklch(0.66 0.15 78);
+
+  --sidebar: oklch(0.96 0.008 255);
+  --sidebar-foreground: oklch(0.25 0.02 262);
+  --sidebar-primary: oklch(0.58 0.15 230);
+  --sidebar-primary-foreground: oklch(0.99 0.003 250);
+  --sidebar-accent: oklch(0.92 0.018 250);
+  --sidebar-accent-foreground: oklch(0.25 0.03 262);
+  --sidebar-border: oklch(0.87 0.015 260);
+  --sidebar-ring: oklch(0.58 0.15 230);
+}
+
 @layer base {
   * {
     @apply border-border outline-ring/50;
@@ -103,6 +144,10 @@
   html {
     -webkit-text-size-adjust: 100%;
     scrollbar-color: oklch(1 0 0 / 18%) transparent;
+  }
+
+  html.light {
+    scrollbar-color: oklch(0.3 0.02 260 / 22%) transparent;
   }
 
   body {
@@ -125,7 +170,7 @@
 @layer components {
   /* A faint dot grid, for hero panels. */
   .bg-dots {
-    background-image: radial-gradient(oklch(1 0 0 / 7%) 1px, transparent 1px);
+    background-image: radial-gradient(color-mix(in oklch, var(--foreground) 7%, transparent) 1px, transparent 1px);
     background-size: 16px 16px;
   }
 
