@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ExternalLink,
@@ -13,7 +13,7 @@ import {
   XCircle,
 } from "lucide-react";
 
-import { inspectFromPhoto } from "@/lib/api";
+import type { PhotoProgress, PlaybackJob } from "@/lib/photo-playback";
 import { useBoards, useInspection } from "@/hooks/use-inspection";
 import {
   ACCEPTED_EXTENSIONS,
@@ -21,12 +21,14 @@ import {
 } from "@/components/registration/ReferenceUpload";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PageHeader } from "@/components/dashboard/QueryState";
+import { PhotoLine3D } from "@/components/simulator/PhotoLine3D";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Board } from "@/types/board";
 import type { PhotoInspectionResponse } from "@/types/inspection";
 
-type PhotoState = "queued" | "uploading" | "inspecting" | "not_identified" | "error";
+/** on_line: on the 3D line, between identification and the inspection run. */
+type PhotoState = "queued" | "uploading" | "on_line" | "inspecting" | "not_identified" | "error";
 
 interface Photo {
   key: string;
@@ -36,8 +38,21 @@ interface Photo {
   /** Design to inspect it as; "" = identify automatically. */
   boardId: string;
   response?: PhotoInspectionResponse;
+  /** Created by the line once the design's golden references are fetched. */
+  inspectionId?: string;
+  /** What the line is doing with it, in words. */
+  stage?: string;
+  /** Times sent to the line (each send is a new job). */
+  attempts: number;
   error?: string;
 }
+
+const STAGE_TEXT: Partial<Record<PhotoProgress["stage"], string>> = {
+  identifying: "Sending the photo to identification…",
+  sweep: "On the line: overview sweep…",
+  references: "Identified: fetching its golden references and scan plan…",
+  scanning: "Taking the scan plan's regions…",
+};
 
 const selectClass =
   "h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
@@ -87,7 +102,6 @@ export default function InspectPage() {
   const [photos, setPhotos] = useState<Photo[]>([]);
   const [defaultBoard, setDefaultBoard] = useState("");
   const [rejected, setRejected] = useState<string[]>([]);
-  const [running, setRunning] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [inputKey, setInputKey] = useState(0);
 
@@ -119,6 +133,7 @@ export default function InspectPage() {
         url,
         state: "queued",
         boardId: defaultBoard,
+        attempts: 0,
       });
     }
     setRejected(problems);
@@ -137,36 +152,69 @@ export default function InspectPage() {
     });
   }
 
-  async function inspectOne(photo: Photo) {
-    update(photo.key, { state: "uploading", error: undefined, response: undefined });
-    try {
-      const response = await inspectFromPhoto(photo.file, photo.boardId || undefined);
-      update(photo.key, {
-        response,
-        state: response.inspection_id ? "inspecting" : "not_identified",
-      });
-    } catch (error) {
-      update(photo.key, {
-        state: "error",
-        error: error instanceof Error ? error.message : "Upload failed.",
-      });
-    }
+  // Photos go onto the 3D line, which takes each through the machine's
+  // steps in order; it reports back where each one is.
+  const [jobs, setJobs] = useState<PlaybackJob[]>([]);
+
+  function send(list: Photo[]) {
+    const added: PlaybackJob[] = list.map((photo) => ({
+      kind: "photo",
+      key: `${photo.key}#${photo.attempts + 1}`,
+      label: photo.file.name.replace(/\.[^.]+$/, ""),
+      file: photo.file,
+      boardId: photo.boardId || undefined,
+    }));
+    const keys = new Set(list.map((photo) => photo.key));
+    setPhotos((all) =>
+      all.map((photo) =>
+        keys.has(photo.key)
+          ? {
+              ...photo,
+              state: "uploading",
+              attempts: photo.attempts + 1,
+              stage: "Waiting for the line…",
+              error: undefined,
+              response: undefined,
+              inspectionId: undefined,
+            }
+          : photo
+      )
+    );
+    setJobs((current) => [...current, ...added]);
   }
 
-  async function inspectAll() {
-    setRunning(true);
-    // One at a time: each photo is a full identification and inspection.
-    for (const photo of photos.filter((item) => item.state === "queued")) {
-      await inspectOne(photo);
-    }
-    setRunning(false);
+  const onProgress = useCallback((jobKey: string, update: PhotoProgress) => {
+    const key = jobKey.slice(0, jobKey.lastIndexOf("#"));
+    setPhotos((all) =>
+      all.map((photo) => {
+        if (photo.key !== key) return photo;
+        const next: Photo = { ...photo, stage: STAGE_TEXT[update.stage] };
+        if (update.response) next.response = update.response;
+        if (update.inspectionId) next.inspectionId = update.inspectionId;
+        if (update.stage === "identifying") next.state = "uploading";
+        if (update.stage === "sweep" || update.stage === "references" || update.stage === "scanning") {
+          next.state = "on_line";
+        }
+        if (update.stage === "not_identified") next.state = "not_identified";
+        if (update.stage === "inspecting") next.state = "inspecting";
+        if (update.stage === "error") {
+          next.state = "error";
+          next.error = update.error;
+        }
+        return next;
+      })
+    );
+  }, []);
+
+  function inspectAll() {
+    send(photos.filter((item) => item.state === "queued"));
   }
 
-  async function retry(photo: Photo) {
-    setRunning(true);
-    await inspectOne(photo);
-    setRunning(false);
+  function retry(photo: Photo) {
+    send([photo]);
   }
+
+  const running = photos.some((photo) => photo.state === "uploading" || photo.state === "on_line");
 
   const queued = photos.filter((photo) => photo.state === "queued").length;
 
@@ -245,12 +293,8 @@ export default function InspectPage() {
               >
                 Clear all
               </Button>
-              <Button disabled={running || queued === 0} onClick={inspectAll}>
-                {running ? (
-                  <>
-                    <Loader2 className="size-4 animate-spin" /> Inspecting...
-                  </>
-                ) : queued > 0 ? (
+              <Button disabled={queued === 0} onClick={inspectAll}>
+                {queued > 0 ? (
                   `Inspect ${queued} photo${queued === 1 ? "" : "s"}`
                 ) : (
                   "Inspect"
@@ -268,6 +312,8 @@ export default function InspectPage() {
           )}
         </CardContent>
       </Card>
+
+      {jobs.length > 0 && <PhotoLine3D jobs={jobs} onProgress={onProgress} />}
 
       {photos.length > 0 && (
         <div className="w-full max-w-4xl space-y-3">
@@ -304,7 +350,7 @@ function PhotoRow({
   onRemove: () => void;
 }) {
   const { response } = photo;
-  const busy = photo.state === "uploading";
+  const busy = photo.state === "uploading" || photo.state === "on_line";
   const canResend = photo.state === "queued" || photo.state === "not_identified" || photo.state === "error";
 
   return (
@@ -339,7 +385,7 @@ function PhotoRow({
 
           {busy && (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-3.5 animate-spin" /> Finding and identifying the board...
+              <Loader2 className="size-3.5 animate-spin" /> {photo.stage ?? "On the line…"}
             </p>
           )}
 
@@ -358,8 +404,8 @@ function PhotoRow({
             </p>
           )}
 
-          {photo.state === "inspecting" && response?.inspection_id && (
-            <InspectionLine id={response.inspection_id} />
+          {photo.state === "inspecting" && photo.inspectionId && (
+            <InspectionLine id={photo.inspectionId} />
           )}
 
           {photo.state === "not_identified" && response && (

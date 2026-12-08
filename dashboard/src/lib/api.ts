@@ -5,9 +5,11 @@ import type {
   InspectionHistory,
   MachineLogs,
   PhotoInspectionResponse,
+  PhotoRegionResponse,
   SortingResponse,
 } from "@/types/inspection";
 import type {
+  Board,
   BoardCreate,
   BoardList,
   CreateBoardResponse,
@@ -271,7 +273,9 @@ function goldenForm(upload: GoldenUpload): FormData {
  */
 export async function inspectFromPhoto(
   file: File,
-  boardId?: string
+  boardId?: string,
+  /** Identify only: the inspection is then made step by step (machine flow). */
+  identifyOnly = false
 ): Promise<PhotoInspectionResponse> {
   if (USE_MOCKS) {
     throw new ApiError("Inspecting a photo needs the backend (mock mode is on).", 503);
@@ -280,8 +284,52 @@ export async function inspectFromPhoto(
   const form = new FormData();
   form.set("file", file);
   if (boardId) form.set("board_id", boardId);
+  if (identifyOnly) form.set("inspect", "false");
 
   return request("/inspections/from-photo", { method: "POST", body: form });
+}
+
+/** GET /identifications/{id}: only the fields the dashboard reads. */
+export interface IdentificationSummary {
+  identification_id: string;
+  source: "overview" | "photo";
+  /** The board as found, straightened ("/files/..."); null until found. */
+  board_image_url: string | null;
+  board_id: string | null;
+  inspection_id: string | null;
+}
+
+export function getIdentification(id: string): Promise<IdentificationSummary> {
+  return request(`/identifications/${encodeURIComponent(id)}`);
+}
+
+/** POST /inspections {identification_id}: the inspection of an identified board. */
+export function createInspectionFromIdentification(
+  identificationId: string
+): Promise<{ inspection_id: string; board_id: string; total_regions: number }> {
+  return request("/inspections", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identification_id: identificationId }),
+  });
+}
+
+/** POST /inspections/{id}/photo-regions/{n}: the camera's capture of region n, cut from the photo. */
+export function takePhotoRegion(inspectionId: string, regionNo: number): Promise<PhotoRegionResponse> {
+  return request(
+    `/inspections/${encodeURIComponent(inspectionId)}/photo-regions/${regionNo}`,
+    { method: "POST" }
+  );
+}
+
+/** POST /inspections/{id}/run: compares the regions with the golden references. */
+export function runInspection(inspectionId: string): Promise<{ status: string }> {
+  return request(`/inspections/${encodeURIComponent(inspectionId)}/run`, { method: "POST" });
+}
+
+/** GET /boards/{id}: the design, with its golden reference keys and scan plan. */
+export function getBoard(boardId: string): Promise<Board> {
+  return request(`/boards/${encodeURIComponent(boardId)}`);
 }
 
 const GOLDEN_NEEDS_BACKEND =

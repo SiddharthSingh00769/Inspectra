@@ -654,7 +654,10 @@ export function FactoryScene({
 
     function createBoard(key: string, imageUrl: string, width: number, height: number) {
       const top = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.55, metalness: 0.1 });
-      loader.load(`${simUrl}${imageUrl}`, (texture) => {
+      // Simulator boards: a path on the simulator; photo playback: a full
+      // backend URL or a data URL.
+      const source = /^(https?:|data:|blob:)/.test(imageUrl) ? imageUrl : `${simUrl}${imageUrl}`;
+      if (imageUrl) loader.load(source, (texture) => {
         texture.colorSpace = THREE.SRGBColorSpace;
         texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
         top.map = texture;

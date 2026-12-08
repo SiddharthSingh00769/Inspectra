@@ -2779,6 +2779,11 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         inspection["status"] = "inspecting"
         inspection["error"] = None
 
+        # A photo's regions are all taken: its cut images are not needed.
+        photo_cuts.pop(inspection_id, None)
+        if inspection.get("identification_id"):
+            photo_analyses.pop(inspection["identification_id"], None)
+
     record_machine_event(
         inspection_id=inspection_id,
         node_id="conveyor",
@@ -2805,6 +2810,14 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 # 14a. INSPECT A BOARD FROM A PHOTO
 # POST /inspections/from-photo
 # ============================================================
+
+# Photos identified with inspect=false, by identification id, and the
+# regions cut from them, by inspection id: taken one region at a time
+# by POST /inspections/{id}/photo-regions/{region_no}. In memory, like
+# the rest of the state; dropped when the inspection runs.
+photo_analyses: dict[str, GoldenAnalysis] = {}
+photo_cuts: dict[str, tuple[dict, list]] = {}
+
 
 def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
     """
@@ -2833,6 +2846,75 @@ def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
     return region_references(mapped, board_plan(board), CAMERA), mapped.warnings
 
 
+@app.post("/inspections/{inspection_id}/photo-regions/{region_no}")
+def take_photo_region(inspection_id: str, region_no: int):
+    """
+    The camera's capture of one region, for an inspection created from a
+    photo identified with inspect=false: the region is cut from the photo,
+    at the design's scan plan, and stored as if uploaded by the camera
+    (POST /inspections/{id}/regions). Call it per region as the camera
+    reaches it, then POST /inspections/{id}/run.
+    """
+
+    upload_start = time_module.perf_counter()
+
+    inspection = get_inspection_or_404(inspection_id)
+
+    identification_id = inspection.get("identification_id")
+    analysis = photo_analyses.get(identification_id) if identification_id else None
+
+    if analysis is None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Inspection {inspection_id} was not created from a photo "
+                "identified with inspect=false, or has already run"
+            ),
+        )
+
+    if inspection["status"] != "receiving":
+        raise HTTPException(status_code=409, detail="Inspection is no longer accepting images")
+
+    with STATE_LOCK:
+        cut = photo_cuts.get(inspection_id)
+
+    if cut is None:
+        regions, warnings = photo_regions(analysis, boards[inspection["board_id"]])
+        cut = ({number: (scan_x_mm, image) for number, scan_x_mm, image in regions}, warnings)
+        with STATE_LOCK:
+            photo_cuts[inspection_id] = cut
+
+    images, warnings = cut
+
+    if region_no not in images:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Region {region_no} is not in {inspection['board_id']}'s scan plan",
+        )
+
+    scan_x_mm, image = images[region_no]
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise HTTPException(status_code=500, detail=f"Could not encode region {region_no}")
+
+    region_data, regions_received = add_region_image(
+        inspection, region_no, scan_x_mm, encoded.tobytes(), ".png",
+        upload_start, image_source="photo",
+    )
+
+    return {
+        "inspection_id": inspection_id,
+        "region_no": region_no,
+        "scan_x_mm": region_data.get("scan_x_mm"),
+        "s3_key": region_data["s3_key"],
+        "image_url": file_url(region_data["s3_key"]),
+        "status": "uploaded",
+        "regions_received": regions_received,
+        "total_regions": inspection["total_regions"],
+        "warnings": list(warnings),
+    }
+
+
 @app.post("/inspections/from-photo")
 async def inspect_from_photo(
     background_tasks: BackgroundTasks,
@@ -2843,6 +2925,12 @@ async def inspect_from_photo(
     height_mm: Optional[float] = Form(default=None),
     # The operator's choice when identification is not a MATCH.
     board_id: Optional[str] = Form(default=None),
+    # false: identify only, as the machine's overview sweep does. The
+    # inspection is then created like the machine's (POST /inspections
+    # {"identification_id"}), its regions are taken one at a time
+    # (POST /inspections/{id}/photo-regions/{region_no}) and it is run
+    # (POST /inspections/{id}/run).
+    inspect: bool = Form(default=True),
 ):
     """
     Inspects a board from one photo, as the machine would. The board is
@@ -2952,10 +3040,22 @@ async def inspect_from_photo(
             detail=f"{chosen} has no complete set of golden references",
         )
 
-    regions, detail_warnings = photo_regions(analysis, board)
-
     with STATE_LOCK:
         identification["matched_board"] = board_response(board)
+
+    if not inspect:
+        # Kept until the inspection's regions have been taken from it.
+        with STATE_LOCK:
+            photo_analyses[identification_id] = analysis
+        return {
+            **identification_response(identification),
+            **response,
+            "inspection_id": None,
+            "board_id": chosen,
+            "warnings": list(analysis.warnings),
+        }
+
+    regions, detail_warnings = photo_regions(analysis, board)
 
     created = create_inspection(InspectionCreate(identification_id=identification_id))
     inspection = inspections[created["inspection_id"]]
