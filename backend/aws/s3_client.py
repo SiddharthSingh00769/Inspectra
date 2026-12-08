@@ -1,7 +1,12 @@
 
 """
-S3 storage helpers for Inspectra. Not yet used by main.py, which still
-stores files locally under STORAGE_ROOT with the same keys.
+S3 storage helpers for Inspectra. main.py keeps its images under
+STORAGE_ROOT; this module uploads files that must leave the machine, such
+as the machine-node CSV logs (services/machine_event_storage.py).
+
+Every helper raises RuntimeError when the S3 operation did not succeed,
+whatever boto3 raised (an AWS error, no network or credentials, a failed
+multipart upload), so a caller never reports success it did not get.
 
 Bucket and region come from the environment so other deployments (and
 tests) need no code change:
@@ -14,7 +19,12 @@ from functools import lru_cache
 from pathlib import Path
 
 import boto3
-from botocore.exceptions import ClientError
+from boto3.exceptions import Boto3Error
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+
+# Everything boto3 raises when a transfer fails.
+S3_ERRORS = (ClientError, BotoCoreError, Boto3Error)
 
 BUCKET_NAME = os.environ.get("INSPECTRA_S3_BUCKET", "inspectra-pcb-storage-2026")
 AWS_REGION = os.environ.get(
@@ -26,7 +36,15 @@ AWS_REGION = os.environ.get(
 def client():
     """The S3 client, created on first use (not at import)."""
 
-    return boto3.client("s3", region_name=AWS_REGION)
+    return boto3.client(
+        "s3",
+        region_name=AWS_REGION,
+        config=Config(
+            connect_timeout=5,
+            read_timeout=30,
+            retries={"max_attempts": 3, "mode": "standard"},
+        ),
+    )
 
 
 def upload_file(local_path: str, s3_key: str) -> str:
@@ -41,7 +59,7 @@ def upload_file(local_path: str, s3_key: str) -> str:
         client().upload_file(str(file_path), BUCKET_NAME, s3_key)
         return f"s3://{BUCKET_NAME}/{s3_key}"
 
-    except ClientError as error:
+    except S3_ERRORS as error:
         raise RuntimeError(f"S3 upload failed: {error}") from error
 
 
@@ -55,7 +73,7 @@ def download_file(s3_key: str, local_path: str) -> str:
         client().download_file(BUCKET_NAME, s3_key, str(destination))
         return str(destination)
 
-    except ClientError as error:
+    except S3_ERRORS as error:
         raise RuntimeError(f"S3 download failed: {error}") from error
 
 
@@ -71,7 +89,7 @@ def list_files(prefix: str) -> list:
             for item in page.get("Contents", [])
         ]
 
-    except ClientError as error:
+    except S3_ERRORS as error:
         raise RuntimeError(f"S3 listing failed: {error}") from error
 
 
@@ -84,5 +102,5 @@ def delete_file(s3_key: str) -> None:
             Key=s3_key
         )
 
-    except ClientError as error:
+    except S3_ERRORS as error:
         raise RuntimeError(f"S3 deletion failed: {error}") from error

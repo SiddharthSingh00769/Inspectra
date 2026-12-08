@@ -237,9 +237,38 @@ MAX_ALIGN_SCALE_ERROR = 0.10
 MAX_ALIGN_SHEAR = 0.05
 MAX_ALIGN_ROTATION_DEG = 10.0
 # Model selection: matches within this distance (px at the canonical
-# resolution) count as fitted; the affine must fit this much more.
+# resolution) count as fitted; each more general model (affine, then
+# homography) must fit this much more than the best simpler one.
 ALIGN_TIGHT_PX = 1.5
 AFFINE_GAIN = 0.02
+# Largest perspective term of an accepted homography (per px): a camera
+# a few degrees off square, not a different view of the board.
+MAX_PERSPECTIVE = 2e-4
+
+
+def apply_transform(points: np.ndarray, transform: np.ndarray) -> np.ndarray:
+    """Points (N x 2) through a 2x3 affine or a 3x3 homography."""
+    points = np.asarray(points, np.float32).reshape(-1, 1, 2)
+    if transform.shape == (3, 3):
+        return cv2.perspectiveTransform(points, transform).reshape(-1, 2)
+    return cv2.transform(points, transform).reshape(-1, 2)
+
+
+def warp(image: np.ndarray, transform: np.ndarray, size: tuple, flags: int) -> np.ndarray:
+    """warpAffine or warpPerspective, by the transform's shape."""
+    if transform.shape == (3, 3):
+        return cv2.warpPerspective(image, transform, size, flags=flags)
+    return cv2.warpAffine(image, transform, size, flags=flags)
+
+
+def _homography(src, dst, method, ransacReprojThreshold):
+    matrix, inliers = cv2.findHomography(src, dst, method, ransacReprojThreshold)
+    if matrix is None:
+        return None, None
+    matrix = matrix / matrix[2, 2]
+    if max(abs(matrix[2, 0]), abs(matrix[2, 1])) > MAX_PERSPECTIVE:
+        return None, None
+    return matrix, inliers
 
 
 def plausible_transform(transform: np.ndarray) -> bool:
@@ -309,24 +338,32 @@ def _align_features(
     # clearly more matches (2 %) within ALIGN_TIGHT_PX: with no such
     # distortion its extra freedom only adds error. RANSAC keeps defects
     # out of both fits; plausible_transform() bounds them.
+    # A homography (perspective) is the third model: a camera slightly
+    # off square makes a keystone no affine fits (on a dataset photo with
+    # 0.4 % keystone: up to 0.1 mm of misregistration at a region's
+    # corners, 14-31 false differences along every edge of a clean board).
     transform, inliers = None, None
     best_tight = -1
 
     for model, estimate in (
         ("similarity", cv2.estimateAffinePartial2D),
         ("affine", cv2.estimateAffine2D),
+        ("homography", _homography),
     ):
-        candidate, candidate_inliers = estimate(
-            src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0
-        )
+        if model == "homography":
+            candidate, candidate_inliers = estimate(src, dst, cv2.RANSAC, 3.0)
+        else:
+            candidate, candidate_inliers = estimate(
+                src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0
+            )
         if candidate is None or candidate_inliers is None:
             continue
-        if not plausible_transform(candidate):
+        if not plausible_transform(candidate[:2] if candidate.shape == (3, 3) else candidate):
             continue
-        predicted = src.reshape(-1, 2) @ candidate[:, :2].T + candidate[:, 2]
+        predicted = apply_transform(src, candidate)
         error = np.linalg.norm(predicted - dst.reshape(-1, 2), axis=1)
         tight = int((error <= ALIGN_TIGHT_PX).sum())
-        better = tight > best_tight * (1 + AFFINE_GAIN) if model == "affine" else True
+        better = tight > best_tight * (1 + AFFINE_GAIN) if model != "similarity" else True
         if better:
             transform, inliers, best_tight = candidate, candidate_inliers, tight
 
@@ -481,18 +518,13 @@ def align(
         reference.shape[0]
     )
 
-    aligned = cv2.warpAffine(
-        image,
-        transform,
-        size,
-        flags=cv2.INTER_LINEAR
-    )
+    aligned = warp(image, transform, size, cv2.INTER_LINEAR)
 
-    mask = cv2.warpAffine(
+    mask = warp(
         np.full(image.shape[:2], 255, dtype=np.uint8),
         transform,
         size,
-        flags=cv2.INTER_NEAREST
+        cv2.INTER_NEAREST
     )
 
     return Alignment(

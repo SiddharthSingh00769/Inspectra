@@ -29,6 +29,10 @@ import cv2
 import numpy as np
 import yaml
 from backend.aws.s3_client import upload_file
+from backend.services import machine_event_recorder
+from backend.services.machine_event_storage import (
+    generate_and_upload_machine_logs
+)
 
 
 logger = logging.getLogger("inspectra")
@@ -70,7 +74,7 @@ from inspection.overview_scanner import (  # noqa: E402
     plan_overview,
 )
 from inspection.inspection import inspect_regions  # noqa: E402
-from inspection.preprocess import resize_to_px_per_mm  # noqa: E402
+from inspection.preprocess import apply_transform, resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
     CameraConfig,
     ScanPlan,
@@ -191,6 +195,10 @@ app = FastAPI(
     version="1.0.0"
 )
 
+from backend.routes.machine_events import router as machine_events_router
+
+app.include_router(machine_events_router)
+
 # Allow the Next.js frontend to communicate with FastAPI.
 app.add_middleware(
     CORSMiddleware,
@@ -259,6 +267,70 @@ def current_time() -> str:
 
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
+def record_machine_event(
+    inspection_id: str,
+    node_id: str,
+    operation: str,
+    status: str = "SUCCESS",
+    details: Optional[dict] = None
+) -> bool:
+    """
+    Records one backend workflow step as a machine-node event in DynamoDB
+    (not a hardware signal: details carry "source": "backend_workflow").
+    Never raises and never runs under STATE_LOCK: a logging failure must
+    not change an inspection. An unsaved event is kept and retried before
+    the logs are built (services/machine_event_recorder.py).
+    """
+
+    return machine_event_recorder.record_event(
+        inspection_id, node_id, operation, status, details
+    )["saved"]
+
+
+# Local copies of the node CSVs; S3 holds the shared ones.
+MACHINE_LOG_DIR = STORAGE_ROOT / "machine_logs"
+
+
+def upload_machine_logs(inspection: dict) -> dict:
+    """
+    Builds and uploads the inspection's four node CSVs and keeps the
+    outcome on the inspection ("machine_logs"). Runs when an inspection
+    completes and again after sorting. Never raises: neither the result
+    nor the sort depends on S3 or DynamoDB. A failure can be retried
+    with POST /inspections/{id}/machine-logs.
+    """
+
+    inspection_id = inspection["inspection_id"]
+
+    try:
+        result = generate_and_upload_machine_logs(inspection_id, str(MACHINE_LOG_DIR))
+        error = (
+            "; ".join(f"{node}: {reason}" for node, reason in result["failed_files"].items())
+            or None
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal
+        logger.exception("Machine logs of %s not uploaded", inspection_id)
+        result = {
+            "status": "failed", "total_files": 0, "uploaded_files": {},
+            "failed_files": {}, "event_counts": {}, "missing_events": [],
+        }
+        error = str(exc)
+
+    machine_logs = {
+        "status": result["status"],
+        "total_files": result["total_files"],
+        "uploaded_files": result["uploaded_files"],
+        "failed_files": result["failed_files"],
+        "event_counts": result["event_counts"],
+        "missing_events": result["missing_events"],
+        "error": error,
+        "attempted_at": current_time(),
+    }
+
+    with STATE_LOCK:
+        inspection["machine_logs"] = machine_logs
+
+    return machine_logs
 
 def generate_inspection_id() -> str:
     return f"INS-{uuid4().hex[:8].upper()}"
@@ -2007,7 +2079,9 @@ def create_inspection(request: InspectionCreate):
         "created_at": current_time(),
         "completed_at": None,
         "sorted_tray": None,
-        "sorted_at": None
+        "sorted_at": None,
+        # Outcome of the node CSV upload after sorting.
+        "machine_logs": None
     }
 
     with STATE_LOCK:
@@ -2024,6 +2098,18 @@ def create_inspection(request: InspectionCreate):
             identification["inspection_id"] = inspection_id
 
         inspections[inspection_id] = inspection_data
+
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="input",
+        operation="inspection_created",
+        status="SUCCESS",
+        details={
+            "board_id": board_id,
+            "identification_id": request.identification_id,
+            "total_regions": plan.total_regions
+        }
+    )
 
     return {
         "inspection_id": inspection_id,
@@ -2087,9 +2173,12 @@ async def upload_region(
 
 
 def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float],
-                     contents: bytes, extension: str, upload_start: float) -> tuple[dict, int]:
+                     contents: bytes, extension: str, upload_start: float,
+                     image_source: str = "region_upload") -> tuple[dict, int]:
     """Validates and stores one region image of an inspection; returns
-    its record and how many regions have arrived."""
+    its record and how many regions have arrived. image_source says where
+    the image came from in the camera node's log: "region_upload" (POST
+    /regions) or "photo" (cut from one photo by /inspections/from-photo)."""
 
     inspection_id = inspection["inspection_id"]
 
@@ -2133,6 +2222,20 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
         inspection["regions_received"] = len(inspection["regions"])
 
         regions_received = inspection["regions_received"]
+
+    # Recorded only once the image is stored: a rejected upload is no capture.
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="camera",
+        operation="image_captured",
+        status="SUCCESS",
+        details={
+            "region_no": region_no,
+            "scan_x_mm": region_data.get("scan_x_mm"),
+            "s3_key": storage_key,
+            "image_source": image_source
+        }
+    )
 
     return region_data, regions_received
 
@@ -2235,9 +2338,8 @@ def create_annotated_image(
             dtype=np.float32
         )
 
-        transformed = cv2.transform(
-            corners, alignment_transform
-        )[0]
+        # 2x3 affine or 3x3 homography (preprocess.align).
+        transformed = apply_transform(corners.reshape(-1, 2), alignment_transform)
 
         left = int(round(transformed[:, 0].min()))
         top = int(round(transformed[:, 1].min()))
@@ -2476,6 +2578,14 @@ def process_inspection(inspection_id: str):
         for region_no in inspection["plan"].region_numbers()
     ]
 
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="camera",
+        operation="inspection_processing_started",
+        status="STARTED",
+        details={"regions": len(region_images)}
+    )
+
     try:
 
         total_start = time_module.perf_counter()
@@ -2525,6 +2635,21 @@ def process_inspection(inspection_id: str):
             inspection["status"] = "error"
             inspection["error"] = str(exc)
 
+        record_machine_event(
+            inspection_id=inspection_id,
+            node_id="camera",
+            operation="inspection_processing_completed",
+            status="FAILED",
+            details={"error": str(exc)}
+        )
+        record_machine_event(
+            inspection_id=inspection_id,
+            node_id="conveyor",
+            operation="conveyor_stopped",
+            status="FAILED",
+            details={"error": str(exc)}
+        )
+
         return
 
     upload_ms = sum(region["upload_ms"] for region in region_images)
@@ -2546,6 +2671,53 @@ def process_inspection(inspection_id: str):
         inspection["error"] = None
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
+
+    # After the result is stored: "completed" means the result exists.
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="camera",
+        operation="inspection_processing_completed",
+        status="SUCCESS",
+        details={
+            "decision": decision,
+            "regions_processed": len(region_images),
+            "cv_candidates": len(cv_candidates),
+            "ai_defects": len(ai_defects)
+        }
+    )
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="conveyor",
+        operation="conveyor_stopped",
+        status="SUCCESS",
+        details={
+            "decision": decision
+        }
+    )
+
+    # The tray the decision routes the board to. Not a physical sort:
+    # that is pcb_sorted, recorded if POST /sorted is called.
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="tray",
+        operation="tray_assigned",
+        status="SUCCESS",
+        details={
+            "decision": decision,
+            "tray": tray_for(decision),
+            "physical_sorting_confirmed": False
+        }
+    )
+
+    # Every completed inspection gets its four node CSVs in S3, with no
+    # operator action. Never raises: the result above stays as it is.
+    upload_machine_logs(inspection)
+
+
+def tray_for(decision: str) -> str:
+    """The tray a decision goes to: REVIEW boards go to FAIL."""
+
+    return "PASS" if decision == "PASS" else "FAIL"
 
 
 @app.post("/inspections/{inspection_id}/run", status_code=202)
@@ -2602,6 +2774,16 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         # "receiving" or "error" (retry) -> "inspecting"
         inspection["status"] = "inspecting"
         inspection["error"] = None
+
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="conveyor",
+        operation="conveyor_started",
+        status="SUCCESS",
+        details={
+            "total_regions": total_regions
+        }
+    )
 
     background_tasks.add_task(process_inspection, inspection_id)
 
@@ -2780,7 +2962,7 @@ async def inspect_from_photo(
             raise HTTPException(status_code=500, detail=f"Could not encode region {region_no}")
         add_region_image(
             inspection, region_no, scan_x_mm, encoded.tobytes(), ".png",
-            time_module.perf_counter(),
+            time_module.perf_counter(), image_source="photo",
         )
 
     run_inspection(created["inspection_id"], background_tasks)
@@ -2843,7 +3025,8 @@ def get_inspection(inspection_id: str):
         "sorted_tray": inspection["sorted_tray"],
         "created_at": inspection["created_at"],
         "completed_at": inspection["completed_at"],
-        "sorted_at": inspection["sorted_at"]
+        "sorted_at": inspection["sorted_at"],
+        "machine_logs": inspection.get("machine_logs")
     }
 
 
@@ -2926,57 +3109,94 @@ def get_inspections(
 # POST /inspections/{id}/sorted
 # ============================================================
 
+
 @app.post("/inspections/{inspection_id}/sorted")
 def record_sorted(
-
     inspection_id: str,
-
     request: SortingRequest
-
 ):
-
     with STATE_LOCK:
 
         inspection = get_inspection_or_404(inspection_id)
 
         if inspection["status"] != "done":
-
             raise HTTPException(
                 status_code=409,
                 detail="Inspection must finish before sorting"
             )
 
         if inspection["sorted_tray"] is not None:
-
+            # Sorting happens once; only the log upload can be retried.
             raise HTTPException(
                 status_code=409,
-                detail=f"Already sorted into {inspection['sorted_tray']} tray"
+                detail=(
+                    f"Already sorted into {inspection['sorted_tray']} tray; "
+                    f"retry a failed log upload with POST /inspections/{inspection_id}/machine-logs"
+                )
             )
 
         # REVIEW boards go to the FAIL tray.
-        expected_tray = (
-            "PASS"
-            if inspection["decision"] == "PASS"
-            else "FAIL"
-        )
+        expected_tray = tray_for(inspection["decision"])
 
         if request.tray != expected_tray:
-
             raise HTTPException(
                 status_code=400,
                 detail=f"Expected tray: {expected_tray}"
             )
 
         inspection["sorted_tray"] = request.tray
-
         inspection["sorted_at"] = current_time()
+
+        sorted_at = inspection["sorted_at"]
+        decision = inspection["decision"]
+
+    record_machine_event(
+        inspection_id=inspection_id,
+        node_id="tray",
+        operation="pcb_sorted",
+        status="SUCCESS",
+        details={
+            "decision": decision,
+            "sorted_tray": request.tray
+        }
+    )
+
+    # The logs were uploaded when the inspection completed; upload them
+    # again so they include the sort. The sort is recorded whatever
+    # happens to the upload.
+    machine_logs = upload_machine_logs(inspection)
 
     return {
         "inspection_id": inspection_id,
-        "decision": inspection["decision"],
+        "decision": decision,
         "sorted_tray": request.tray,
         "status": "sorting_recorded",
-        "sorted_at": inspection["sorted_at"]
+        "sorted_at": sorted_at,
+        "machine_logs": machine_logs
+    }
+
+
+@app.post("/inspections/{inspection_id}/machine-logs")
+def retry_machine_logs(inspection_id: str):
+    """
+    Builds the four node CSVs again from DynamoDB and uploads them,
+    overwriting the same S3 keys: for a completed inspection whose
+    automatic upload failed or was incomplete. Saves any events still
+    pending first; never records new ones, so a retry duplicates nothing.
+    """
+
+    with STATE_LOCK:
+        inspection = get_inspection_or_404(inspection_id)
+
+        if inspection["status"] != "done":
+            raise HTTPException(
+                status_code=409,
+                detail="Machine logs are generated once the inspection is done"
+            )
+
+    return {
+        "inspection_id": inspection_id,
+        "machine_logs": upload_machine_logs(inspection)
     }
 
 

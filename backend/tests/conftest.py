@@ -5,7 +5,9 @@ Shared test setup for the backend.
   works when pytest runs from backend/ as well as from the root.
 - Tests never touch AWS: every S3 upload main.py makes is replaced by a
   local no-op that only records the key. Uploading test images into the
-  team's real bucket would cost money and pollute it.
+  team's real bucket would cost money and pollute it. DynamoDB is an
+  in-memory table (fake_aws.FakeTable), so machine-node events are
+  really saved and read back, just not in AWS.
 """
 
 import os
@@ -61,3 +63,26 @@ def no_aws(monkeypatch):
         RuntimeError("Tests must not call AWS")
     ))
     yield uploaded
+
+
+@pytest.fixture(autouse=True)
+def dynamodb_tables(monkeypatch):
+    """In-memory DynamoDB tables by name; the real resource is never made."""
+
+    from fake_aws import FakeTable
+
+    import backend.aws.dynamodb_client as dynamodb_client
+    from backend.services import machine_event_recorder
+
+    tables = {}
+
+    def fake_table(name):
+        return tables.setdefault(name, FakeTable())
+
+    monkeypatch.setattr(dynamodb_client, "table", fake_table)
+    monkeypatch.setattr(dynamodb_client, "resource", lambda: (_ for _ in ()).throw(
+        RuntimeError("Tests must not call AWS")
+    ))
+    machine_event_recorder.clear_pending()
+    yield tables
+    machine_event_recorder.clear_pending()
