@@ -3,12 +3,14 @@
     800,
     1280
   ],
-  "mm_per_px": 0.0215,
-  "native_px_per_mm": 46.512,
-  "fov_width_mm": 17.2,
-  "fov_height_mm": 27.52,
+  "mm_per_px": 0.045,
+  "native_px_per_mm": 22.222,
+  "fov_width_mm": 36.0,
+  "fov_height_mm": 57.6,
   "min_overlap": 0.2,
   "x_travel_mm": 300.0,
+  "x_min_mm": -5.0,
+  "x_max_mm": 295.0,
   "canonical_px_per_mm": 40.0,
   "min_px_per_mm": 20.0,
   "max_position_error_mm": 3.0

@@ -8,7 +8,12 @@ from sim.config import DEFAULT_API_URL
 
 
 class APIError(RuntimeError):
-    pass
+    """A failed backend call; status_code is None when it never got an
+    answer (connection failed)."""
+
+    def __init__(self, message, status_code=None):
+        super().__init__(message)
+        self.status_code = status_code
 
 
 class InspectraAPI:
@@ -43,7 +48,8 @@ class InspectraAPI:
             raise APIError(
                 f"{method} {endpoint} failed "
                 f"({response.status_code}): "
-                f"{response.text}"
+                f"{response.text}",
+                status_code=response.status_code,
             )
 
         return response.json()
@@ -153,24 +159,36 @@ class InspectraAPI:
     def create_identification(self):
         return self.request("POST", "/identifications")
 
-    def upload_overview_frame(self, identification_id, image_path, frame_no, camera_x_mm):
+    def upload_overview_frame(self, identification_id, image_path, frame_no, camera_x_mm,
+                              position_source=None):
 
         image_path = Path(image_path)
+
+        data = {"frame_no": str(frame_no), "camera_x_mm": str(camera_x_mm)}
+        # "simulated" from the simulator; "encoder" from a real axis.
+        if position_source:
+            data["position_source"] = position_source
 
         with image_path.open("rb") as image_file:
 
             return self.request(
                 "POST",
                 f"/identifications/{identification_id}/frames",
-                data={
-                    "frame_no": str(frame_no),
-                    "camera_x_mm": str(camera_x_mm)
-                },
+                data=data,
                 files={"file": (image_path.name, image_file, "image/png")}
             )
 
-    def run_identification(self, identification_id):
-        return self.request("POST", f"/identifications/{identification_id}/run")
+    def run_identification(self, identification_id, sweep=None):
+        """sweep: {"status", "reason", "attempts"} of the overview sweep
+        behind the frames. The backend refuses (422) to identify a sweep
+        that is not complete, whatever the machine reports."""
+
+        if sweep is None:
+            return self.request("POST", f"/identifications/{identification_id}/run")
+
+        return self.request(
+            "POST", f"/identifications/{identification_id}/run", json={"sweep": sweep}
+        )
 
     def get_identification(self, identification_id):
         return self.request("GET", f"/identifications/{identification_id}")

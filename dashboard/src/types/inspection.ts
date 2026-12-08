@@ -122,3 +122,36 @@ export interface DashboardStats {
   defects_by_region: Record<string, number>;
   average_inspection_time_ms: number;
 }
+
+/** How identification scored one registered design. */
+export interface IdentificationCandidate {
+  board_id: string;
+  score: number;
+  appearance: number;
+  layout: number;
+  rotated_180: boolean;
+  dimensions_consistent: boolean | null;
+  size_checked_by: "mm" | "proportions";
+}
+
+/** Which registered design a board is. */
+export interface IdentificationResult {
+  result: "MATCH" | "UNCERTAIN" | "UNKNOWN";
+  board_id: string | null;
+  confidence: number;
+  reasons: string[];
+  candidates: IdentificationCandidate[];
+}
+
+/** POST /inspections/from-photo */
+export interface PhotoInspectionResponse {
+  identification_id: string;
+  source: "photo";
+  result: IdentificationResult;
+  /** JPEG data URL of the board as found in the photo, straightened. */
+  board_preview: string;
+  /** null: no design was chosen, nothing is inspected. */
+  inspection_id: string | null;
+  board_id?: string | null;
+  warnings: string[];
+}

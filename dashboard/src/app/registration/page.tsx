@@ -25,7 +25,7 @@ export default function RegistrationPage() {
       <PageHeader
         icon={PlusCircle}
         title="PCB Registration"
-        description="Register a PCB design from one golden image. The PCB ID is assigned automatically."
+        description="Register a PCB design from one golden image and its size in mm. The PCB ID is assigned automatically."
       />
 
       {registered && (
@@ -35,9 +35,7 @@ export default function RegistrationPage() {
             <span>
               {registered.boardName} registered as{" "}
               <span className="font-semibold">{registered.boardId}</span>
-              {registered.sizeKnown
-                ? ", with all golden references."
-                : ". The machine measures it on the first board of this design, then sets up its golden references."}
+              {` (${registered.widthMm} × ${registered.heightMm} mm), with golden references for its ${registered.totalRegions} camera position${registered.totalRegions === 1 ? "" : "s"}. It is ready to inspect.`}
             </span>
           </p>
           {registered.warnings.map((warning) => (
@@ -53,9 +51,11 @@ export default function RegistrationPage() {
         <CardHeader className="space-y-1.5">
           <CardTitle className="text-base">New PCB</CardTitle>
           <p className="text-xs text-muted-foreground">
-            Upload one image of the whole defect-free board. The machine finds the
-            board, measures it, extracts the features used to recognise this design
-            and cuts the reference for each camera position.
+            Enter the board&apos;s width and height and upload one image of the whole
+            defect-free board. The machine finds the board in the image, checks it
+            against the size you entered, and shows you the outline to confirm.
+            It then cuts the reference for each camera position and extracts the
+            features used to recognise this design.
           </p>
         </CardHeader>
 
@@ -70,21 +70,11 @@ export default function RegistrationPage() {
 }
 
 function boardSummary(board: Board): string {
-  if (board.width_mm === null || board.height_mm === null || board.total_regions === null) {
-    return "size: measured on the first board";
-  }
   const positions = `${board.total_regions} camera position${board.total_regions === 1 ? "" : "s"}`;
-  const machine = board.size_source === "machine" ? " (measured by the machine)" : "";
-  return `${board.width_mm} × ${board.height_mm} mm${machine} · ${positions}`;
+  return `${board.width_mm} × ${board.height_mm} mm · ${positions}`;
 }
 
 function boardState(board: Board): { label: string; ready: boolean } {
-  if (board.golden?.sizing_error) {
-    return { label: "Image too coarse to inspect", ready: false };
-  }
-  if (board.total_regions === null) {
-    return { label: "Awaiting first board", ready: false };
-  }
   const complete = board.reference_regions.length >= board.total_regions;
   return {
     label: `${board.reference_regions.length}/${board.total_regions} references`,
@@ -121,6 +111,9 @@ function RegisteredBoards() {
                     <p className="truncate text-sm font-medium">
                       {board.board_id} · {board.board_name}
                     </p>
+                    {board.description && (
+                      <p className="truncate text-xs text-muted-foreground">{board.description}</p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       {boardSummary(board)} ·{" "}
                       {board.registered_from === "golden_image"
@@ -130,7 +123,6 @@ function RegisteredBoards() {
                     </p>
                   </div>
                   <span
-                    title={board.golden?.sizing_error ?? undefined}
                     className={`text-xs font-medium ${
                       state.ready ? "text-decision-pass" : "text-decision-review"
                     }`}

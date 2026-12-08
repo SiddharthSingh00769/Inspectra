@@ -59,6 +59,11 @@ def identification_output(identification, inspection_created):
         "measured_x_start_mm": boundary.get("x_start_mm"),
         "boundary_confidence": boundary.get("confidence"),
         "inspection_created": inspection_created,
+        # The overview sweep behind it; a failed sweep is never identified.
+        "sweep_status": (identification.get("sweep") or {}).get("status"),
+        "sweep_reason": (identification.get("sweep") or {}).get("reason"),
+        "sweep_attempts": (identification.get("sweep") or {}).get("attempts"),
+        "error": identification.get("error"),
     }
 
 

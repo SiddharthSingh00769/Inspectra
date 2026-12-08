@@ -11,14 +11,27 @@ camera:
   resolution_px: [800, 1280]
   # Millimetres per pixel at the working distance. Measure it once with a
   # calibration target (checkerboard or ruler) and update this value.
-  # 0.0215 mm/px x 800 x 1280 px = 17.2 x 27.52 mm field of view.
-  mm_per_px: 0.0215
+  # 0.045 mm/px x 800 x 1280 px = 36 x 57.6 mm field of view (22.2 px/mm),
+  # so boards up to 57.6 mm tall fit (an Arduino UNO is 68.6 x 53.3 mm).
+  # Was 0.0215 (17.2 x 27.52 mm, 46.5 px/mm): twice the detail, but only
+  # boards up to 27.5 mm tall.
+  mm_per_px: 0.045
   # Minimum overlap between neighbouring frames (0.2 = 20 %), needed to
   # stitch the region images into one board image. Guaranteed even when
   # frames are off by up to processing.max_position_error_mm.
   min_overlap: 0.2
-  # How far the X axis can move the camera, in mm.
+  # How far the X axis can move the camera, in mm: the axis's length.
   x_travel_mm: 300
+  # Lowest camera position (the frame's left edge), machine mm, where
+  # 0 = the stopper (the board's nominal leading edge). The highest is
+  # x_min_mm + x_travel_mm (here 295 mm). Every camera move (overview
+  # sweep, detailed scan) is kept inside this range.
+  # NOT VERIFIED ON HARDWARE: -5 assumes the axis can reach 5 mm before
+  # the stopper (the overview starts there, overview.start_x_mm). If the
+  # axis cannot go before the stopper, set 0 here and move the stopper
+  # (machine X = 0) at least 5 mm along the axis instead; a start at 0
+  # would put the board's leading edge on the first frame's border.
+  x_min_mm: -5.0
   # X-axis move speed and how long the camera waits after a move before
   # taking a frame (vibration settling), used by the simulator's timing.
   x_speed_mm_s: 30
@@ -30,6 +43,9 @@ camera:
 
 conveyor:
   belt_speed_mm_s: 50
+  # Belt position of the IR sensor, mm from where boards are fed on
+  # (simulator layout; measure on the prototype).
+  ir_sensor_mm: 80
   # The belt stops this far after the IR sensor sees the board's leading
   # edge; it then overshoots by 0 to processing.max_position_error_mm.
   # Longer than the board, so a board at the scan station has fully
@@ -88,6 +104,17 @@ cv:
   match_lighting: true
   # Keep thin strong differences that the opening removes (0 = off).
   thin_feature_difference: 0
+  # Difference regions closer than this (gap between their boxes, mm)
+  # are one candidate: the fragments of one scratch, burn or broken
+  # track. Defects farther apart stay separate. 0.25 mm = 10 px at
+  # 40 px/mm; each candidate reports how many fragments it joined.
+  group_distance_mm: 0.25
+  # After lighting is matched, 90 % of a region's pixels should be within
+  # this many levels of a golden reference taken with the same camera
+  # and lighting (measured: 1 on a faithful golden, 6-11 on a golden
+  # rendered in other colours). Above it the region is sent to REVIEW
+  # with that reason: the reference, not the board, is in question.
+  max_reference_residual: 6
 
 overview:
   # Stage A: the preliminary sweep that finds an unknown board's size
@@ -113,6 +140,18 @@ overview:
   # Relative uncertainty of camera.mm_per_px (calibration), used in the
   # reported size uncertainty.
   scale_uncertainty: 0.005
+  # A far edge followed by less background than this in its frame is
+  # confirmed by one more frame (with the edge well inside it) before
+  # the sweep counts as complete; 0 = never confirm.
+  confirm_margin_mm: 10.0
+  # Largest accepted difference between a frame's target position and
+  # the position the axis reports for it (simulated in the simulator;
+  # the encoder on the machine). A larger one stops the sweep.
+  max_position_deviation_mm: 1.0
+  # Sweeps per board: 2 = one automatic retry of a failed sweep. A
+  # board whose sweeps all fail is held for the operator, never
+  # identified.
+  max_attempts: 2
 
 identification:
   # Matching the overview against registered designs

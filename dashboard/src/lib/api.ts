@@ -3,6 +3,7 @@ import type {
   InspectionDetail,
   InspectionFilters,
   InspectionHistory,
+  PhotoInspectionResponse,
 } from "@/types/inspection";
 import type {
   BoardCreate,
@@ -219,10 +220,32 @@ export async function uploadReference(
 function goldenForm(upload: GoldenUpload): FormData {
   const form = new FormData();
   form.set("file", upload.file);
+  form.set("width_mm", String(upload.width_mm));
+  form.set("height_mm", String(upload.height_mm));
   if (upload.board_name !== undefined) form.set("board_name", upload.board_name);
-  if (upload.width_mm !== undefined) form.set("width_mm", String(upload.width_mm));
-  if (upload.height_mm !== undefined) form.set("height_mm", String(upload.height_mm));
+  if (upload.description) form.set("description", upload.description);
   return form;
+}
+
+/**
+ * POST /inspections/from-photo: finds the board in the photo, identifies
+ * its registered design and, on a MATCH (or with boardId, the operator's
+ * choice), inspects it against that design's golden references in the
+ * background. Poll the returned inspection_id for the decision.
+ */
+export async function inspectFromPhoto(
+  file: File,
+  boardId?: string
+): Promise<PhotoInspectionResponse> {
+  if (USE_MOCKS) {
+    throw new ApiError("Inspecting a photo needs the backend (mock mode is on).", 503);
+  }
+
+  const form = new FormData();
+  form.set("file", file);
+  if (boardId) form.set("board_id", boardId);
+
+  return request("/inspections/from-photo", { method: "POST", body: form });
 }
 
 const GOLDEN_NEEDS_BACKEND =
@@ -230,9 +253,9 @@ const GOLDEN_NEEDS_BACKEND =
 
 /**
  * POST /boards/golden/analyze: finds the board in a whole-board golden
- * image of any pixel size, measures it when the image can give its size
- * (else the machine measures the first board) and extracts its
- * features. Registers nothing.
+ * image of any pixel size, checks its proportions against the typed width
+ * and height (3 %) and its detail (20 px/mm), and extracts its features.
+ * Registers nothing; a problem is an ApiError with what to fix.
  */
 export async function analyzeGolden(upload: GoldenUpload): Promise<GoldenReport> {
   if (USE_MOCKS) throw new ApiError(GOLDEN_NEEDS_BACKEND, 503);
@@ -242,9 +265,9 @@ export async function analyzeGolden(upload: GoldenUpload): Promise<GoldenReport>
 
 /**
  * POST /boards/golden: registers the design (the backend assigns its
- * PCB ID) and extracts the features identification compares new boards
- * with. The per-region golden references are cut from the image once
- * the size is known: now, or when the machine measures the first board.
+ * PCB ID) with its width and height, cuts the golden reference for each
+ * camera position and extracts the features identification compares new
+ * boards with.
  */
 export async function registerFromGolden(
   upload: GoldenUpload & { board_name: string }

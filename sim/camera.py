@@ -358,10 +358,18 @@ class VirtualCamera:
         Moves the camera to machine_x_mm (0 = the stopper, where the
         board's leading edge would be with no overshoot) and takes a
         whole field-of-view frame. Returns (frame, reported machine x):
-        the axis lands within +/- repeatability of the target and its
-        encoder reports where it really is. Knows nothing about which
-        board this is; the frame just shows what lies there.
+        the axis lands within +/- repeatability of the target and
+        reports where it really is. Knows nothing about which board this
+        is; the frame just shows what lies there.
+
+        SIMULATED position feedback: the reported position is the
+        simulated landing point, standing in for the machine's encoder,
+        which is not implemented here. A target outside the axis's range
+        (camera.x_min_mm .. x_max_mm) raises CameraTravelError: the move
+        is refused, as a real axis's soft limits would.
         """
+
+        self.camera.check_travel(float(machine_x_mm), "Overview camera target")
 
         actual_mm = float(machine_x_mm)
 

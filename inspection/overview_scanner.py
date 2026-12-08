@@ -6,36 +6,51 @@ An unknown board has none yet, so this sweep finds it first, with the
 same camera and X axis:
 
 1. Start at overview.start_x_mm (a little before the stopper, machine
-   X = 0, so the board's leading edge is inside the first frame).
+   X = 0, so the board's leading edge is inside the first frame). It
+   must lie in the axis's range camera.x_min_mm .. x_min_mm +
+   x_travel_mm.
 2. Capture, check where the board is in the frame (board_boundary.
-   frame_extent), and move on by a safe step: camera.max_step_mm, the
-   step the detailed plan also uses, which keeps camera.min_overlap
-   even when two frames are each off by max_position_error_mm.
-3. Stop as soon as a frame shows the board's far edge with background
-   after it, or report why the sweep could not finish (no board, board
-   starts before the first frame, gantry travel exhausted).
+   frame_extent, judged over the board's whole height), and move on by
+   a safe step from the position the axis REPORTED (closed loop):
+   overview.step_mm, at most camera.max_step_mm, which keeps
+   camera.min_overlap even when two frames are each off by
+   max_position_error_mm. Every frame is checked: reported position
+   within overview.max_position_deviation_mm of the target, inside the
+   axis's range, and overlapping the previous frame by at least
+   camera.min_overlap; otherwise the sweep stops with that reason.
+3. Stop when a frame shows the board's far edge with background after
+   it over the board's whole height. When that background is shorter
+   than overview.confirm_margin_mm, one more frame, with the claimed
+   edge well inside it, must show the edge at the same place first.
+   Otherwise report why the sweep could not finish.
 
 The number of frames follows from the board: nothing is hard-coded.
 build_overview() then stitches the frames by their reported camera
 positions (refined on image content) and measures the board.
 
+sweep_with_retry() runs a failed sweep once more (overview.max_attempts
+= 2): a board that still fails is for the operator, never identified.
+assess_sweep() replays the same rules over frames received by the
+backend, so the backend does not rely on the machine's own verdict.
+
 Hardware boundary: the sweep only needs a capture(x_mm) function that
 moves the camera, takes a frame and returns it with the position the
-axis actually reached. The simulator provides one (sim/camera.py); on
-the machine it is the Pi's motion + camera code, which this module does
-not implement.
+axis reports. The simulator's position is simulated (sim/camera.py:
+target +/- camera.x_repeatability_mm); on the machine it must be the
+axis's encoder (or step count) reading, from the Pi's motion + camera
+code, which this module does not implement.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 import numpy as np
 
 from inspection.board_boundary import BoundaryEstimate, estimate_boundary, frame_extent
-from inspection.scan_plan import CameraConfig
+from inspection.scan_plan import CameraConfig, CameraTravelError
 from inspection.stitch import StitchResult, stitch_regions
 
 
@@ -54,6 +69,22 @@ class OverviewSettings:
     board_colour_distance: float = 30.0
     min_boundary_confidence: float = 0.8
     scale_uncertainty: float = 0.005
+    # A far edge with less background than this after it in its frame
+    # is confirmed by one more frame (0 = never).
+    confirm_margin_mm: float = 10.0
+    # Largest accepted difference between a frame's target and the
+    # position the axis reported for it.
+    max_position_deviation_mm: float = 1.0
+    # Sweeps per board: 2 = one automatic retry.
+    max_attempts: int = 2
+
+    def __post_init__(self):
+        if self.max_attempts < 1:
+            raise ValueError("overview.max_attempts must be at least 1")
+        if self.max_position_deviation_mm <= 0:
+            raise ValueError("overview.max_position_deviation_mm must be positive")
+        if self.confirm_margin_mm < 0:
+            raise ValueError("overview.confirm_margin_mm must be 0 or more")
 
     @classmethod
     def from_config(cls, config: dict) -> "OverviewSettings":
@@ -65,9 +96,12 @@ class OverviewSettings:
             section["background_bgr"] = tuple(int(v) for v in section["background_bgr"])
         for name in ("start_x_mm", "end_margin_mm", "px_per_mm",
                      "board_colour_distance", "min_boundary_confidence",
-                     "scale_uncertainty"):
+                     "scale_uncertainty", "confirm_margin_mm",
+                     "max_position_deviation_mm"):
             if name in section:
                 section[name] = float(section[name])
+        if "max_attempts" in section:
+            section["max_attempts"] = int(section["max_attempts"])
         if section.get("step_mm") is not None:
             section["step_mm"] = float(section["step_mm"])
         return cls(**section)
@@ -75,10 +109,11 @@ class OverviewSettings:
 
 @dataclass(frozen=True)
 class OverviewPlan:
-    """Where the sweep may move: start, step and the gantry's limit."""
+    """Where the sweep may move: start, step and the axis's range."""
 
     start_x_mm: float
     step_mm: float
+    min_x_mm: float
     max_x_mm: float
     # Upper bound on frames (the sweep normally stops much earlier).
     max_frames: int
@@ -94,7 +129,7 @@ class OverviewPlan:
 
 
 def plan_overview(camera: CameraConfig, settings: OverviewSettings) -> OverviewPlan:
-    """The sweep's limits from the camera calibration and gantry travel."""
+    """The sweep's limits from the camera calibration and the axis's range."""
 
     step = camera.max_step_mm if settings.step_mm is None else settings.step_mm
 
@@ -109,15 +144,20 @@ def plan_overview(camera: CameraConfig, settings: OverviewSettings) -> OverviewP
             "position error): neighbouring frames could fail to overlap"
         )
 
-    max_x = float(camera.x_travel_mm)
-    if max_x < settings.start_x_mm:
-        raise OverviewError("camera.x_travel_mm ends before overview.start_x_mm")
+    try:
+        camera.check_travel(settings.start_x_mm, "overview.start_x_mm")
+    except CameraTravelError as exc:
+        raise OverviewError(str(exc)) from exc
 
-    frames = math.ceil((max_x - settings.start_x_mm) / step - 1e-9) + 1
+    max_x = float(camera.x_max_mm)
+    # Confirmation frames add at most one frame per claimed edge; the
+    # bound is generous so a frame number never runs out mid-sweep.
+    frames = 2 * (math.ceil((max_x - settings.start_x_mm) / step - 1e-9) + 1)
 
     return OverviewPlan(
         start_x_mm=settings.start_x_mm,
         step_mm=step,
+        min_x_mm=float(camera.x_min_mm),
         max_x_mm=max_x,
         max_frames=frames,
         fov_width_mm=camera.fov_width_mm,
@@ -130,36 +170,56 @@ def plan_overview(camera: CameraConfig, settings: OverviewSettings) -> OverviewP
 class OverviewFrame:
     frame_no: int
     target_x_mm: float
-    # Position the axis reported (encoder), machine mm.
+    # Position the axis reported, machine mm: simulated in the
+    # simulator, the encoder's reading on the machine.
     camera_x_mm: float
     image: np.ndarray = field(repr=False)
     board_present: bool = False
     left_edge_visible: bool = False
     right_edge_visible: bool = False
+    # Taken to confirm a far edge seen in the previous frame.
+    confirmation: bool = False
+
+
+# Every status but "complete" is a failed sweep: never identified.
+SWEEP_STATUSES = (
+    "complete", "no_board", "starts_before_scan", "incomplete",
+    "insufficient_overlap", "position_error", "out_of_travel",
+)
 
 
 @dataclass
 class OverviewScan:
     """
-    status: "complete"            the board's far edge was imaged;
-            "no_board"            the whole travel showed no board;
-            "starts_before_scan"  the board was already cut off at the
-                                  first frame's left edge;
-            "incomplete"          the gantry limit was reached before the
-                                  board's far edge (board too long).
+    status: "complete"             the board's far edge was imaged (and
+                                   confirmed when its margin was short);
+            "no_board"             the whole travel showed no board;
+            "starts_before_scan"   the board was already cut off at the
+                                   first frame's left edge;
+            "incomplete"           the axis's end was reached before the
+                                   board's far edge (board too long), the
+                                   frames disagree, or the frames end
+                                   before the far edge (assess_sweep);
+            "insufficient_overlap" a frame overlaps the previous one by
+                                   less than camera.min_overlap;
+            "position_error"       the axis reported a position too far
+                                   from its target;
+            "out_of_travel"        a reported position is outside the
+                                   axis's range.
     """
 
     status: str
     reason: str
     frames: list[OverviewFrame]
     plan: OverviewPlan
+    attempt: int = 1
 
     @property
     def complete(self) -> bool:
         return self.status == "complete"
 
 
-# capture(target_x_mm) -> (frame, actual camera x in machine mm)
+# capture(target_x_mm) -> (frame, reported camera x in machine mm)
 CaptureFn = Callable[[float], tuple[np.ndarray, float]]
 
 
@@ -169,9 +229,10 @@ class OverviewScanner:
         self.camera = camera
         self.settings = settings
         self.plan = plan_overview(camera, settings)
+        self.attempt = 1
 
     def run(self, capture: CaptureFn) -> OverviewScan:
-        """Sweeps until the board's far edge is seen or travel runs out."""
+        """One sweep, until the board's far edge is seen or it fails."""
 
         x = self.begin()
         while x is not None:
@@ -187,15 +248,26 @@ class OverviewScanner:
     def begin(self) -> float:
         self.frames: list[OverviewFrame] = []
         self._board_seen = False
+        # Machine x of a far edge awaiting its confirmation frame.
+        self._claimed_edge: Optional[float] = None
         self._x = self.plan.start_x_mm
         self.result: Optional[OverviewScan] = None
         return self._x
 
-    def record(self, image: np.ndarray, actual_x: float) -> Optional[float]:
+    def record(self, image: np.ndarray, actual_x: float,
+               check_target: bool = True) -> Optional[float]:
+        """
+        Takes the frame captured for the current target and the position
+        the axis reported; returns the next target, or None when the
+        sweep is over. check_target=False (assess_sweep) skips the
+        target deviation check, for frames whose targets are unknown.
+        """
 
-        plan, settings = self.plan, self.settings
+        plan, settings, camera = self.plan, self.settings, self.camera
         frames = self.frames
-        x = self._x
+        target = self._x
+        actual_x = float(actual_x)
+        confirming = self._claimed_edge is not None
 
         # A frame may come at another resolution than the sensor's
         # (e.g. downscaled for upload): it always spans the FOV.
@@ -206,20 +278,46 @@ class OverviewScanner:
         )
         frames.append(OverviewFrame(
             frame_no=len(frames) + 1,
-            target_x_mm=round(x, 3),
-            camera_x_mm=round(float(actual_x), 3),
+            target_x_mm=round(target, 3),
+            camera_x_mm=round(actual_x, 3),
             image=image,
             board_present=extent.board_present,
             left_edge_visible=extent.left_edge_visible,
             right_edge_visible=extent.right_edge_visible,
+            confirmation=confirming,
         ))
+        n = len(frames)
 
         def finish(status: str, reason: str) -> None:
-            self.result = OverviewScan(status, reason, frames, plan)
+            self.result = OverviewScan(status, reason, frames, plan, self.attempt)
             return None
 
+        # The frame is only usable where the axis says it was taken.
+        if check_target and abs(actual_x - target) > settings.max_position_deviation_mm:
+            return finish(
+                "position_error",
+                f"Frame {n}: the axis reported {actual_x:.3f} mm for a target of "
+                f"{target:.3f} mm ({abs(actual_x - target):.2f} mm off, at most "
+                f"{settings.max_position_deviation_mm:g} mm allowed)",
+            )
+        try:
+            camera.check_travel(actual_x, f"Frame {n}'s reported position",
+                                tolerance_mm=settings.max_position_deviation_mm)
+        except CameraTravelError as exc:
+            return finish("out_of_travel", str(exc))
+        if n > 1:
+            previous = frames[-2].camera_x_mm
+            overlap = (previous + plan.fov_width_mm - actual_x) / plan.fov_width_mm
+            if overlap < camera.min_overlap - 1e-9:
+                return finish(
+                    "insufficient_overlap",
+                    f"Frames {n - 1} and {n} (at {previous:.3f} and {actual_x:.3f} mm) "
+                    f"overlap by {max(overlap, 0):.0%}, less than "
+                    f"{camera.min_overlap:.0%}: they cannot be stitched",
+                )
+
         if extent.board_present:
-            if not self._board_seen and len(frames) == 1 and not extent.left_edge_visible:
+            if not self._board_seen and n == 1 and not extent.left_edge_visible:
                 return finish(
                     "starts_before_scan",
                     "The board is already cut off at the first frame's left "
@@ -227,19 +325,49 @@ class OverviewScanner:
                     "stopper, or overview.start_x_mm is too far forward",
                 )
             self._board_seen = True
+
             if extent.right_edge_visible:
-                return finish("complete", f"Board's far edge found in frame {len(frames)}")
+                edge = actual_x + extent.right_mm
+                tolerance = settings.end_margin_mm + settings.max_position_deviation_mm
+                if confirming and abs(edge - self._claimed_edge) <= tolerance:
+                    return finish(
+                        "complete",
+                        f"Board's far edge found in frame {n - 1} at {edge:.2f} mm "
+                        f"and confirmed by frame {n}",
+                    )
+                short = extent.background_right_mm < settings.confirm_margin_mm
+                at_end = target >= plan.max_x_mm - 1e-9
+                if not short or at_end:
+                    note = " (not confirmed: end of travel)" if short else ""
+                    return finish(
+                        "complete",
+                        f"Board's far edge found in frame {n} at {edge:.2f} mm{note}",
+                    )
+                # Short background after the edge: one more frame with
+                # the claimed edge well inside it (30 % of the frame
+                # before it), never beyond one safe step.
+                self._claimed_edge = edge
+                self._x = min(
+                    max(edge - 0.3 * plan.fov_width_mm, actual_x + 0.25 * plan.step_mm),
+                    actual_x + plan.step_mm,
+                    plan.max_x_mm,
+                )
+                return self._x
+
+            # The board runs on past this frame: any claimed edge was
+            # false (dark parts at a frame border, a gap in the board).
+            self._claimed_edge = None
+
         elif self._board_seen:
-            # The previous frame showed the board running on, this one
-            # (which overlaps it) shows none: the frames disagree.
+            # The previous frame showed the board running on (or ending
+            # inside this frame), this one (which overlaps it) shows none.
             return finish(
                 "incomplete",
-                f"Frame {len(frames)} shows no board although frame "
-                f"{len(frames) - 1} showed it continuing: check overlap "
-                "and lighting",
+                f"Frame {n} shows no board although frame {n - 1} showed it: "
+                "check overlap and lighting",
             )
 
-        if x >= plan.max_x_mm - 1e-9:
+        if target >= plan.max_x_mm - 1e-9:
             if not self._board_seen:
                 return finish(
                     "no_board",
@@ -248,12 +376,73 @@ class OverviewScanner:
                 )
             return finish(
                 "incomplete",
-                "Gantry travel ended before the board's far edge: the board is "
+                "The axis's end was reached before the board's far edge: the board is "
                 f"longer than this machine supports ({plan.max_board_width_mm:.1f} mm)",
             )
 
-        self._x = min(x + plan.step_mm, plan.max_x_mm)
+        # Closed loop: from where the axis says it is, not where it was told.
+        self._x = min(max(actual_x + plan.step_mm, plan.min_x_mm), plan.max_x_mm)
         return self._x
+
+
+@dataclass
+class SweepAttempts:
+    """Every sweep of one board; the last is the one that counts."""
+
+    attempts: list[OverviewScan]
+
+    @property
+    def scan(self) -> OverviewScan:
+        return self.attempts[-1]
+
+    @property
+    def complete(self) -> bool:
+        return self.scan.complete
+
+    @property
+    def retries(self) -> int:
+        return len(self.attempts) - 1
+
+
+def sweep_with_retry(scanner: OverviewScanner, capture: CaptureFn) -> SweepAttempts:
+    """
+    Sweeps; a failed sweep is repeated until it completes or
+    overview.max_attempts sweeps were made (2: one retry). A board whose
+    last sweep failed is for the operator; it must not be identified.
+    """
+
+    attempts = []
+    for attempt in range(1, scanner.settings.max_attempts + 1):
+        scanner.attempt = attempt
+        scan = scanner.run(capture)
+        attempts.append(scan)
+        if scan.complete:
+            break
+    return SweepAttempts(attempts)
+
+
+def assess_sweep(images: Sequence[np.ndarray], camera_x_mm: Sequence[float],
+                 camera: CameraConfig, settings: OverviewSettings) -> OverviewScan:
+    """
+    Replays the sweep rules over frames received from a machine, in the
+    order they were taken (their targets are not known, so the target
+    deviation check is skipped): "complete" only when they show the
+    board from its leading edge to a confirmed far edge, every
+    neighbour overlapping enough and every position on the axis.
+    """
+
+    scanner = OverviewScanner(camera, settings)
+    scanner.begin()
+    for image, x in zip(images, camera_x_mm):
+        scanner._x = float(x)
+        if scanner.record(image, x, check_target=False) is None:
+            return scanner.result
+    if scanner.frames and scanner._claimed_edge is not None:
+        reason = ("The frames end before the far edge seen in the last frame "
+                  "was confirmed by another frame")
+    else:
+        reason = "The frames end before the board's far edge"
+    return OverviewScan("incomplete", reason, scanner.frames, scanner.plan)
 
 
 @dataclass

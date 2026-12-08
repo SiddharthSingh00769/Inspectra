@@ -51,14 +51,14 @@ All modules use the same implementation: [`inspection/scan_plan.py`](../inspecti
 {
   "board_width_mm": 53,
   "board_height_mm": 27,
-  "total_regions": 5,
-  "step_mm": 8.95,
-  "overlap": 0.4797,
+  "total_regions": 2,
+  "step_mm": 17.0,
+  "overlap": 0.5278,
   "camera": {
     "resolution_px": [800, 1280],
-    "mm_per_px": 0.0215,
-    "fov_width_mm": 17.2,
-    "fov_height_mm": 27.52,
+    "mm_per_px": 0.045,
+    "fov_width_mm": 36.0,
+    "fov_height_mm": 57.6,
     "canonical_px_per_mm": 40,
     "min_px_per_mm": 20,
     "max_position_error_mm": 3
@@ -67,11 +67,11 @@ All modules use the same implementation: [`inspection/scan_plan.py`](../inspecti
     {
       "region_no": 1,
       "x_mm": 0.0,
-      "width_mm": 17.2,
+      "width_mm": 36.0,
       "overlap_with_previous": 0.0,
-      "min_width_px": 344,
+      "min_width_px": 720,
       "min_height_px": 540,
-      "canonical_width_px": 688,
+      "canonical_width_px": 1440,
       "canonical_height_px": 1080
     }
   ]
@@ -116,11 +116,12 @@ Represents a registered PCB.
 
 Boards also carry:
 
-- `size_status`: `"known"`, or `"awaiting_machine"` for a design registered from a golden image whose size the machine has not measured yet ([3.1b](#31b-register-from-one-golden-image)). While awaiting, `width_mm`, `height_mm`, `total_regions` and `scan_plan` are `null`.
-- `size_source`: `user_dimensions`, `user_width`, `user_height`, `file_dpi` or `machine`.
+- `width_mm`, `height_mm`, `total_regions` and `scan_plan`: always set. Every design is registered with its physical size; the machine never sets or changes it (its overview only checks incoming boards against it).
+- `description`: optional free text, or `null`.
 - `references_complete` (all regions have a golden reference: the design can be inspected) and `identifiable` (compared with unknown boards).
 - `registered_from`: `"region_images"` or `"golden_image"`.
-- `golden`: `null`, or for a board registered from one golden image: `image_url`, `board_image_url`, `analysis`, `features`, `max_inspectable_mm`, `full_detail_mm`, `sized_by_identification` and `sizing_error`.
+- `golden`: `null`, or for a board registered from one golden image: `image_url`, `board_image_url`, `analysis` (3.1b), `features`, `max_inspectable_mm`, `full_detail_mm`, `detected_px` (the board in the image, `[width, height]` px) and `px_per_mm` (`{"width": ..., "height": ...}`, the image's detail along each axis).
+- `created_at`: the registration time.
 
 ### 2.2 ReferenceRegion
 
@@ -153,7 +154,7 @@ Represents an image captured during PCB inspection.
   "scan_x_mm": 0.0,
   "width_px": 800,
   "height_px": 1280,
-  "px_per_mm": 46.512,
+  "px_per_mm": 22.222,
   "s3_key": "inspections/INS-001/region_1.jpg"
 }
 ```
@@ -303,22 +304,21 @@ Possible decisions:
 
 ## 3.1b Register from One Golden Image
 
-This is how the dashboard registers a design: from one image of a defect-free board, **of any pixel size**. The board must either fill the image (cropped to its outline) or lie on a plain, contrasting background (it is found and straightened). Width is the board's horizontal side in the image. (Machines may still use 3.1 + 3.3: typed size, one reference per camera position.)
+This is how the dashboard registers a design: from one image of a defect-free board, **of any pixel size**, and the board's **physical width and height in mm**, both required. Manufacturers know their boards' dimensions; an image's pixels have no physical size, so the size is never estimated from the image, a file's dpi or the machine. (Machines may still use 3.1 + 3.3: typed size, one reference per camera position.)
 
-**The size is measured, never guessed from pixels.** An image's pixels have no physical size, so it comes from the first of:
+Width is the board's horizontal side in the image. The board must lie on a plain, contrasting background or fill the image (cropped to its outline).
 
-1. `width_mm` and/or `height_mm`, optional. With one side, the other is measured from the image. With both, they must match the board's proportions within 3% (`422` otherwise).
-2. The resolution stored in the file (PNG `pHYs` or JPEG JFIF), when it is at least 300 dpi (a scanner). Lower values are screen defaults and are ignored.
-3. Otherwise **the machine**: the design is registered with `size_status: "awaiting_machine"`. Identification compares unknown boards with it by appearance, layout and **proportions** (width / height, with the same allowance as the size check). The first board identified as it (a `MATCH`, or the operator's choice via `resolve`, which is refused with `409` if the proportions differ) is measured by the calibrated overview camera. That measurement sizes the design: its scan plan, and the golden references cut from the golden image at that size. From then on boards of the design are size-checked in mm. The identification's `reasons` say so.
+**Checks** (`inspection/golden_reference.py`), the same for analyse and register:
 
-**Detail.** Golden references need `camera.min_px_per_mm` (20) at the board's size; boards are compared at `camera.canonical_px_per_mm` (40).
-- Below 20 px/mm a known size is refused with `422`. A machine-measured size leaves the design unsized, with `golden.sizing_error` set; its inspections are refused with `409` (register again with a sharper image).
-- Between 20 and 40 px/mm there is a warning: fine features are softer than in the camera's images, so some good boards may go to `REVIEW`.
-- `max_inspectable_mm` and `full_detail_mm` give the largest board the image supports at each level.
+1. **Dimensions:** `width_mm` and `height_mm` present, numeric, finite and greater than 0 (`422` otherwise).
+2. **Boundary** (`locate_board`): the board's outline against the background; when the outline is broken (dark parts on a dark background, connectors overhanging the edge), the board's solder-mask colour; for an image cropped to the board, the whole image, with a warning to check the preview. A board running off the image, or no clear board, is refused (`422`).
+3. **Proportions** (`resolve_scale`): `image_ratio = board_px width / height` and `pcb_ratio = width_mm / height_mm` must agree within 3%: `abs(image_ratio - pcb_ratio) / pcb_ratio <= 0.03`. Otherwise `422`: check the dimensions, or upload the correct image. The image is never stretched to fit.
+4. **Detail** (`check_resolution`): `px_per_mm_x = board_px width / width_mm` and `px_per_mm_y = board_px height / height_mm` must both be at least `camera.min_px_per_mm` (20), else `422`. Below the camera's own detail (`min(native_px_per_mm, canonical_px_per_mm)`, 22.2 px/mm) there is a warning: fine features are softer than in the camera's images, so some good boards may go to `REVIEW`. An enlarged image passes the check but adds no detail.
+5. **Scan plan** (`inspection/scan_plan.py`): from the size; a board the camera cannot scan (taller than the field of view, wider than the X travel) is `422`.
 
 ### Analyse: `POST /boards/golden/analyze` (multipart) → `200`
 
-Fields: `file` (image), optional `width_mm`, `height_mm`. Registers nothing.
+Fields: `file` (image), `width_mm`, `height_mm` (all required). Registers nothing: the registration screen shows the result, with the outline drawn on the image, for the operator to confirm.
 
 ```json
 {
@@ -326,17 +326,18 @@ Fields: `file` (image), optional `width_mm`, `height_mm`. Registers nothing.
     "located_by": "detected",
     "image_px": [1400, 760], "board_px": [1280, 640], "angle_deg": 1.5,
     "corners_px": [[60, 58], [1340, 91], [1323, 731], [43, 698]], "rectangularity": 0.99,
-    "width_mm": null, "height_mm": null, "px_per_mm": null,
-    "scale_source": null, "file_dpi": null, "measured": false, "aspect": 2.0, "warnings": []
+    "width_mm": 40.0, "height_mm": 20.0,
+    "px_per_mm": 32.0, "px_per_mm_x": 32.0, "px_per_mm_y": 32.0,
+    "image_ratio": 2.0, "aspect_error_percent": 0.0, "aspect_tolerance_percent": 3.0,
+    "scale_source": "user_dimensions", "measured": true, "aspect": 2.0, "warnings": []
   },
   "board_preview": "data:image/jpeg;base64,...",
-  "size_status": "awaiting_machine",
   "max_inspectable_mm": [64.0, 32.0],
-  "full_detail_mm": [32.0, 16.0],
-  "scan_plan": null,
+  "full_detail_mm": [57.6, 28.8],
+  "scan_plan": { "...": "see 1.2" },
   "plan_error": null,
   "features": {
-    "layout_keypoints": 412, "appearance_px": [800, 400],
+    "layout_keypoints": 412, "appearance_px": [320, 160],
     "identification_px_per_mm": 8.0, "aspect": 2.0, "distinctive": true
   },
   "similar_designs": [
@@ -348,19 +349,30 @@ Fields: `file` (image), optional `width_mm`, `height_mm`. Registers nothing.
 }
 ```
 
-- `located_by`: `cropped` (the image is the board) or `detected` (found on a background).
-- `scale_source`: `user_dimensions`, `user_width`, `user_height` or `file_dpi`; `null` while the machine is to measure it. `scan_plan` is `null` until the size is known.
-- `features`: what identification ([3.12](#312-identify-an-unknown-board-extension)) compares new boards with: ORB layout keypoints, a grey-level appearance image and the proportions. `distinctive` is false below 40 keypoints.
-- `similar_designs`: registered designs this board resembles, scored the way identification scores candidates (`same_size` compares proportions when a size is unknown). A `likely_same_design` entry is a warning, not an error: two registrations of one design make identification `UNCERTAIN`.
+- `located_by`: `cropped` (the image is the board) or `detected` (found on a background). `corners_px` are the board's corners in the uploaded image (`image_px`), for drawing the outline; `board_px` is the board's size after straightening.
+- `px_per_mm` is the lower of `px_per_mm_x` and `px_per_mm_y`.
+- `features`: what identification ([3.12](#312-identify-an-unknown-board-extension)) compares new boards with: ORB layout keypoints, a grey-level appearance image and the size. `distinctive` is false below 40 keypoints.
+- `similar_designs`: registered designs this board resembles, scored the way identification scores candidates. A `likely_same_design` entry is a warning, not an error: two registrations of one design make identification `UNCERTAIN`.
 - `ready`: the design can be registered.
 
 ### Register: `POST /boards/golden` (multipart) → `201`
 
-The same fields plus `board_name`. The backend assigns the `board_id`, stores the original image and the straightened board, and keeps the identification profile. With the size known it also cuts one golden reference per region of the scan plan now (as 3.3 would store them, at the lower of the image's and the camera's resolution). Otherwise it cuts them when the machine measures the first board. Response: the Board (2.1, with `registered_from: "golden_image"` and `golden`) plus `similar_designs` and `warnings`. Nothing is kept if any step fails.
+Fields: `board_name`, `file`, `width_mm`, `height_mm` (required) and `description` (optional, up to 500 characters). After the checks above, the backend:
 
-While a design awaits the machine, `GET /boards/{id}/scan-plan`, `POST /boards/{id}/references` and `POST /inspections` for it return `409`.
+1. assigns the `board_id`;
+2. stores the original image (`references/{id}/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px);
+3. makes the scan plan from the size;
+4. cuts one golden reference per region (`references/{id}/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`), stores each locally and uploads it to S3 under the same key;
+5. keeps the identification profile.
 
-**Errors:** `422` for an unusable image (size mismatch, board not found or running off the image, too little detail at a known size) or a board the machine cannot scan; `400`/`413` for bad uploads as in 3.5.
+Nothing is kept if any step fails. Response: the Board (2.1, with `registered_from: "golden_image"`, `description` and `golden`) plus `similar_designs` and `warnings`.
+
+```bash
+curl -F board_name="Arduino UNO" -F width_mm=68.6 -F height_mm=53.3 -F description="R3" \
+     -F file=@uno.jpg http://127.0.0.1:8000/boards/golden
+```
+
+**Errors:** `422` for missing or invalid dimensions, proportions more than 3% off, too little detail, a board not found or running off the image, or a board the machine cannot scan; `400`/`413` for bad uploads as in 3.5.
 
 ---
 
@@ -505,7 +517,7 @@ The file's content must match its extension. A non-image file renamed to `.png` 
   "scan_x_mm": 0.0,
   "width_px": 800,
   "height_px": 1280,
-  "px_per_mm": 46.512,
+  "px_per_mm": 22.222,
   "s3_key": "inspections/INS-001/region_1.jpg",
   "status": "uploaded",
   "regions_received": 1,
@@ -627,7 +639,7 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
       "scan_x_mm": 0.0,
       "width_px": 800,
       "height_px": 1280,
-      "px_per_mm": 46.512,
+      "px_per_mm": 22.222,
       "s3_key": "inspections/INS-001/region_1.jpg",
       "image_url": "/files/inspections/INS-001/region_1.jpg",
       "uploaded_at": "2026-12-04T10:30:01Z"
@@ -645,7 +657,9 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
 `decision`, `model_version`, `completed_at`, `sorted_tray` and `sorted_at` are `null` until the matching step has happened. `timings` is `{}` until the inspection is `done`.
 
 - `defects`: AI-classified defects. `bbox` is in pixels of the uploaded region image.
-- `cv_candidates`: unclassified differences from the golden reference found by OpenCV, duplicates from overlapping regions merged. `bbox_px` is in pixels of the region **aligned to its reference at `processing.px_per_mm`** (not of the uploaded image); `bbox_mm` is on the board. `confidence` is `mean_difference / 255`, a difference strength, not a model confidence.
+- `cv_candidates`: unclassified differences from the golden reference found by OpenCV, duplicates from overlapping regions merged. `bbox_px` is in pixels of the region **aligned to its reference at `processing.px_per_mm`** (not of the uploaded image); `bbox_mm` is on the board. `confidence` is `mean_difference / 255`, a difference strength, not a model confidence. `fragments` (default 1) is how many difference regions, closer than `cv.group_distance_mm` (0.25 mm), were joined into the candidate: the pieces of one scratch or burn. Regions farther apart stay separate candidates.
+- Alignment (`inspection/preprocess.py`): ORB features on colour-independent structure images, RANSAC, a similarity or a full affine (scale per axis, shear) whichever fits clearly better, within plausible limits; ECC on grey levels as the fallback. A region that cannot be aligned, or whose capture covers less than its reference, is a `review_reasons` entry.
+- A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `review_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
 - `review_reasons`: why the decision is `REVIEW` (empty otherwise), e.g. `"Region 3 could not be aligned: ..."` or `"2 visual difference(s) from the golden reference not classified by the AI (region 3)"`.
 - `annotated_images`: storage keys of the annotated region images, one per region, in region order; `annotated_image_urls` are the matching URLs.
 
@@ -785,7 +799,9 @@ Possible tray values:
 
 When a board arrives without its design being known, the machine first sweeps the camera over it with the same camera and X axis, then identifies it against the registered designs. Only then does it open the inspection. The board stays still on the fixture for both stages.
 
-**Coordinates.** Machine X = 0 is the stopper, the board's nominal leading edge. The board is centred in Y by the side guides, and the camera does not move in Y. A board taller than the field of view (27.52 mm) cannot be measured: the result is `unsupported`, because a raster scan would need a Y axis.
+**Coordinates.** Machine X = 0 is the stopper, the board's nominal leading edge. The board is centred in Y by the side guides, and the camera does not move in Y. A board taller than the field of view (57.6 mm) cannot be measured: the result is `unsupported`, because a raster scan would need a Y axis.
+
+**Axis range.** The camera (the frame's left edge) may be anywhere from `camera.x_min_mm` to `camera.x_min_mm + camera.x_travel_mm` (`x_max_mm`): -5 to 295 mm with the current configuration. Every move of the overview sweep and the detailed scan stays inside it, and the simulated camera refuses moves outside it. **Not verified on hardware:** -5 mm assumes the axis reaches 5 mm before the stopper; if it cannot, `x_min_mm` must be 0 and the stopper moved along the axis instead.
 
 ### Start: `POST /identifications` → `201`
 
@@ -793,26 +809,43 @@ No body. The response carries `identification_id`, `status: "receiving"` and the
 
 ```json
 {
-  "start_x_mm": -5.0, "step_mm": 10.76, "max_x_mm": 300.0, "max_frames": 29,
-  "fov_width_mm": 17.2, "fov_height_mm": 27.52, "max_board_width_mm": 316.2
+  "start_x_mm": -5.0, "step_mm": 25.8, "min_x_mm": -5.0, "max_x_mm": 295.0, "max_frames": 26,
+  "fov_width_mm": 36.0, "fov_height_mm": 57.6, "max_board_width_mm": 330.0
 }
 ```
 
-`step_mm` is `camera.max_step_mm`, the same safe step as the detailed plan (1.2). The camera starts at `start_x_mm` and captures a frame. It then moves by `step_mm` until a frame shows the board's far edge with at least `overview.end_margin_mm` of background after it (`inspection/overview_scanner.py`), or until it reaches `max_x_mm`. The number of frames follows from the board.
+The sweep (`inspection/overview_scanner.py`):
+
+1. The camera starts at `start_x_mm` (inside the axis range) and captures a frame.
+2. Each frame is checked: the reported position within `overview.max_position_deviation_mm` (1 mm) of its target, inside the axis range, and overlapping the previous frame by at least `camera.min_overlap`. Otherwise the sweep stops: `position_error`, `out_of_travel` or `insufficient_overlap`.
+3. The next target is the **reported** position plus `step_mm` (`camera.max_step_mm`, the detailed plan's safe step), never beyond `max_x_mm`.
+4. It stops when a frame shows the board's far edge followed, over the board's whole height, by at least `overview.end_margin_mm` of background. Dark parts close to the belt's colour do not end the board unless they cover its whole height. When the background after the edge is shorter than `overview.confirm_margin_mm` (10 mm), one more frame, with the edge well inside it, must show the edge at the same place (`complete`); if it shows the board running on, the sweep goes on.
+5. Other endings: `no_board`, `starts_before_scan` (board cut off at the first frame's left edge), `incomplete` (axis end reached first, or frames disagree).
+
+A sweep that does not end `complete` is repeated once (`overview.max_attempts` = 2). If the repeat also fails, the board is held for the operator (FAIL tray) and is never identified. `max_frames` bounds `frame_no` (confirmation frames included).
 
 ### Frames: `POST /identifications/{id}/frames` (multipart)
 
 | Field | Type | Notes |
 |---|---|---|
 | `frame_no` | int | 1, 2, ... in sweep order |
-| `camera_x_mm` | float | encoder position, machine mm |
+| `camera_x_mm` | float | reported position, machine mm (the encoder's on a machine; simulated in the simulator) |
+| `position_source` | string, optional | `encoder` or `simulated`; recorded with the frame |
 | `file` | image | the whole field of view (any size with the sensor's aspect ratio, ≥ `min_px_per_mm`) |
 
-**Errors:** `400` for a bad `frame_no`, a position outside the sweep range or an unreadable image; `422` if the frame is not a whole camera frame, or overlaps a neighbouring frame by less than `camera.min_overlap`; `409` once the identification has run.
+**Errors:** `400` for a bad `frame_no`, a position outside the axis range (± `overview.max_position_deviation_mm`) or an unreadable image; `422` if the frame is not a whole camera frame, or overlaps a neighbouring frame by less than `camera.min_overlap`; `409` once the identification has run.
 
 ### Run: `POST /identifications/{id}/run` → `200`
 
-Runs synchronously, in about a second. It stitches the frames at their reported positions and refines each joint on image content (`inspection/stitch.py`). It then measures the board (`inspection/board_boundary.py`) and compares it with every design that has all its golden references, or a golden image awaiting its size, which is compared by proportions and sized by this measurement on a match (3.1b) (`inspection/board_identifier.py`).
+Optional body, the machine's verdict on its sweep:
+
+```json
+{ "sweep": { "status": "complete", "reason": "Board's far edge found in frame 3 at 53.02 mm", "attempts": 1 } }
+```
+
+**Only a complete sweep is identified.** The backend replays the sweep rules over the received frames itself (`assess_sweep`), whether or not a verdict is sent. If the machine reports any status other than `complete`, or the frames do not show the board from its leading edge to a (confirmed) far edge, the run is refused with `422`. The identification then has `status: "sweep_failed"`, `result: null`, no `board_id`, and a `sweep` object: `status`, `reason`, `attempts`, `found_by` (`machine` or `backend`) and `verified_by_backend`. It can never open an inspection, be resolved by an operator or be run again. The board must be swept again or held.
+
+Otherwise the run is synchronous, in about a second. It stitches the frames at their reported positions and refines each joint on image content (`inspection/stitch.py`). It then measures the board (`inspection/board_boundary.py`) and compares it with every design that has all its golden references (`inspection/board_identifier.py`). The measured size is checked against each design's registered size; it never changes it. The response's `sweep` has `status: "complete"` and `verified_by_backend: true`.
 
 ```json
 {
@@ -866,4 +899,22 @@ Returns the same body as run.
 { "board_id": "PCB-001" }
 ```
 
-Sets `resolved_board_id` and `matched_board`, and the identification can then open an inspection. **Errors:** `404` if the board does not exist; `409` if the board's golden references are incomplete, the identification has not run, or it was already used.
+Sets `resolved_board_id` and `matched_board`, and the identification can then open an inspection. **Errors:** `404` if the board does not exist; `409` if the board's golden references are incomplete, the identification has not run or was already used, or the measured board's size does not match the chosen design's registered size.
+
+---
+
+## 3.13 Inspect a Board from a Photo
+
+**Endpoint:** `POST /inspections/from-photo` (multipart) → `200`
+
+Inspects a board from one photo, the way the machine would. The board is found in the photo as in 3.1b and identified among the registered designs (3.12). On a `MATCH`, or with the operator's `board_id`, the photo is mapped onto that design's registered size, cut into its camera regions, and inspected against its golden references in the background. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
+
+| Field | Required | Notes |
+|---|---|---|
+| `file` | yes | JPG, PNG or WEBP, up to 15 MB; the whole board on a plain background |
+| `width_mm`, `height_mm` | no | The board's size: then checked in mm against the design's registration, otherwise only its proportions are. Never changes the registration |
+| `board_id` | no | The operator's choice when identification is not a `MATCH`; refused if the photo's proportions (or size) do not fit it |
+
+Response: the identification (as 3.12, with `source: "photo"` and `photo_url`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`.
+
+**Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.

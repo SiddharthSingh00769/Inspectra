@@ -9,6 +9,8 @@ venv/
 
 # Secrets
 .env
+.env.*
+!.env.example
 
 # Runtime data (uploaded and generated images)
 storage/*

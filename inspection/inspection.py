@@ -79,6 +79,9 @@ def inspect_regions(
     region_results = []
     all_defects = []
     alignment_failures = []
+    # Regions whose golden reference the lighting model could not map
+    # onto the capture: their differences may come from the reference.
+    reference_mismatches = []
 
     # Inputs collected for whole-board stitching.
     stitch_images = []
@@ -168,16 +171,58 @@ def inspect_regions(
                 "mean_difference": float(candidate["mean_difference"]),
                 "region_no": region_no,
                 "source": "CV",
+                # Difference regions grouped into this one candidate.
+                "fragments": int(candidate.get("fragments", 1)),
             }
 
             region_defects.append(defect)
             all_defects.append(defect)
+
+        problem = None
+        if result.lighting_matched is False:
+            channels = ", ".join(
+                f"{'BGR'[entry['channel']] if len(result.lighting_fit) == 3 else 'grey'} "
+                f"gain {entry['gain']:.2f} offset {entry['offset']:.0f}"
+                for entry in result.lighting_fit if not entry["applied"]
+            )
+            problem = (
+                f"its colours do not map onto this image by a lighting change "
+                f"({channels}; a lighting change is a gain of 0.6-1.6 and an offset "
+                "of at most 80)"
+            )
+        elif (
+            settings is not None and settings.max_reference_residual > 0
+            and result.reference_residual
+            and max(result.reference_residual) > settings.max_reference_residual
+        ):
+            problem = (
+                "after matching the lighting it still differs from this image across "
+                f"the region (90 % of pixels within {max(result.reference_residual):g} "
+                f"levels; a reference taken with the same camera and lighting is "
+                f"within {settings.max_reference_residual:g})"
+            )
+        if problem:
+            reference_mismatches.append({
+                "region_no": region_no,
+                "reason": (
+                    f"Region {region_no}: the golden reference does not look like this "
+                    f"board under any lighting: {problem}. Its differences may come from "
+                    "the reference rather than the board; register a golden image taken "
+                    "with the same camera and lighting"
+                ),
+                "lighting_fit": result.lighting_fit,
+                "reference_residual": result.reference_residual,
+            })
 
         region_results.append({
             "region_no": region_no,
             "planned_scan_x_mm": planned_x_mm,
             "actual_scan_x_mm": actual_x_mm,
             "aligned": True,
+            "lighting_matched": result.lighting_matched,
+            "lighting_fit": result.lighting_fit,
+            "reference_residual": result.reference_residual,
+            "regions_before_grouping": result.regions_before_grouping,
             "error": None,
             "alignment_method": result.alignment_method,
             "alignment_score": result.alignment_score,
@@ -204,6 +249,7 @@ def inspect_regions(
         "regions": region_results,
         "defects": merged_defects,
         "alignment_failures": alignment_failures,
+        "reference_mismatches": reference_mismatches,
         "stitched_image": None,
         "stitching": None,
     }

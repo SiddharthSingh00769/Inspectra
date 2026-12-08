@@ -10,8 +10,9 @@ camera positions) and the colour of the empty fixture:
    changes and shadows matter less), cleaned with morphology, and the
    largest blob filled, so dark parts on the board (ICs, holes) count as
    board.
-2. frame_extent(): where the board starts and ends inside one frame.
-   The overview scanner uses it to decide when to stop moving.
+2. frame_extent(): where the board starts and ends inside one frame,
+   judged across the board's whole height. The overview scanner uses
+   it to decide when to stop moving.
 3. estimate_boundary(): the board's rotated rectangle in the stitched
    overview, converted to mm, with an uncertainty and a confidence,
    and the board cut out and straightened for identification.
@@ -30,8 +31,9 @@ from typing import Optional, Sequence
 import cv2
 import numpy as np
 
-# Row/column fraction of board pixels that counts a column as board.
-_COLUMN_FRACTION = 0.5
+# A frame shows a board only if some column holds at least this share
+# of the frame's height in board pixels (a 2 x 2 mm blob does not).
+_PRESENCE_FRACTION = 0.05
 
 # A size estimate needs at least this rectangularity (blob area / area
 # of its rotated rectangle); rounded corners and chips cost ~1-2 %.
@@ -104,6 +106,12 @@ class FrameExtent:
     # Background separates the board from the frame's left / right edge.
     left_edge_visible: bool = False
     right_edge_visible: bool = False
+    # Board-free background between the board and the frame's left /
+    # right border, over the board's whole height, in mm.
+    background_left_mm: float = 0.0
+    background_right_mm: float = 0.0
+    # The board's last column, in mm from the frame's left border.
+    right_mm: Optional[float] = None
 
 
 def frame_extent(
@@ -115,10 +123,22 @@ def frame_extent(
     work_px_per_mm: float = 10.0,
 ) -> FrameExtent:
     """
-    Board columns in one frame. An edge counts as visible only with at
-    least edge_margin_mm of background between it and the frame border.
-    Works on a copy reduced to work_px_per_mm, which is plenty to decide
-    whether the camera must move on.
+    Board columns in one frame, judged over the board's own rows (its
+    blob's top to bottom): a column is board when any board pixel lies
+    in it there. Dark components close to the belt's colour (ICs,
+    connectors) leave holes in the board's mask, and where they touch
+    the frame border those holes are not filled; counting a column as
+    board only above a share of the peak (as before) let such a cluster
+    end the board early. Now the board ends only where no board pixel is
+    left across its whole height: a few dark parts cannot end it on
+    their own, while a skewed corner or an overhanging connector can only
+    move the edge outwards (the sweep then takes a frame more, never one
+    too few).
+
+    An edge counts as visible only with at least edge_margin_mm of such
+    board-free background between it and the frame border. Works on a
+    copy reduced to work_px_per_mm, which is plenty to decide whether
+    the camera must move on.
     """
 
     scale = min(1.0, work_px_per_mm / px_per_mm)
@@ -128,13 +148,12 @@ def frame_extent(
     mask = board_mask(small, background_bgr, colour_distance, small_ppm) > 0
     width = mask.shape[1]
 
-    profile = mask.mean(axis=0)
-    peak = float(profile.max())
-
-    if peak < 0.05:
+    if float(mask.mean(axis=0).max()) < _PRESENCE_FRACTION:
         return FrameExtent(board_present=False, width_px=image.shape[1])
 
-    columns = np.flatnonzero(profile >= _COLUMN_FRACTION * peak)
+    rows = np.flatnonzero(mask.any(axis=1))
+    band = mask[rows[0]:rows[-1] + 1]
+    columns = np.flatnonzero(band.any(axis=0))
     first, last = int(columns[0]), int(columns[-1])
     margin = max(1, int(math.ceil(edge_margin_mm * small_ppm)))
 
@@ -145,6 +164,9 @@ def frame_extent(
         width_px=image.shape[1],
         left_edge_visible=first >= margin,
         right_edge_visible=last <= width - 1 - margin,
+        background_left_mm=first / small_ppm,
+        background_right_mm=(width - 1 - last) / small_ppm,
+        right_mm=(last + 1) / small_ppm,
     )
 
 

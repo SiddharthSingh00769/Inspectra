@@ -17,53 +17,72 @@ CONFIG_PATH = ROOT_DIR / "config" / "machine.yaml"
 with open(CONFIG_PATH, "r", encoding="utf-8") as file:
     config = yaml.safe_load(file)
 
-_camera = config["camera"]
-_processing = config["processing"]
-_conveyor = config.get("conveyor", {})
-_servo = config.get("servo", {})
+def _required(section, key):
+    """A value from machine.yaml. No fallbacks here: a default that
+    drifts from the configuration (as ir_to_stop_mm 40 and
+    stop_to_reject_mm 250 once did) silently changes the machine."""
+
+    values = config.get(section) or {}
+
+    if key not in values:
+        raise KeyError(f"{CONFIG_PATH}: {section}.{key} is required by the simulator")
+
+    return values[key]
 
 
 # ==========================================
 # CAMERA SETTINGS
 # ==========================================
 
-CAMERA_HEIGHT_PX = _camera["resolution_px"][1]
+CAMERA_HEIGHT_PX = _required("camera", "resolution_px")[1]
 
-MM_PER_PX = _camera["mm_per_px"]
+MM_PER_PX = float(_required("camera", "mm_per_px"))
 
 FOV_HEIGHT_MM = CAMERA_HEIGHT_PX * MM_PER_PX
 
-CAMERA_SPEED_MM_S = float(_camera.get("x_speed_mm_s", 30.0))
+CAMERA_SPEED_MM_S = float(_required("camera", "x_speed_mm_s"))
 
-CAPTURE_DELAY_S = float(_camera.get("settle_s", 0.5))
+CAPTURE_DELAY_S = float(_required("camera", "settle_s"))
 
-CAMERA_REPEATABILITY_MM = float(_camera.get("x_repeatability_mm", 0.1))
+# The simulated axis's +/- error per move. It stands in for the error
+# of a real axis; the reported position the simulator gives is
+# simulated, not an encoder reading.
+CAMERA_REPEATABILITY_MM = float(_required("camera", "x_repeatability_mm"))
 
 
 # ==========================================
 # PROCESSING SETTINGS
 # ==========================================
 
-MAX_POSITION_ERROR_MM = _processing["max_position_error_mm"]
+MAX_POSITION_ERROR_MM = float(_required("processing", "max_position_error_mm"))
 
 
 # ==========================================
 # CONVEYOR AND SERVO SETTINGS
 # ==========================================
 
-BELT_SPEED_MM_S = float(_conveyor.get("belt_speed_mm_s", 50.0))
+BELT_SPEED_MM_S = float(_required("conveyor", "belt_speed_mm_s"))
 
-IR_TO_STOP_MM = float(_conveyor.get("ir_to_stop_mm", 40.0))
+# Belt position of the IR sensor (mm from the feed point).
+IR_SENSOR_MM = float(_required("conveyor", "ir_sensor_mm"))
 
-STOP_TO_REJECT_MM = float(_conveyor.get("stop_to_reject_mm", 250.0))
+IR_TO_STOP_MM = float(_required("conveyor", "ir_to_stop_mm"))
 
-BOARD_SPACING_MM = float(_conveyor.get("board_spacing_mm", 80.0))
+STOP_TO_REJECT_MM = float(_required("conveyor", "stop_to_reject_mm"))
 
-MAX_BOARDS_ON_BELT = int(_conveyor.get("max_boards_on_belt", 1))
+BOARD_SPACING_MM = float(_required("conveyor", "board_spacing_mm"))
 
-SERVO_OUT_TIME = float(_servo.get("extend_s", 0.6))
+MAX_BOARDS_ON_BELT = int(_required("conveyor", "max_boards_on_belt"))
 
-SERVO_RETURN_TIME = float(_servo.get("return_s", 0.6))
+SERVO_OUT_TIME = float(_required("servo", "extend_s"))
+
+SERVO_RETURN_TIME = float(_required("servo", "return_s"))
+
+# Overview sweeps per board (2 = one automatic retry), as the shared
+# OverviewSettings read it.
+from inspection.overview_scanner import OverviewSettings  # noqa: E402
+
+OVERVIEW_MAX_ATTEMPTS = OverviewSettings.from_config(config).max_attempts
 
 
 # ==========================================

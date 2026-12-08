@@ -59,7 +59,9 @@ from sim.events import (
 from sim.config import (
     OUTPUT_DIR,
     BELT_SPEED_MM_S,
+    IR_SENSOR_MM,
     IR_TO_STOP_MM,
+    OVERVIEW_MAX_ATTEMPTS,
     STOP_TO_REJECT_MM,
     BOARD_SPACING_MM,
     MAX_BOARDS_ON_BELT,
@@ -91,7 +93,7 @@ ORIGIN_X = 40
 
 # Belt positions (mm) of the IR sensor, the nominal stop of a board's
 # leading edge at the scan station, and the sorter.
-IR_MM = 80.0
+IR_MM = IR_SENSOR_MM
 STOP_MM = IR_MM + IR_TO_STOP_MM
 SORT_MM = STOP_MM + STOP_TO_REJECT_MM
 
@@ -601,9 +603,13 @@ class IntegratedSimulator:
         """Backend identification of the swept frames; opens the
         inspection if the board was identified (MATCH)."""
 
+        # A failed sweep is still sent, with its status, so the backend
+        # records why this board was not identified; the backend refuses
+        # to identify it (and so does the runner).
         identification = self.runner.send_identification(
             board.scanner.sweep.frames,
-            self.run_dir / board.meta["sample_id"] / "overview"
+            self.run_dir / board.meta["sample_id"] / "overview",
+            sweep=board.scanner.sweep.result,
         )
 
         created = self.runner.open_identified_inspection(
@@ -633,8 +639,30 @@ class IntegratedSimulator:
                     ],
                     "sweep_status": getattr(sweep, "status", None),
                     "sweep_reason": getattr(sweep, "reason", None),
+                    "attempt": scanner.overview_attempt,
                 },
+                status="SUCCESS" if sweep.complete else "FAILED",
             )
+
+            if not sweep.complete and scanner.overview_attempt < OVERVIEW_MAX_ATTEMPTS:
+                # One automatic retry (overview.max_attempts), never more.
+                self.emit(
+                    "camera",
+                    "overview_retry",
+                    board,
+                    input_data={
+                        "failed_attempt": scanner.overview_attempt,
+                        "max_attempts": OVERVIEW_MAX_ATTEMPTS,
+                    },
+                    output_data={
+                        "sweep_status": sweep.status,
+                        "sweep_reason": sweep.reason,
+                        "next_attempt": scanner.overview_attempt + 1,
+                    },
+                    status="FAILED",
+                )
+                scanner.retry_overview()
+                return
 
             board.id_future = self.executor.submit(self.identification_job, board)
             scanner.state = "IDENTIFYING"
@@ -679,6 +707,15 @@ class IntegratedSimulator:
                 # tray (routed like a REVIEW); an operator takes it
                 # from there.
                 result = outcome.get("result") or identification.get("status")
+                sweep = identification.get("sweep") or {}
+                if sweep.get("status") not in (None, "complete"):
+                    reason = (
+                        f"overview sweep {sweep['status']} after "
+                        f"{sweep.get('attempts') or scanner.overview_attempt} attempt(s): "
+                        f"{sweep.get('reason')}; held for the operator"
+                    )
+                else:
+                    reason = "not identified: held for the operator"
                 board.held = True
                 board.decision = "REVIEW"
                 scanner.state = "NOT_IDENTIFIED"
@@ -694,7 +731,8 @@ class IntegratedSimulator:
                     output_data={
                         "position_mm": round(board.lead_mm, 3),
                         "board_state": board.state,
-                        "reason": "not identified: held for the operator",
+                        "reason": reason,
+                        "overview_attempts": scanner.overview_attempt,
                     },
                     status="HELD",
                 )

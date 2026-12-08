@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from backend.event_logger.event_schema import EVENT_FIELDS, SCHEMA_VERSION, STATUSES
+from sim.config import OVERVIEW_MAX_ATTEMPTS
 
 FILES = ("pcb_input.csv", "conveyor_node.csv", "camera_node.csv", "tray_node.csv")
 NODE_OF_FILE = {"pcb_input.csv": "pcb_input", "conveyor_node.csv": "conveyor",
@@ -31,7 +32,8 @@ ACTIONS = {
     "conveyor": {"board_loaded", "ir_sensor_triggered",
                  "conveyor_stopped_for_inspection", "board_released_from_station",
                  "board_at_sorter"},
-    "camera": {"scan_started", "overview_completed", "pcb_identification_completed",
+    "camera": {"scan_started", "overview_completed", "overview_retry",
+               "pcb_identification_completed",
                "pcb_identification_failed", "scan_completed", "scan_failed",
                "inspection_completed", "inspection_failed"},
     "tray": {"sorting_started", "servo_extended", "servo_returned",
@@ -47,6 +49,8 @@ ORDER = [
     ("conveyor_stopped_for_inspection", "scan_started"),
     ("pcb_received", "scan_started"),
     ("scan_started", "overview_completed"),
+    ("overview_completed", "overview_retry"),
+    ("overview_retry", "pcb_identification_completed"),
     ("overview_completed", "pcb_identification_completed"),
     ("scan_started", "pcb_identification_completed"),
     ("pcb_identification_completed", "scan_completed"),
@@ -195,9 +199,15 @@ class Audit:
         visual = not self.run or self.run.get("mode") != "batch"
 
         actions = Counter(e["action"] for e in events)
+        # A retried overview sweep completes (and is logged) once more.
+        retries = actions.get("overview_retry", 0)
         for action, n in actions.items():
-            if n > 1:
+            allowed = 1 + retries if action == "overview_completed" else 1
+            if n > allowed:
                 self.find("duplicate", f"{sample}: {action} x{n}")
+        if retries > OVERVIEW_MAX_ATTEMPTS - 1:
+            self.find("retries", f"{sample}: {retries} overview retries "
+                                 f"(at most {OVERVIEW_MAX_ATTEMPTS - 1})")
 
         first = {}
         for e in events:
@@ -205,7 +215,22 @@ class Audit:
         out = {a: e["_output_data"] for a, e in first.items()}
         inp = {a: e["_input_data"] for a, e in first.items()}
 
-        failed = [e["action"] for e in events if e["status"] == "FAILED"]
+        # A failed overview sweep is an outcome, not a fault, when it was
+        # retried or the board was then held for the operator; the last
+        # sweep failing must end in a HELD identification.
+        sweeps = [e for e in events if e["action"] == "overview_completed"]
+        identified = first.get("pcb_identification_completed")
+        accounted = set()
+        if sweeps and sweeps[-1]["status"] == "FAILED":
+            if identified and identified["status"] != "HELD":
+                self.find("sweep", f"{sample}: last overview sweep failed but the "
+                                   f"identification is {identified['status']}")
+            accounted = {"overview_completed", "overview_retry"}
+        elif retries:
+            accounted = {"overview_completed", "overview_retry"}
+
+        failed = [e["action"] for e in events
+                  if e["status"] == "FAILED" and e["action"] not in accounted]
         for action in failed:
             self.find("failed-step", f"{sample}: {action} FAILED "
                                      f"({out.get(action, {}).get('error', '')})")

@@ -237,3 +237,118 @@ def test_inspection_still_opens_by_board_id(client, designs):
     assert created.status_code == 201
     assert created.json()["identification_id"] is None
     assert client.post("/inspections", json={}).status_code == 422
+
+
+
+# ------------------------------------------------------------
+# Only a complete overview sweep is identified (checked by the backend)
+# ------------------------------------------------------------
+
+def upload_sweep(client, frames, position_source=None):
+    identification_id = client.post("/identifications").json()["identification_id"]
+    for frame in frames:
+        data = {"frame_no": frame.frame_no, "camera_x_mm": frame.camera_x_mm}
+        if position_source:
+            data["position_source"] = position_source
+        response = client.post(
+            f"/identifications/{identification_id}/frames",
+            data=data, files={"file": ("f.png", encode(frame.image), "image/png")},
+        )
+        assert response.status_code == 200, response.text
+    return identification_id
+
+
+def full_sweep(designs, name="D1"):
+    fixture = FixtureWorld(designs[name], PPM, main.CAMERA, seed=4)
+    scan = OverviewScanner(main.CAMERA, main.OVERVIEW_SETTINGS).run(fixture.capture)
+    assert scan.complete and len(scan.frames) >= 3
+    return scan
+
+
+def assert_never_identified(client, identification_id):
+    record = client.get(f"/identifications/{identification_id}").json()
+    assert record["status"] == "sweep_failed"
+    assert record["result"] is None and record["board_id"] is None
+    assert record["overview"] is None and record["matched_board"] is None
+    # No inspection, no operator override, no second run.
+    opened = client.post("/inspections", json={"identification_id": identification_id})
+    assert opened.status_code == 409
+    resolved = client.post(f"/identifications/{identification_id}/resolve",
+                           json={"board_id": "D1"})
+    assert resolved.status_code == 409
+    assert client.post(f"/identifications/{identification_id}/run").status_code == 409
+    assert not main.inspections
+    return record
+
+
+def test_incomplete_sweep_is_refused_by_the_backend(client, designs):
+    register_all(client, designs)
+    scan = full_sweep(designs)
+
+    # The first two frames: the board's far edge was never imaged. No
+    # report from the machine: the backend finds it on its own.
+    identification_id = upload_sweep(client, scan.frames[:2])
+    refused = client.post(f"/identifications/{identification_id}/run")
+    assert refused.status_code == 422
+    assert "not identified" in refused.json()["detail"]
+
+    record = assert_never_identified(client, identification_id)
+    assert record["sweep"]["status"] == "incomplete"
+    assert record["sweep"]["found_by"] == "backend" and record["sweep"]["verified_by_backend"]
+    assert "Overview sweep incomplete" in record["error"]
+
+
+def test_failure_reported_by_the_machine_is_refused(client, designs):
+    register_all(client, designs)
+    scan = full_sweep(designs)
+    identification_id = upload_sweep(client, scan.frames)
+
+    # Even with a full set of frames, a sweep the machine reports as
+    # failed (here after its retry) is not identified.
+    refused = client.post(
+        f"/identifications/{identification_id}/run",
+        json={"sweep": {"status": "no_board", "reason": "nothing seen", "attempts": 2}},
+    )
+    assert refused.status_code == 422
+    record = assert_never_identified(client, identification_id)
+    assert record["sweep"] == {"status": "no_board", "reason": "nothing seen", "attempts": 2,
+                               "found_by": "machine", "verified_by_backend": False}
+
+    # An unknown status is a bad request, not a pass.
+    other = upload_sweep(client, scan.frames)
+    assert client.post(f"/identifications/{other}/run",
+                       json={"sweep": {"status": "fine"}}).status_code == 422
+
+
+def test_complete_sweep_is_verified_then_identified(client, designs):
+    register_all(client, designs)
+    scan = full_sweep(designs)
+    identification_id = upload_sweep(client, scan.frames, position_source="simulated")
+
+    result = client.post(
+        f"/identifications/{identification_id}/run",
+        json={"sweep": {"status": "complete", "reason": scan.reason, "attempts": 1}},
+    )
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["sweep"]["status"] == "complete" and body["sweep"]["verified_by_backend"]
+    assert body["result"]["result"] == "MATCH" and body["board_id"] == "D1"
+    assert {f["position_source"] for f in body["frames"]} == {"simulated"}
+
+
+def test_overview_frame_positions_must_be_on_the_axis(client, designs):
+    identification_id = client.post("/identifications").json()["identification_id"]
+    frame = FixtureWorld(designs["D3"], PPM, main.CAMERA, seed=1).capture(0)[0]
+
+    def send(x, **extra):
+        return client.post(
+            f"/identifications/{identification_id}/frames",
+            data={"frame_no": 1, "camera_x_mm": x, **extra},
+            files={"file": ("f.png", encode(frame), "image/png")},
+        )
+
+    tolerance = main.OVERVIEW_SETTINGS.max_position_deviation_mm
+    assert send(main.CAMERA.x_min_mm - tolerance - 0.5).status_code == 400
+    assert send(main.CAMERA.x_max_mm + tolerance + 0.5).status_code == 400
+    assert send(main.CAMERA.x_min_mm, position_source="gps").status_code == 422
+    assert send(main.CAMERA.x_min_mm, position_source="encoder").status_code == 200

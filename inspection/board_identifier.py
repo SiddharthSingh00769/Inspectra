@@ -43,7 +43,7 @@ import cv2
 import numpy as np
 
 from inspection.board_boundary import BoundaryEstimate
-from inspection.preprocess import resize_to_px_per_mm, to_gray
+from inspection.preprocess import resize_to_px_per_mm, structure_image
 from inspection.stitch import stitch_regions
 
 APPEARANCE_WEIGHT = 0.6
@@ -58,6 +58,20 @@ RANSAC_PX = 3.0
 # Consistent features needed, as a fraction of the smaller feature set,
 # for a full layout score.
 FULL_LAYOUT_FRACTION = 0.25
+
+# Appearance is judged tile by tile (about TILE_MM square), so a local
+# defect (missing part, scratch, burn, broken track) spoils only the
+# tiles it covers: the board's appearance score is the median tile.
+TILE_MM = 5.0
+# Tiles flatter than this (spread of the normalised reference) carry no
+# evidence (bare solder mask) and are not counted.
+MIN_TILE_SPREAD = 0.25
+# Fewer textured tiles than this: the whole-board correlation is used.
+MIN_TILES = 6
+
+# A MATCH needs at least this many features in a consistent placement
+# (geometric verification): looking alike is not enough.
+MIN_MATCH_FEATURES = 12
 
 
 @dataclass(frozen=True)
@@ -152,14 +166,23 @@ def _size_px(width_mm: float, height_mm: float, ppm: float) -> tuple[int, int]:
 
 
 def _normalised(image: np.ndarray, ppm: float) -> np.ndarray:
-    """Grey, blurred against small misplacement, zero mean, unit spread."""
-    gray = to_gray(image).astype(np.float32)
+    """
+    Structure (colour-independent edges, preprocess.structure_image),
+    blurred against small misplacement, zero mean, unit spread. Grey
+    levels are not compared: a golden image rendered in other colours
+    than the photo can reverse a trace's contrast against the solder
+    mask (darker on one, brighter on the other), which lowered the
+    score of the right design (0.47 instead of a MATCH on real photos).
+    """
+    gray = structure_image(image).astype(np.float32)
     gray = cv2.GaussianBlur(gray, (0, 0), max(0.8, 0.15 * ppm))
     return (gray - gray.mean()) / max(1e-6, float(gray.std()))
 
 
 def _features(image: np.ndarray):
-    gray = to_gray(image)
+    # On the structure image (see _normalised): ORB compares intensities,
+    # so contrast reversed between two renderings defeats it in grey.
+    gray = structure_image(image)
     # Feature image at 2x the comparison resolution: fine traces and pads
     # are what tells designs apart.
     gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
@@ -170,7 +193,17 @@ def _features(image: np.ndarray):
 
 
 def appearance_score(board: np.ndarray, profile: DesignProfile, ppm: float) -> float:
-    """Best normalised correlation within +/- SEARCH_MM, in [0, 1]."""
+    """
+    How alike the board and the design look, in [0, 1], tolerant of
+    local defects. The board is placed on the design by the best
+    whole-board correlation within +/- SEARCH_MM; then each textured
+    tile of about TILE_MM is correlated on its own and the median tile
+    is the score. A defect covering a few tiles (a missing component, a
+    scratch, a burn, a broken track) lowers only those tiles, so it
+    cannot pull the score of the right design down; a different design
+    differs in most tiles. The whole-board correlation is kept when it
+    is higher, and used alone when too few tiles carry texture.
+    """
 
     height, width = profile.image.shape[:2]
     captured = _normalised(cv2.resize(board, (width, height), interpolation=cv2.INTER_AREA), ppm)
@@ -181,7 +214,25 @@ def appearance_score(board: np.ndarray, profile: DesignProfile, ppm: float) -> f
         margin = 0
     template = reference[margin:height - margin, margin:width - margin]
     result = cv2.matchTemplate(captured, template, cv2.TM_CCOEFF_NORMED)
-    return float(np.clip(result.max(), 0.0, 1.0))
+    _, best, _, (dx, dy) = cv2.minMaxLoc(result)
+    whole = float(np.clip(best, 0.0, 1.0))
+
+    # The captured board where the template fits best.
+    th, tw = template.shape[:2]
+    aligned = captured[dy:dy + th, dx:dx + tw]
+    tile = max(8, int(round(TILE_MM * ppm)))
+    scores = []
+    for y in range(0, th - tile + 1, tile):
+        for x in range(0, tw - tile + 1, tile):
+            ref = template[y:y + tile, x:x + tile]
+            if float(ref.std()) < MIN_TILE_SPREAD:
+                continue
+            got = aligned[y:y + tile, x:x + tile]
+            scores.append(float(cv2.matchTemplate(got, ref, cv2.TM_CCOEFF_NORMED)[0, 0]))
+
+    if len(scores) < MIN_TILES:
+        return whole
+    return float(np.clip(max(whole, float(np.median(scores))), 0.0, 1.0))
 
 
 def layout_score(board: np.ndarray, profile: DesignProfile, ppm: float) -> tuple[float, int]:
@@ -358,11 +409,14 @@ def identify(
     board_px_per_mm: float,
     profiles: Sequence[DesignProfile],
     settings: IdentificationSettings,
+    boundary_size_known: bool = True,
 ) -> Identification:
     """
     Decides which registered design the measured board is. `boundary`
     is the overview measurement (its board_image is compared); the
-    board's source or name is never an input.
+    board's source or name is never an input. boundary_size_known is
+    False for a board from a photo of unknown scale: its mm are then
+    provisional and only its proportions are checked.
     """
 
     if not profiles:
@@ -381,7 +435,8 @@ def identify(
         )
 
     candidates = sorted(
-        (score_candidate(boundary.board_image, board_px_per_mm, boundary, p, settings)
+        (score_candidate(boundary.board_image, board_px_per_mm, boundary, p, settings,
+                         boundary_size_known=boundary_size_known)
          for p in profiles),
         key=lambda c: c.score,
         reverse=True,
@@ -396,6 +451,8 @@ def identify(
     reasons: list[str] = []
     measured_note = (
         f"measured {boundary.width_mm:.2f} x {boundary.height_mm:.2f} mm"
+        if boundary_size_known else
+        f"proportions {boundary.width_mm / boundary.height_mm:.3f}"
     )
 
     if boundary.status != "ok":
@@ -418,6 +475,13 @@ def identify(
     else:
         result = "MATCH"
 
+    if result == "MATCH" and best.layout_features < MIN_MATCH_FEATURES:
+        result = "UNCERTAIN"
+        reasons.append(
+            f"{best.board_id} looks alike but only {best.layout_features} features "
+            f"agree in a consistent placement (at least {MIN_MATCH_FEATURES} needed): "
+            "not enough geometric evidence"
+        )
     if result == "MATCH" and best.rotated_180:
         result = "UNCERTAIN"
         reasons.append(f"The board looks like {best.board_id} turned 180 degrees: reload it")

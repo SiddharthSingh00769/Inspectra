@@ -12,14 +12,23 @@ import numpy as np
 import pytest
 
 from inspection.board_identifier import DesignProfile, IdentificationSettings, identify
+from inspection.board_boundary import frame_extent
 from inspection.overview_scanner import (
     OverviewError,
     OverviewScanner,
     OverviewSettings,
+    assess_sweep,
     build_overview,
     plan_overview,
+    sweep_with_retry,
 )
-from inspection.scan_plan import load_camera_config
+from inspection.scan_plan import (
+    CameraConfig,
+    CameraTravelError,
+    camera_targets,
+    load_camera_config,
+    plan_scan,
+)
 from inspection.stitch import stitch_regions
 from inspection.tests.overview_world import FixtureWorld
 from sim.design_generator import generate_design, similar_design
@@ -74,9 +83,11 @@ def test_sweep_plan_comes_from_calibration_not_board_size():
 
     assert plan.step_mm == pytest.approx(CAMERA.max_step_mm)
     assert plan.step_mm < CAMERA.fov_width_mm * (1 - CAMERA.min_overlap)
-    assert plan.max_x_mm == CAMERA.x_travel_mm
+    # The axis's range: x_min_mm .. x_min_mm + x_travel_mm (its length).
+    assert plan.min_x_mm == CAMERA.x_min_mm
+    assert plan.max_x_mm == pytest.approx(CAMERA.x_min_mm + CAMERA.x_travel_mm)
     assert plan.max_board_width_mm == pytest.approx(
-        CAMERA.x_travel_mm + CAMERA.fov_width_mm - SETTINGS.end_margin_mm
+        plan.max_x_mm + CAMERA.fov_width_mm - SETTINGS.end_margin_mm
     )
 
     with pytest.raises(OverviewError, match="larger than the safe step"):
@@ -95,7 +106,10 @@ def test_frame_count_follows_the_board(designs, golden):
         assert overview.boundary.status == "ok", overview.boundary.reasons
         counts[name] = len(scan.frames)
 
-    assert counts["D4"] < counts["D3"] < counts["golden"]
+    # Wider boards need at least as many frames (with a wide field of view
+    # two sizes may share a count), and the widest more than the narrowest.
+    assert counts["D4"] <= counts["D3"] <= counts["golden"]
+    assert counts["D4"] < counts["golden"]
     # The sweep stops at the board's far edge, long before the gantry's end.
     assert counts["golden"] < plan_overview(CAMERA, SETTINGS).max_frames / 4
 
@@ -188,8 +202,13 @@ def test_board_near_and_beyond_gantry_limit():
     assert not overview.boundary.measured
 
 
+def too_tall_design():
+    """A board 2 mm taller than the camera's field of view."""
+    return generate_design(9, 30, CAMERA.fov_height_mm + 2)
+
+
 def test_board_taller_than_the_view_is_unsupported():
-    _, scan, overview = sweep(generate_design(9, 30, 29), PPM)
+    _, scan, overview = sweep(too_tall_design(), PPM)
     assert overview.boundary.status == "unsupported"
     assert "Y axis" in overview.boundary.reasons[0]
     assert not overview.boundary.measured
@@ -300,7 +319,7 @@ def test_nothing_to_compare_or_nothing_measured(designs, profiles):
     _, _, overview = sweep(designs["D1"], PPM)
     assert identify(overview.boundary, 20, [], ID_SETTINGS).result == "UNKNOWN"
 
-    _, _, overview = sweep(generate_design(9, 30, 29), PPM)  # unsupported
+    _, _, overview = sweep(too_tall_design(), PPM)  # unsupported
     result = identify(overview.boundary, 20, profiles, ID_SETTINGS)
     assert result.result == "UNCERTAIN" and result.board_id is None
 
@@ -308,3 +327,262 @@ def test_nothing_to_compare_or_nothing_measured(designs, profiles):
 def test_identification_thresholds_validated():
     with pytest.raises(ValueError):
         IdentificationSettings.from_config({"identification": {"match_score": 0.3, "unknown_score": 0.5}})
+
+
+# ------------------------------------------------------------
+# Far edge: dark parts, confirmation, the 300 mm regression
+# ------------------------------------------------------------
+
+# The camera of the audit (0.045 mm/px: 36 x 57.6 mm), whatever
+# config/machine.yaml says, so these numbers stay fixed.
+WIDE = CameraConfig(resolution_px=(800, 1280), mm_per_px=0.045)
+GREEN, DARK, BELT = (33, 113, 14), (28, 28, 30), (40, 40, 40)
+
+
+def frame_with_board(end_mm=None, dark_blocks=(), camera=WIDE, top_mm=10, bottom_mm=50):
+    """A frame showing solder mask from the left border to end_mm (None:
+    on past the right border), with dark parts (x0, x1, y0, y1 mm)."""
+    ppm = camera.native_px_per_mm
+    frame = np.full((camera.resolution_px[1], camera.resolution_px[0], 3), BELT, np.uint8)
+    right = frame.shape[1] if end_mm is None else int(end_mm * ppm)
+    frame[int(top_mm * ppm):int(bottom_mm * ppm), :right] = GREEN
+    for x0, x1, y0, y1 in dark_blocks:
+        frame[int(y0 * ppm):int(y1 * ppm), int(x0 * ppm):int(x1 * ppm)] = DARK
+    return frame
+
+
+def extent(frame, camera=WIDE):
+    return frame_extent(frame, camera.native_px_per_mm, SETTINGS.background_bgr,
+                        SETTINGS.board_colour_distance, SETTINGS.end_margin_mm)
+
+
+def test_dark_parts_at_the_frame_border_do_not_end_the_board():
+    # ICs against the right border, close to the belt's colour, covering
+    # most of the board's height: the board still runs on.
+    blocks = [(33, 36, 11, 24), (33.5, 36, 26, 38), (32, 36, 40, 49)]
+    found = extent(frame_with_board(None, blocks))
+    assert found.board_present and not found.right_edge_visible
+
+    # Dark parts inside the board, away from the border, change nothing.
+    inside = extent(frame_with_board(None, [(10, 20, 12, 48)]))
+    assert not inside.right_edge_visible
+
+
+def test_genuine_far_edge_is_visible():
+    found = extent(frame_with_board(end_mm=28, dark_blocks=[(24, 28, 11, 30)]))
+    assert found.right_edge_visible
+    assert found.right_mm == pytest.approx(28, abs=0.2)
+    assert found.background_right_mm == pytest.approx(8, abs=0.2)
+
+    # Less background than end_margin_mm before the border: not seen.
+    assert not extent(frame_with_board(end_mm=35.6)).right_edge_visible
+
+
+@pytest.mark.parametrize("offset", [0.0, 3.0])
+def test_300_mm_board_is_swept_to_its_far_edge(offset):
+    # Regression (audit): at 0 mm overshoot the old sweep stopped after 4
+    # frames (72.4 mm), dark ICs at frame 4's border taken for the end.
+    board = generate_design(7, 300, 40)
+    fixture = FixtureWorld(board, PPM, WIDE, offset_mm=offset, seed=1, noise=0)
+    scan = OverviewScanner(WIDE, SETTINGS).run(fixture.capture)
+
+    assert scan.complete, scan.reason
+    last = scan.frames[-1]
+    assert last.camera_x_mm + WIDE.fov_width_mm >= offset + 300 + SETTINGS.end_margin_mm
+    assert len(scan.frames) >= 12
+
+    overview = build_overview([f.image for f in scan.frames],
+                              [f.camera_x_mm for f in scan.frames], WIDE, SETTINGS)
+    assert overview.boundary.status == "ok"
+    assert overview.boundary.width_mm == pytest.approx(300, abs=0.3)
+    # The backend's replay of the same frames agrees.
+    assert assess_sweep([f.image for f in scan.frames],
+                        [f.camera_x_mm for f in scan.frames], WIDE, SETTINGS).complete
+
+
+def test_short_margin_far_edge_is_confirmed():
+    # 53 mm board at the stopper: frame 2 (20.8 mm) shows the edge with
+    # only ~3.8 mm of belt after it; one more frame must agree.
+    fixture = FixtureWorld(generate_design(7, 53, 40), PPM, WIDE, seed=1, noise=0)
+    scan = OverviewScanner(WIDE, SETTINGS).run(fixture.capture)
+
+    assert scan.complete and "confirmed by frame 3" in scan.reason
+    assert [f.confirmation for f in scan.frames] == [False, False, True]
+    # The confirmation frame keeps the overlap and moves forward.
+    assert 0 < scan.frames[2].camera_x_mm - scan.frames[1].camera_x_mm <= SETTINGS_STEP()
+
+    # Without confirmation (confirm_margin_mm = 0) the sweep ends at once.
+    quick = OverviewScanner(WIDE, replace(SETTINGS, confirm_margin_mm=0)).run(fixture.capture)
+    assert quick.complete and len(quick.frames) == 2
+    # The backend, with confirmation on, does not accept the shorter set.
+    replay = assess_sweep([f.image for f in quick.frames],
+                          [f.camera_x_mm for f in quick.frames], WIDE, SETTINGS)
+    assert replay.status == "incomplete" and "confirmed" in replay.reason
+
+
+def SETTINGS_STEP():
+    return plan_overview(WIDE, SETTINGS).step_mm
+
+
+def test_false_far_edge_is_refuted_by_the_confirmation_frame():
+    # A dark band across the board's whole height (a heatsink, a black
+    # connector row) ending frame 1: it looks like the board's end with
+    # 5 mm of "belt" after it; the confirmation frame shows it runs on.
+    board = generate_design(3, 120, 30)
+    board[:, int(26 * PPM):int(31 * PPM)] = DARK
+    fixture = FixtureWorld(board, PPM, WIDE, seed=1, noise=0)
+    scan = OverviewScanner(WIDE, SETTINGS).run(fixture.capture)
+
+    assert scan.complete, scan.reason
+    assert scan.frames[1].confirmation
+    assert scan.frames[-1].camera_x_mm + WIDE.fov_width_mm >= 120 + SETTINGS.end_margin_mm
+
+
+# ------------------------------------------------------------
+# Positions: closed loop, deviation, overlap, travel
+# ------------------------------------------------------------
+
+def reporting(fixture, error_of_frame):
+    """capture() whose reported position is off by error_of_frame(n) mm."""
+    calls = []
+
+    def capture(x_mm):
+        calls.append(x_mm)
+        frame, actual = fixture.capture(x_mm)
+        return frame, actual + error_of_frame(len(calls))
+
+    return capture
+
+
+def test_next_target_follows_the_reported_position(designs):
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    scan = OverviewScanner(CAMERA, SETTINGS).run(reporting(fixture, lambda n: 0.6))
+    step = plan_overview(CAMERA, SETTINGS).step_mm
+    first, second = scan.frames[0], scan.frames[1]
+    # Recorded for stitching as reported, and stepped from there.
+    assert first.camera_x_mm == pytest.approx(first.target_x_mm + 0.6, abs=1e-3)
+    if not second.confirmation:
+        assert second.target_x_mm == pytest.approx(first.camera_x_mm + step, abs=1e-3)
+
+
+def test_position_deviation_stops_the_sweep(designs):
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    scan = OverviewScanner(CAMERA, SETTINGS).run(
+        reporting(fixture, lambda n: 1.5 if n == 2 else 0.0))
+    assert scan.status == "position_error" and "frame 2" in scan.reason.lower()
+    assert len(scan.frames) == 2
+
+
+def test_insufficient_overlap_stops_the_sweep(designs):
+    # The axis says it went 9 mm further than asked (deviation allowed
+    # here): frames 1 and 2 then overlap by only a few per cent.
+    settings = replace(SETTINGS, max_position_deviation_mm=20)
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    scan = OverviewScanner(CAMERA, settings).run(
+        reporting(fixture, lambda n: 9.0 if n == 2 else 0.0))
+    assert scan.status == "insufficient_overlap", scan.reason
+    assert "cannot be stitched" in scan.reason
+
+
+def test_reported_position_outside_the_axis_stops_the_sweep(designs):
+    # Live, a far-off report is a position_error first; a set of frames
+    # replayed by the backend (targets unknown) is checked against the
+    # axis's range itself.
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    frame = fixture.capture(-5.0)[0]
+    replay = assess_sweep([frame], [CAMERA.x_min_mm - 30], CAMERA, SETTINGS)
+    assert replay.status == "out_of_travel" and "outside the X axis" in replay.reason
+    live = OverviewScanner(CAMERA, SETTINGS).run(reporting(fixture, lambda n: -30.0))
+    assert live.status == "position_error"
+
+
+def test_travel_limits_in_planning():
+    # The overview cannot start outside the axis.
+    with pytest.raises(OverviewError, match="outside the X axis"):
+        plan_overview(WIDE, replace(SETTINGS, start_x_mm=WIDE.x_min_mm - 1))
+    with pytest.raises(OverviewError, match="outside the X axis"):
+        plan_overview(replace(WIDE, x_min_mm=0.0), SETTINGS)  # start -5, axis from 0
+
+    # Detailed plan: the last frame plus 3 mm overshoot must be on the axis.
+    assert WIDE.x_max_mm == pytest.approx(295)
+    plan_scan(328, 40, WIDE)
+    with pytest.raises(CameraTravelError, match="beyond the X axis"):
+        plan_scan(330, 40, WIDE)
+    with pytest.raises(CameraTravelError, match="starts at"):
+        plan_scan(50, 40, replace(WIDE, x_min_mm=2.0))
+    # Targets stay inside: the outward margin is clipped at the limit.
+    edge = plan_scan(100, 40, replace(WIDE, x_min_mm=0.0))
+    assert min(camera_targets(edge, 0.0, 0.1)) == 0.0
+    with pytest.raises(CameraTravelError):
+        camera_targets(plan_scan(328, 40, WIDE), 10.0)  # 10 mm offset: off the end
+
+
+def test_sweep_never_commands_beyond_the_axis():
+    camera = replace(CAMERA, x_travel_mm=60)
+    _, scan, _ = sweep(generate_design(8, 120, 20), PPM, camera=camera)
+    assert scan.status == "incomplete"
+    assert max(f.target_x_mm for f in scan.frames) <= camera.x_max_mm + 1e-9
+    assert min(f.target_x_mm for f in scan.frames) >= camera.x_min_mm - 1e-9
+
+
+def test_simulated_camera_refuses_moves_off_the_axis(tmp_path):
+    from sim.camera import VirtualCamera
+    from sim.design_generator import save_design
+
+    path = save_design(generate_design(1, 30, 18), tmp_path / "b.png")
+    camera = VirtualCamera(image_path=path, board_width_mm=30, board_height_mm=18, seed=1)
+    camera.prepare_scan(overshoot_mm=0.0)
+    camera.capture_at(camera.camera.x_max_mm)  # at the limit: allowed
+    with pytest.raises(CameraTravelError):
+        camera.capture_at(camera.camera.x_max_mm + 0.5)
+    with pytest.raises(CameraTravelError):
+        camera.capture_at(camera.camera.x_min_mm - 0.5)
+
+
+# ------------------------------------------------------------
+# Retry: once, never more
+# ------------------------------------------------------------
+
+def empty_frame(camera=CAMERA):
+    return np.full((camera.resolution_px[1], camera.resolution_px[0], 3), BELT, np.uint8)
+
+
+def test_one_retry_succeeds(designs):
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    scanner = OverviewScanner(CAMERA, SETTINGS)
+
+    def capture(x_mm):
+        frame, actual = fixture.capture(x_mm)
+        # The first sweep sees nothing (light off, lens covered...).
+        return (empty_frame() if scanner.attempt == 1 else frame), actual
+
+    sweeps = sweep_with_retry(scanner, capture)
+    assert [s.status for s in sweeps.attempts] == ["no_board", "complete"]
+    assert sweeps.complete and sweeps.retries == 1 and sweeps.scan.attempt == 2
+
+
+def test_two_failed_sweeps_stop_without_a_third(designs):
+    fixture = FixtureWorld(designs["D1"], PPM, CAMERA, seed=1)
+    scanner = OverviewScanner(CAMERA, SETTINGS)
+    sweeps = sweep_with_retry(scanner, lambda x: (empty_frame(), fixture.capture(x)[1]))
+    assert len(sweeps.attempts) == SETTINGS.max_attempts == 2
+    assert not sweeps.complete and sweeps.scan.status == "no_board"
+
+    single = sweep_with_retry(OverviewScanner(CAMERA, replace(SETTINGS, max_attempts=1)),
+                              lambda x: (empty_frame(), x))
+    assert len(single.attempts) == 1
+    with pytest.raises(ValueError):
+        replace(SETTINGS, max_attempts=0)
+
+
+def test_incomplete_frame_sets_are_not_complete(designs):
+    # The backend's replay: the first frames of a sweep that had not
+    # yet reached the far edge, or frames with no board, never pass.
+    fixture = FixtureWorld(generate_design(7, 70, 20), PPM, CAMERA, seed=1)
+    scan = OverviewScanner(CAMERA, SETTINGS).run(fixture.capture)
+    assert scan.complete
+    images = [f.image for f in scan.frames]
+    xs = [f.camera_x_mm for f in scan.frames]
+    assert assess_sweep(images[:2], xs[:2], CAMERA, SETTINGS).status == "incomplete"
+    assert assess_sweep([empty_frame()], [-5.0], CAMERA, SETTINGS).status == "incomplete"
+    assert assess_sweep(images, xs, CAMERA, SETTINGS).complete

@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+import math
+
 import cv2
 import numpy as np
 
@@ -197,6 +199,69 @@ class Alignment:
     score: float
 
 
+def structure_image(image: np.ndarray) -> np.ndarray:
+    """
+    Where the board's structure is (uint8), independent of its colours:
+    for each CIE Lab channel, standardised, the gradient magnitude; the
+    largest over the channels. Feature matching runs on this rather than
+    on grey levels, because grey levels depend on how the colours were
+    rendered: on one golden image a red trace was 5 levels darker than
+    the green solder mask, on the photo of the same board 15 levels
+    brighter, so grey-level features (ORB compares intensities) of the
+    two did not match. Edges are where they are in both.
+    """
+
+    if image.ndim == 2:
+        channels = [image.astype(np.float32)]
+    else:
+        lab = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
+        channels = [lab[:, :, c] for c in range(3)]
+
+    magnitudes = []
+    for channel in channels:
+        channel = (channel - channel.mean()) / max(1e-6, float(channel.std()))
+        magnitudes.append(cv2.magnitude(
+            cv2.Sobel(channel, cv2.CV_32F, 1, 0, ksize=3),
+            cv2.Sobel(channel, cv2.CV_32F, 0, 1, ksize=3),
+        ))
+
+    strength = np.max(magnitudes, axis=0)
+    top = float(np.percentile(strength, 99.5)) or 1.0
+    return np.clip(strength / top * 255, 0, 255).astype(np.uint8)
+
+
+# A feature-based alignment is accepted only within these limits: a
+# region and its reference show the same board at the same nominal
+# scale, so anything larger is a wrong fit, not the board.
+MAX_ALIGN_SCALE_ERROR = 0.10
+MAX_ALIGN_SHEAR = 0.05
+MAX_ALIGN_ROTATION_DEG = 10.0
+# Model selection: matches within this distance (px at the canonical
+# resolution) count as fitted; the affine must fit this much more.
+ALIGN_TIGHT_PX = 1.5
+AFFINE_GAIN = 0.02
+
+
+def plausible_transform(transform: np.ndarray) -> bool:
+    """Scale per axis, shear and rotation of a 2x3 affine within limits."""
+
+    a, b = float(transform[0, 0]), float(transform[0, 1])
+    c, d = float(transform[1, 0]), float(transform[1, 1])
+    scale_x = math.hypot(a, c)
+    determinant = a * d - b * c
+    if scale_x < 1e-6 or determinant <= 0:
+        return False
+    scale_y = determinant / scale_x
+    shear = (a * b + c * d) / determinant
+    rotation = math.degrees(math.atan2(c, a))
+    return (
+        abs(scale_x - 1) <= MAX_ALIGN_SCALE_ERROR
+        and abs(scale_y - 1) <= MAX_ALIGN_SCALE_ERROR
+        and abs(shear) <= MAX_ALIGN_SHEAR
+        and abs(rotation) <= MAX_ALIGN_ROTATION_DEG
+    )
+
+
 def _align_features(
     moving: np.ndarray,
     reference: np.ndarray,
@@ -233,12 +298,37 @@ def _align_features(
         kp_ref[m.trainIdx].pt for m in matches
     ]).reshape(-1, 1, 2)
 
-    transform, inliers = cv2.estimateAffinePartial2D(
-        src,
-        dst,
-        method=cv2.RANSAC,
-        ransacReprojThreshold=3.0
-    )
+    # Two models, the better kept. A similarity (one scale) fits camera
+    # frames, which differ by a shift and a slight turn. A full affine
+    # (scale per axis, shear) fits a photo against a golden image: each is
+    # mapped onto the registered size from its own detected outline, so
+    # their scales can differ by a percent or two per axis, which a
+    # similarity left as up to 1.4 px of misregistration at a region's
+    # edges: dozens of thin differences along every pad and hole (33 of 34
+    # candidates on one board). The affine is kept only when it puts
+    # clearly more matches (2 %) within ALIGN_TIGHT_PX: with no such
+    # distortion its extra freedom only adds error. RANSAC keeps defects
+    # out of both fits; plausible_transform() bounds them.
+    transform, inliers = None, None
+    best_tight = -1
+
+    for model, estimate in (
+        ("similarity", cv2.estimateAffinePartial2D),
+        ("affine", cv2.estimateAffine2D),
+    ):
+        candidate, candidate_inliers = estimate(
+            src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0
+        )
+        if candidate is None or candidate_inliers is None:
+            continue
+        if not plausible_transform(candidate):
+            continue
+        predicted = src.reshape(-1, 2) @ candidate[:, :2].T + candidate[:, 2]
+        error = np.linalg.norm(predicted - dst.reshape(-1, 2), axis=1)
+        tight = int((error <= ALIGN_TIGHT_PX).sum())
+        better = tight > best_tight * (1 + AFFINE_GAIN) if model == "affine" else True
+        if better:
+            transform, inliers, best_tight = candidate, candidate_inliers, tight
 
     if transform is None or inliers is None:
         return None
@@ -347,6 +437,11 @@ def align(
     is taller than the board, or overshoot shifted it); the result is
     always reference-sized, and `mask` marks the pixels the inspection
     image actually covers.
+
+    Features (ORB, RANSAC, full affine within plausible limits) are
+    matched on structure images, so a golden image rendered in other
+    colours than the inspection image still aligns; ECC on grey levels
+    is the fallback. Neither working raises AlignmentError (REVIEW).
     """
 
     validate_image(image, "inspection image")
@@ -356,8 +451,8 @@ def align(
     reference_gray = to_gray(reference)
 
     result = _align_features(
-        moving_gray,
-        reference_gray,
+        structure_image(image),
+        structure_image(reference),
         max_features,
         min_inliers
     )

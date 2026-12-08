@@ -10,6 +10,7 @@ import {
   History,
   LayoutDashboard,
   PlusCircle,
+  ScanSearch,
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "cn";
@@ -34,6 +35,7 @@ export const navigationGroups: { title: string; items: NavItem[] }[] = [
   {
     title: "Inspect",
     items: [
+      { name: "Inspect Photos", href: "/inspect", icon: ScanSearch },
       { name: "Inspection Results", href: "/results", icon: ClipboardList },
       { name: "History", href: "/history", icon: History },
       { name: "Analytics", href: "/analytics", icon: BarChart3 },

@@ -9,6 +9,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal, Optional
 from datetime import date, datetime, time, timedelta, timezone
@@ -27,6 +28,7 @@ import time as time_module
 import cv2
 import numpy as np
 import yaml
+from backend.aws.s3_client import upload_file
 
 
 logger = logging.getLogger("inspectra")
@@ -47,7 +49,6 @@ from inspection.board_boundary import BoundaryEstimate  # noqa: E402
 from inspection.board_identifier import (  # noqa: E402
     DesignProfile,
     IdentificationSettings,
-    aspect_tolerance,
     identify,
     profile_from_references,
     score_candidate,
@@ -57,13 +58,14 @@ from inspection.golden_reference import (  # noqa: E402
     GoldenImageError,
     analyse_golden,
     board_at,
-    machine_measured,
-    reference_px_per_mm,
+    check_resolution,
     region_references,
 )
 from inspection.defect_detection import DetectionSettings  # noqa: E402
 from inspection.overview_scanner import (  # noqa: E402
+    SWEEP_STATUSES,
     OverviewSettings,
+    assess_sweep,
     build_overview,
     plan_overview,
 )
@@ -474,15 +476,11 @@ def image_dimensions(contents: bytes) -> Optional[tuple]:
     return None
 
 
-def board_plan(board: dict) -> Optional[ScanPlan]:
-    """The scan plan stored with a registered board; None while its size
-    is still to be measured by the machine (see size_from_machine)."""
+def board_plan(board: dict) -> ScanPlan:
+    """The scan plan stored with a registered board. Every design is
+    registered with its width and height in mm, so it always has one."""
 
     return board["plan"]
-
-
-def size_known(board: dict) -> bool:
-    return board["plan"] is not None
 
 
 def check_neighbour_overlap(
@@ -700,6 +698,21 @@ class IdentificationResolve(BaseModel):
     board_id: str = Field(min_length=1)
 
 
+class SweepReport(BaseModel):
+    """The machine's verdict on its overview sweep (OverviewScan)."""
+
+    status: Literal[SWEEP_STATUSES]
+    reason: Optional[str] = Field(default=None, max_length=1000)
+    # Sweeps made for this board, including the reported one.
+    attempts: int = Field(default=1, ge=1, le=10)
+
+
+class IdentificationRun(BaseModel):
+
+    # Optional: the backend checks the frames itself either way.
+    sweep: Optional[SweepReport] = None
+
+
 class SortingRequest(BaseModel):
 
     tray: Literal["PASS", "FAIL"]
@@ -746,6 +759,10 @@ class CVCandidate(BaseModel):
 
     region_no: int = Field(ge=1)
     source: Literal["CV"] = "CV"
+
+    # Difference regions within cv.group_distance_mm joined into this
+    # candidate (the fragments of one scratch or burn).
+    fragments: int = Field(default=1, ge=1)
 
 
 def scan_plan_or_422(width_mm: float, height_mm: float) -> ScanPlan:
@@ -833,12 +850,11 @@ def create_board(board: BoardCreate):
     }
 
 
-def add_board(board_id: Optional[str], board_name: str, width_mm: Optional[float],
-              height_mm: Optional[float], plan: Optional[ScanPlan], **extra) -> dict:
+def add_board(board_id: Optional[str], board_name: str, width_mm: float,
+              height_mm: float, plan: ScanPlan, **extra) -> dict:
     """
-    Stores a new board (its id assigned when None) and returns it. Size
-    and plan are None for a design registered from a golden image of
-    unknown scale, until the machine measures a board of it.
+    Stores a new board (its id assigned when None) and returns it, with
+    its physical size and scan plan: no design is stored without them.
     """
 
     with STATE_LOCK:
@@ -866,6 +882,7 @@ def add_board(board_id: Optional[str], board_name: str, width_mm: Optional[float
             # one whole-board image, POST /boards/golden).
             "registered_from": "region_images",
             "golden": None,
+            "description": None,
             "status": "registered",
             "created_at": current_time(),
             **extra,
@@ -889,17 +906,11 @@ def board_response(board: dict) -> dict:
     return {
         "board_id": board["board_id"],
         "board_name": board["board_name"],
-        # None until the machine measures the first board of a design
-        # registered from a golden image without a known size.
+        "description": board.get("description"),
+        # The operator's physical size, always known.
         "width_mm": board["width_mm"],
         "height_mm": board["height_mm"],
-        "size_status": "known" if plan else "awaiting_machine",
-        # user_dimensions | user_width | user_height | file_dpi | machine
-        "size_source": (
-            golden["analysis"]["scale_source"] if golden and plan else
-            "user_dimensions" if plan else None
-        ),
-        "total_regions": plan.total_regions if plan else None,
+        "total_regions": plan.total_regions,
         "reference_regions": board["reference_regions"],
         # All golden references in place: the design can be inspected.
         "references_complete": references_complete(board),
@@ -908,8 +919,9 @@ def board_response(board: dict) -> dict:
         "registered_from": board.get("registered_from", "region_images"),
         "golden": golden_response(golden),
         "status": board["status"],
+        # Registration time.
         "created_at": board["created_at"],
-        "scan_plan": plan.to_dict() if plan else None
+        "scan_plan": plan.to_dict()
     }
 
 
@@ -931,12 +943,7 @@ def get_board(board_id: str):
 @app.get("/boards/{board_id}/scan-plan")
 def get_board_scan_plan(board_id: str):
 
-    board = get_board_or_404(board_id)
-
-    if not size_known(board):
-        raise HTTPException(status_code=409, detail=not_sized_detail(board))
-
-    return board_plan(board).to_dict()
+    return board_plan(get_board_or_404(board_id)).to_dict()
 
 
 # ============================================================
@@ -959,9 +966,6 @@ async def upload_reference(
 ):
 
     board = get_board_or_404(board_id)
-
-    if not size_known(board):
-        raise HTTPException(status_code=409, detail=not_sized_detail(board))
 
     contents, extension = await read_and_validate_image(file)
 
@@ -997,11 +1001,16 @@ def store_reference(board: dict, region_no: int, scan_x_mm: Optional[float],
         contents
     )
 
+    local_path = STORAGE_ROOT / "references" / board_id / image_name
+
     reference = {
         "board_id": board_id,
         **geometry,
         "s3_key": f"references/{board_id}/{image_name}"
     }
+
+    # Upload the locally saved golden reference to S3.
+    upload_file(str(local_path), reference["s3_key"])
 
     with STATE_LOCK:
 
@@ -1028,24 +1037,6 @@ def store_reference(board: dict, region_no: int, scan_x_mm: Optional[float],
 # apart from others by identification.
 MIN_IDENTIFICATION_FEATURES = 40
 
-# One machine measurement at a time sizes a design: two boards of a new
-# design identified at once must not both cut its references.
-SIZING_LOCK = threading.Lock()
-
-
-def not_sized_detail(board: dict) -> str:
-    golden = board.get("golden") or {}
-    if golden.get("sizing_error"):
-        return (
-            f"{board['board_id']} cannot be inspected: {golden['sizing_error']}. "
-            "Register the design again with a sharper golden image"
-        )
-    return (
-        f"{board['board_id']}'s size is not measured yet: it is measured by the "
-        "machine when the first board of this design is identified"
-    )
-
-
 def golden_response(golden: Optional[dict]) -> Optional[dict]:
 
     if not golden:
@@ -1060,14 +1051,21 @@ def golden_response(golden: Optional[dict]) -> Optional[dict]:
         # references need camera.min_px_per_mm), [width, height] mm.
         "max_inspectable_mm": golden.get("max_inspectable_mm"),
         "full_detail_mm": golden.get("full_detail_mm"),
-        # The identification whose measurement sized the design.
-        "sized_by_identification": golden.get("sized_by"),
-        "sizing_error": golden.get("sizing_error"),
+        # The board as found in the image, [width, height] px, and the
+        # image's detail at the registered size along each axis.
+        "detected_px": golden["analysis"]["board_px"],
+        "px_per_mm": {
+            "width": golden["analysis"]["px_per_mm_x"],
+            "height": golden["analysis"]["px_per_mm_y"],
+        },
     }
 
 
 async def analyse_upload(file: UploadFile, width_mm, height_mm):
-    """(analysis, contents, extension) of an uploaded golden image."""
+    """(analysis, contents, extension) of an uploaded golden image or
+    inspection photo. The size, when given, is validated here
+    (resolve_scale): positive, finite, and matching the board's
+    proportions in the image."""
 
     contents, extension = await read_and_validate_image(file)
 
@@ -1075,7 +1073,7 @@ async def analyse_upload(file: UploadFile, width_mm, height_mm):
 
     try:
         analysis = analyse_golden(
-            image, contents, CAMERA, width_mm, height_mm,
+            image, CAMERA, width_mm, height_mm,
             min_confidence=OVERVIEW_SETTINGS.min_boundary_confidence,
         )
     except GoldenImageError as exc:
@@ -1115,16 +1113,30 @@ def design_features(analysis: GoldenAnalysis) -> tuple[DesignProfile, dict]:
     return profile, summary
 
 
-def similar_designs(analysis: GoldenAnalysis, exclude: Optional[str] = None) -> list:
-    """Registered designs the golden board resembles, best first."""
+# How well a board's proportions are known from an image (perspective,
+# lens), per side in mm of its (provisional) size.
+IMAGE_SIZE_UNCERTAINTY_MM = 0.25
+
+
+def image_boundary(analysis: GoldenAnalysis) -> BoundaryEstimate:
+    """The board found in an image, as identification compares it: its
+    size in mm when known, else provisional (proportions only)."""
 
     width, height = analysis.provisional_size()
 
-    boundary = BoundaryEstimate(
+    return BoundaryEstimate(
         "ok", width_mm=width, height_mm=height,
-        width_uncertainty_mm=0.25, height_uncertainty_mm=0.25, confidence=1.0,
+        width_uncertainty_mm=IMAGE_SIZE_UNCERTAINTY_MM,
+        height_uncertainty_mm=IMAGE_SIZE_UNCERTAINTY_MM, confidence=1.0,
         board_image=analysis.board_image,
     )
+
+
+def similar_designs(analysis: GoldenAnalysis, exclude: Optional[str] = None) -> list:
+    """Registered designs the golden board resembles, best first."""
+
+    width, _ = analysis.provisional_size()
+    boundary = image_boundary(analysis)
 
     found = []
 
@@ -1171,10 +1183,6 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
     report = {
         "analysis": analysis.to_dict(),
         "board_preview": board_preview(analysis.board_image),
-        # known: from the typed size or the scanner dpi; awaiting_machine:
-        # measured by the machine's calibrated camera on the first board
-        # of this design it identifies.
-        "size_status": "known" if analysis.measured else "awaiting_machine",
         # Largest board the image has detail enough for, and the largest
         # it shows in the full detail boards are compared at, [w, h] mm.
         "max_inspectable_mm": [round(v, 1) for v in analysis.max_inspectable_mm(CAMERA)],
@@ -1187,13 +1195,12 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
         "ready": False,
     }
 
-    if analysis.measured:
-        try:
-            plan = plan_scan(analysis.width_mm, analysis.height_mm, CAMERA)
-            report["scan_plan"] = plan.to_dict()
-        except ScanPlanError as exc:
-            report["plan_error"] = str(exc)
-            return report
+    try:
+        plan = plan_scan(analysis.width_mm, analysis.height_mm, CAMERA)
+        report["scan_plan"] = plan.to_dict()
+    except ScanPlanError as exc:
+        report["plan_error"] = str(exc)
+        return report
 
     _, report["features"] = design_features(analysis)
     report["similar_designs"] = similar_designs(analysis)
@@ -1236,15 +1243,20 @@ def store_golden_references(board: dict, analysis: GoldenAnalysis, plan: ScanPla
 @app.post("/boards/golden/analyze")
 async def analyze_golden(
     file: UploadFile = File(...),
-    width_mm: Optional[float] = Form(default=None),
-    height_mm: Optional[float] = Form(default=None),
+    # The board's physical size: required (pixels have no size).
+    width_mm: float = Form(...),
+    height_mm: float = Form(...),
 ):
     """
-    Finds the board in a whole-board golden image of any pixel size,
-    without registering anything: its size when the image can give it,
-    otherwise that the machine will measure it; the scan plan; the
-    features identification will use; and registered designs it
-    resembles.
+    Finds the board in a whole-board golden image of any pixel size and
+    checks it against the operator's width and height, without
+    registering anything: the board's outline (corners in the image) and
+    pixel size, its proportions against the typed size (3 % allowed),
+    its px/mm along each axis (20 px/mm needed), the scan plan, the
+    features identification will use, and registered designs it
+    resembles. A problem with the image or the size is a 422 with what
+    to fix; the registration screen shows the rest for the operator to
+    confirm before POST /boards/golden.
     """
 
     analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
@@ -1256,16 +1268,18 @@ async def analyze_golden(
 async def register_from_golden(
     board_name: str = Form(..., min_length=1),
     file: UploadFile = File(...),
-    width_mm: Optional[float] = Form(default=None),
-    height_mm: Optional[float] = Form(default=None),
+    width_mm: float = Form(...),
+    height_mm: float = Form(...),
+    description: Optional[str] = Form(default=None, max_length=500),
 ):
     """
-    Registers a PCB design from one whole-board golden image. The PCB ID
-    is assigned here and the identification profile is extracted. When
-    the size is known (typed, or the scanner's dpi), the per-region
-    golden references are cut from the image now; otherwise the machine
-    measures the first board of the design it identifies, and they are
-    cut then (size_from_machine).
+    Registers a PCB design from one whole-board golden image and its
+    width and height in mm, after the same checks as
+    /boards/golden/analyze. The PCB ID is assigned here; the scan plan
+    is made from the size; the golden board is stored straightened and
+    normalised to the canonical resolution, and cut into one golden
+    reference per camera region; the identification profile is
+    extracted. Nothing is stored when any step fails.
     """
 
     board_name = board_name.strip()
@@ -1280,14 +1294,18 @@ async def register_from_golden(
     if report["plan_error"]:
         raise HTTPException(status_code=422, detail=report["plan_error"])
 
-    width = height = plan = None
-    if analysis.measured:
-        width, height = round(analysis.width_mm, 2), round(analysis.height_mm, 2)
-        plan = plan_scan(width, height, CAMERA)
+    if not analysis.measured or analysis.scale_source != "user_dimensions":
+        # Never reached (both sides are required), kept as the guarantee.
+        raise HTTPException(status_code=422, detail="Enter the board's width and height in mm")
+
+    description = (description or "").strip() or None
+    width, height = round(analysis.width_mm, 2), round(analysis.height_mm, 2)
+    plan = plan_scan(width, height, CAMERA)
 
     board = add_board(
         None, board_name, width, height, plan,
         registered_from="golden_image", profile_source="golden",
+        description=description,
     )
     board_id = board["board_id"]
     folder = STORAGE_ROOT / "references" / board_id
@@ -1297,17 +1315,14 @@ async def register_from_golden(
 
         (folder / f"golden{extension}").write_bytes(contents)
 
-        # The straightened board: at the references' resolution when the
-        # size is known, else at the image's own, for the machine's
-        # measurement to size later.
-        save_png(
-            folder / "golden_board.png",
-            board_at(analysis, reference_px_per_mm(analysis, CAMERA))
-            if analysis.measured else analysis.board_image,
-        )
+        # The straightened board, normalised to the canonical resolution
+        # every comparison runs at (a 100 x 50 mm board: 4000 x 2000 px).
+        save_png(folder / "golden_board.png", board_at(analysis, CAMERA.canonical_px_per_mm))
 
-        if analysis.measured:
-            store_golden_references(board, analysis, plan)
+        # One golden reference per camera region, at the image's own
+        # detail capped to the camera's (resampled to the canonical
+        # resolution when compared), stored locally and in S3.
+        store_golden_references(board, analysis, plan)
 
         profile, features = design_features(analysis)
         profile.board_id = board_id
@@ -1318,11 +1333,8 @@ async def register_from_golden(
                 "board_key": f"references/{board_id}/golden_board.png",
                 "analysis": analysis.to_dict(),
                 "features": features,
-                "provisional_mm": list(analysis.provisional_size()),
                 "max_inspectable_mm": report["max_inspectable_mm"],
                 "full_detail_mm": report["full_detail_mm"],
-                "sized_by": None,
-                "sizing_error": None,
             }
             board["_profile"] = profile
 
@@ -1342,65 +1354,6 @@ async def register_from_golden(
     }
 
 
-def size_from_machine(board: dict, width_mm: Optional[float], height_mm: Optional[float],
-                      identification_id: str) -> Optional[str]:
-    """
-    Sizes a design registered from a golden image of unknown scale, from
-    the machine's measurement of a board identified as it (the overview
-    camera is calibrated): the board's size and scan plan, its golden
-    references cut from the golden image at that size, and its
-    identification profile at the real size. Returns None when done (or
-    done before), else why it could not be; the design then stays
-    without a size and cannot be inspected.
-    """
-
-    with SIZING_LOCK:
-
-        if size_known(board):
-            return None
-
-        golden = board["golden"]
-
-        if not width_mm or not height_mm:
-            return "the overview did not measure the board's size"
-
-        width, height = round(width_mm, 2), round(height_mm, 2)
-
-        try:
-            analysis = machine_measured(
-                load_stored_image(golden["board_key"]), width, height, CAMERA,
-                located=golden["analysis"],
-            )
-            plan = plan_scan(width, height, CAMERA)
-        except (GoldenImageError, ScanPlanError) as exc:
-            with STATE_LOCK:
-                golden["sizing_error"] = str(exc)
-            return str(exc)
-
-        with STATE_LOCK:
-            board.update(width_mm=width, height_mm=height, plan=plan)
-
-        try:
-            store_golden_references(board, analysis, plan)
-        except Exception:
-            with STATE_LOCK:
-                board.update(width_mm=None, height_mm=None, plan=None,
-                             references={}, reference_regions=[])
-            raise
-
-        with STATE_LOCK:
-            golden["analysis"] = analysis.to_dict()
-            golden["sized_by"] = identification_id
-            golden["sizing_error"] = None
-            # Rebuilt at the real size, size checked in mm from now on.
-            board.pop("_profile", None)
-
-    logger.info("%s sized by the machine (%s): %.2f x %.2f mm",
-                board["board_id"], identification_id, width, height)
-
-    return None
-
-
 # ============================================================
 # 10b. IDENTIFY AN UNKNOWN BOARD
 # POST /identifications, POST /identifications/{id}/frames,
@@ -1414,17 +1367,9 @@ def references_complete(board: dict) -> bool:
 
 
 def identifiable(board: dict) -> bool:
-    """Compared with unknown boards: all golden references in place, or
-    a golden image whose size the machine is still to measure."""
+    """Compared with unknown boards: all golden references in place."""
 
-    if references_complete(board):
-        return True
-
-    return (
-        not size_known(board)
-        and bool(board.get("golden"))
-        and board.get("profile_source") == "golden"
-    )
+    return references_complete(board)
 
 
 def design_profile(board: dict) -> DesignProfile:
@@ -1437,17 +1382,10 @@ def design_profile(board: dict) -> DesignProfile:
 
     if profile is None and golden and board.get("profile_source") == "golden":
 
-        # Straight from the whole-board golden image: no stitching. Until
-        # the machine measures the design, at its proportions only.
-        known = size_known(board)
-        width, height = (
-            (board["width_mm"], board["height_mm"]) if known
-            else golden["provisional_mm"]
-        )
+        # Straight from the whole-board golden image: no stitching.
         profile = DesignProfile.from_image(
-            board["board_id"], width, height,
+            board["board_id"], board["width_mm"], board["height_mm"],
             load_stored_image(golden["board_key"]), ID_SETTINGS,
-            size_known=known,
         )
 
         board["_profile"] = profile
@@ -1497,7 +1435,6 @@ def validate_overview_frame(
     """
 
     plan = OVERVIEW_PLAN
-    tolerance = CAMERA.max_position_error_mm
 
     if not 1 <= frame_no <= plan.max_frames:
         raise HTTPException(
@@ -1505,16 +1442,15 @@ def validate_overview_frame(
             detail=f"frame_no must be between 1 and {plan.max_frames}"
         )
 
-    if not math.isfinite(camera_x_mm) or not (
-        plan.start_x_mm - tolerance <= camera_x_mm <= plan.max_x_mm + tolerance
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"camera_x_mm must be between {plan.start_x_mm - tolerance:g} "
-                f"and {plan.max_x_mm + tolerance:g} mm (the sweep's range)"
-            )
+    # The axis's range (camera.x_min_mm .. x_min_mm + x_travel_mm), give
+    # or take the accepted deviation of a reported position.
+    try:
+        CAMERA.check_travel(
+            camera_x_mm, "camera_x_mm",
+            tolerance_mm=OVERVIEW_SETTINGS.max_position_deviation_mm,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     dimensions = image_dimensions(contents)
 
@@ -1575,6 +1511,12 @@ def identification_response(identification: dict) -> dict:
 
     return {
         "identification_id": identification["identification_id"],
+        # overview: the machine's sweep; photo: POST /inspections/from-photo.
+        "source": identification.get("source", "overview"),
+        "photo_url": (
+            file_url(identification["photo_key"])
+            if identification.get("photo_key") else None
+        ),
         "status": identification["status"],
         "frames_received": len(frames),
         "frames": frames,
@@ -1595,6 +1537,8 @@ def identification_response(identification: dict) -> dict:
         "resolved_at": identification["resolved_at"],
         "skipped_boards": identification["skipped_boards"],
         "inspection_id": identification["inspection_id"],
+        # The overview sweep: status, reason, attempts, verified_by_backend.
+        "sweep": identification.get("sweep"),
         "timings": identification["timings"],
         "error": identification["error"],
         "created_at": identification["created_at"],
@@ -1657,6 +1601,8 @@ def create_identification():
         "resolved_at": None,
         "skipped_boards": [],
         "inspection_id": None,
+        # The overview sweep's status, as checked at run time.
+        "sweep": None,
         "timings": {},
         "error": None,
         "created_at": current_time(),
@@ -1680,7 +1626,11 @@ async def upload_overview_frame(
     # (0 = the stopper).
     camera_x_mm: float = Form(...),
 
-    file: UploadFile = File(...)
+    file: UploadFile = File(...),
+
+    # Where camera_x_mm comes from: "encoder" (a real axis) or
+    # "simulated" (the simulator). Recorded, not trusted differently.
+    position_source: Optional[Literal["encoder", "simulated"]] = Form(default=None),
 
 ):
 
@@ -1707,6 +1657,7 @@ async def upload_overview_frame(
 
     frame = {
         **geometry,
+        "position_source": position_source,
         "s3_key": f"identifications/{identification_id}/{image_name}",
         "uploaded_at": current_time(),
     }
@@ -1733,7 +1684,7 @@ async def upload_overview_frame(
 
 
 @app.post("/identifications/{identification_id}/run")
-def run_identification(identification_id: str):
+def run_identification(identification_id: str, request: Optional[IdentificationRun] = None):
     """
     Stitches the frames, measures the board and compares it with every
     registered design that has all its golden references. Runs in the
@@ -1771,11 +1722,62 @@ def run_identification(identification_id: str):
 
     started = time_module.perf_counter()
 
+    images = [load_stored_image(frame["s3_key"]) for frame in frames]
+    positions = [frame["camera_x_mm"] for frame in frames]
+
+    # Only a complete sweep is identified. The machine's verdict is
+    # taken when it reports a failure, and the frames are checked here
+    # either way (the same rules, inspection/overview_scanner.py): a
+    # board cut off, never reaching its far edge, or frames that do not
+    # overlap must not be measured or matched.
+    reported = request.sweep if request is not None else None
+    assessed = assess_sweep(images, positions, CAMERA, OVERVIEW_SETTINGS)
+    attempts = reported.attempts if reported is not None else 1
+
+    if reported is not None and reported.status != "complete":
+        failure = (reported.status, reported.reason or "reported by the machine", "machine")
+    elif not assessed.complete:
+        failure = (assessed.status, assessed.reason, "backend")
+    else:
+        failure = None
+
+    if failure is not None:
+        status, reason, found_by = failure
+        with STATE_LOCK:
+            identification.update({
+                "status": "sweep_failed",
+                "sweep": {
+                    "status": status,
+                    "reason": reason,
+                    "attempts": attempts,
+                    "found_by": found_by,
+                    "verified_by_backend": found_by == "backend",
+                },
+                "error": f"Overview sweep {status}: {reason}",
+                "completed_at": current_time(),
+            })
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Overview sweep {status} ({found_by}): {reason}. The board was not "
+                "identified; sweep it again or hold it for the operator"
+            ),
+        )
+
+    with STATE_LOCK:
+        identification["sweep"] = {
+            "status": "complete",
+            "reason": assessed.reason,
+            "attempts": attempts,
+            "found_by": "backend",
+            "verified_by_backend": True,
+        }
+
     try:
 
         overview = build_overview(
-            [load_stored_image(frame["s3_key"]) for frame in frames],
-            [frame["camera_x_mm"] for frame in frames],
+            images,
+            positions,
             CAMERA,
             OVERVIEW_SETTINGS,
             position_uncertainty_mm=X_REPEATABILITY_MM,
@@ -1800,26 +1802,9 @@ def run_identification(identification_id: str):
 
         matched = None
         if result.result == "MATCH":
-            board = boards[result.board_id]
-            if not size_known(board):
-                # First board of a design registered without a size: the
-                # calibrated overview measured it, which sizes the design.
-                problem = size_from_machine(
-                    board, overview.boundary.width_mm, overview.boundary.height_mm,
-                    identification_id,
-                )
-                if problem:
-                    result.reasons.append(
-                        f"{result.board_id} was registered without a size and "
-                        f"cannot be inspected: {problem}"
-                    )
-                else:
-                    result.reasons.append(
-                        f"{result.board_id} was registered without a size: measured "
-                        f"here as {board['width_mm']:.2f} x {board['height_mm']:.2f} mm, "
-                        "which now sizes its golden references"
-                    )
-            matched = board_response(board)
+            # The overview's measurement is checked against the design's
+            # registered size (identify); it never changes it.
+            matched = board_response(boards[result.board_id])
 
         with STATE_LOCK:
             identification.update({
@@ -1866,9 +1851,6 @@ def resolve_identification(identification_id: str, request: IdentificationResolv
     identification = get_identification_or_404(identification_id)
     board = get_board_or_404(request.board_id)
 
-    if not size_known(board) and identifiable(board):
-        size_by_operator_choice(identification, board)
-
     if not references_complete(board):
         raise HTTPException(
             status_code=409,
@@ -1889,64 +1871,29 @@ def resolve_identification(identification_id: str, request: IdentificationResolv
                 detail="Identification already used by an inspection"
             )
 
+        # The board the machine measured must have the chosen design's
+        # registered size (or proportions, for a photo without a size).
+        candidate = next(
+            (item for item in (identification.get("result") or {}).get("candidates", [])
+             if item["board_id"] == request.board_id),
+            None,
+        )
+        if candidate is not None and candidate.get("dimensions_consistent") is False:
+            what = "proportions" if candidate.get("size_checked_by") == "proportions" else "size"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"The measured board's {what} do not match {request.board_id} "
+                    f"({board['width_mm']:g} x {board['height_mm']:g} mm): it is not "
+                    "that design, or it lies the other way round"
+                )
+            )
+
         identification["resolved_board_id"] = request.board_id
         identification["resolved_at"] = current_time()
         identification["matched_board"] = board_response(board)
 
     return identification_response(identification)
-
-
-def size_by_operator_choice(identification: dict, board: dict) -> None:
-    """
-    The operator says the identified board is a design still without a
-    size: size it from this board's measurement, if its proportions
-    agree with the golden image's.
-    """
-
-    if identification["status"] != "done":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Identification is {identification['status']}; run it first"
-        )
-
-    measured = (identification.get("overview") or {}).get("boundary") or {}
-    width, height = measured.get("width_mm"), measured.get("height_mm")
-
-    if not width or not height:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"The overview did not measure this board, so it cannot size "
-                f"{board['board_id']}"
-            )
-        )
-
-    boundary = BoundaryEstimate(
-        "ok", width_mm=width, height_mm=height,
-        width_uncertainty_mm=measured.get("width_uncertainty_mm"),
-        height_uncertainty_mm=measured.get("height_uncertainty_mm"),
-    )
-    golden_aspect = board["golden"]["analysis"]["aspect"]
-    difference = (width / height) / golden_aspect - 1
-
-    if abs(difference) > aspect_tolerance(boundary, ID_SETTINGS):
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"This board ({width:.2f} x {height:.2f} mm) has different "
-                f"proportions from {board['board_id']}'s golden image "
-                f"({100 * abs(difference):.1f}% off): it is not that design, or "
-                "it lies the other way round"
-            )
-        )
-
-    problem = size_from_machine(board, width, height, identification["identification_id"])
-
-    if problem:
-        raise HTTPException(
-            status_code=409,
-            detail=f"{board['board_id']} cannot be inspected: {problem}"
-        )
 
 
 # ============================================================
@@ -2024,9 +1971,6 @@ def create_inspection(request: InspectionCreate):
         )
 
     board = get_board_or_404(board_id)
-
-    if not size_known(board):
-        raise HTTPException(status_code=409, detail=not_sized_detail(board))
 
     plan = board_plan(board)
 
@@ -2126,6 +2070,29 @@ async def upload_region(
 
     contents, extension = await read_and_validate_image(file)
 
+    region_data, regions_received = add_region_image(
+        inspection, region_no, scan_x_mm, contents, extension, upload_start
+    )
+
+    return {
+        "inspection_id": inspection_id,
+        # The geometry read from the image, as before.
+        **{key: value for key, value in region_data.items()
+           if key not in ("inspection_id", "s3_key", "upload_ms", "uploaded_at")},
+        "s3_key": region_data["s3_key"],
+        "status": "uploaded",
+        "regions_received": regions_received,
+        "total_regions": inspection["total_regions"]
+    }
+
+
+def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float],
+                     contents: bytes, extension: str, upload_start: float) -> tuple[dict, int]:
+    """Validates and stores one region image of an inspection; returns
+    its record and how many regions have arrived."""
+
+    inspection_id = inspection["inspection_id"]
+
     geometry = validate_region_upload(
         inspection["plan"], region_no, scan_x_mm, contents,
         uploaded=dict(inspection["regions"])
@@ -2167,14 +2134,7 @@ async def upload_region(
 
         regions_received = inspection["regions_received"]
 
-    return {
-        "inspection_id": inspection_id,
-        **geometry,
-        "s3_key": storage_key,
-        "status": "uploaded",
-        "regions_received": regions_received,
-        "total_regions": inspection["total_regions"]
-    }
+    return region_data, regions_received
 
 
 # ============================================================
@@ -2414,7 +2374,8 @@ def fail_threshold(defect_class: str) -> float:
 def decide(
     ai_defects: list,
     cv_candidates: Optional[list] = None,
-    alignment_failures: Optional[list] = None
+    alignment_failures: Optional[list] = None,
+    reference_mismatches: Optional[list] = None,
 ) -> tuple[str, list[str]]:
     """
     Combines AI defects and CV candidates into PASS / FAIL / REVIEW,
@@ -2443,6 +2404,9 @@ def decide(
         return "FAIL", []
 
     reasons = [failure["reason"] for failure in alignment_failures or []]
+    # A golden reference that does not look like the board under any
+    # lighting cannot clear it, whatever the differences say.
+    reasons += [mismatch["reason"] for mismatch in reference_mismatches or []]
 
     low_confidence = len(ai_defects)
 
@@ -2539,7 +2503,8 @@ def process_inspection(inspection_id: str):
         alignment_failures = cv_result["alignment_failures"]
 
         decision, review_reasons = decide(
-            ai_defects, cv_candidates, alignment_failures
+            ai_defects, cv_candidates, alignment_failures,
+            cv_result.get("reference_mismatches"),
         )
 
         total_ms = int((time_module.perf_counter() - total_start) * 1000)
@@ -2647,6 +2612,185 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         "message": "Inspection started",
         "regions_received": inspection["regions_received"],
         "total_regions": total_regions
+    }
+
+
+# ============================================================
+# 14a. INSPECT A BOARD FROM A PHOTO
+# POST /inspections/from-photo
+# ============================================================
+
+def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
+    """
+    The board in the photo mapped onto the design's registered size and
+    cut into the design's camera regions, as the machine's camera would
+    take them; and any warning about the photo's detail. The photo's own
+    proportions follow the design's, so a slightly angled photo still
+    lines up with the golden references.
+    """
+
+    width, height = board["width_mm"], board["height_mm"]
+    mapped = replace(
+        photo, width_mm=width, height_mm=height,
+        px_per_mm_x=photo.board_px[0] / width, px_per_mm_y=photo.board_px[1] / height,
+        scale_source="design", warnings=[],
+    )
+
+    try:
+        check_resolution(mapped, CAMERA)
+    except GoldenImageError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"The photo has too little detail to inspect {board['board_id']}: {exc}",
+        )
+
+    return region_references(mapped, board_plan(board), CAMERA), mapped.warnings
+
+
+@app.post("/inspections/from-photo")
+async def inspect_from_photo(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    # The board's size, when known: then checked in mm against the
+    # design's registered size, otherwise only its proportions are.
+    width_mm: Optional[float] = Form(default=None),
+    height_mm: Optional[float] = Form(default=None),
+    # The operator's choice when identification is not a MATCH.
+    board_id: Optional[str] = Form(default=None),
+):
+    """
+    Inspects a board from one photo, as the machine would. The board is
+    found in the photo and identified among the registered designs
+    (appearance, layout and proportions; size in mm when given). On a
+    MATCH, or with board_id (the operator's choice), the photo is mapped
+    onto that design's size, cut into its camera regions and inspected
+    against its golden references in the background: poll
+    GET /inspections/{inspection_id}. UNCERTAIN / UNKNOWN start nothing
+    (inspection_id null): resend with board_id, or register the design.
+    """
+
+    started = time_module.perf_counter()
+
+    analysis, contents, extension = await analyse_upload(file, width_mm, height_mm)
+
+    candidates = [board for board in list(boards.values()) if identifiable(board)]
+    result = identify(
+        image_boundary(analysis),
+        analysis.board_px[0] / analysis.provisional_size()[0],
+        [design_profile(board) for board in candidates],
+        ID_SETTINGS,
+        boundary_size_known=analysis.measured,
+    )
+
+    identification_id = f"IDN-{uuid4().hex[:12].upper()}"
+    folder = STORAGE_ROOT / "identifications" / identification_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"photo{extension}").write_bytes(contents)
+    save_png(folder / "board.png", analysis.board_image)
+
+    identification = {
+        "identification_id": identification_id,
+        "source": "photo",
+        "status": "done",
+        "frames": {},
+        "overview": None,
+        "overview_key": None,
+        "board_key": f"identifications/{identification_id}/board.png",
+        "photo_key": f"identifications/{identification_id}/photo{extension}",
+        "result": result.to_dict(),
+        "matched_board": None,
+        "resolved_board_id": None,
+        "resolved_at": None,
+        "skipped_boards": sorted(
+            board["board_id"] for board in list(boards.values()) if not identifiable(board)
+        ),
+        "inspection_id": None,
+        "timings": {"identification_ms": int((time_module.perf_counter() - started) * 1000)},
+        "error": None,
+        "created_at": current_time(),
+        "completed_at": current_time(),
+    }
+
+    with STATE_LOCK:
+        identifications[identification_id] = identification
+
+    chosen = result.board_id if result.result == "MATCH" else None
+
+    if board_id is not None:
+
+        get_board_or_404(board_id)
+
+        if chosen is not None and chosen != board_id:
+            raise HTTPException(
+                status_code=409,
+                detail=f"The photo was identified as {chosen}, not {board_id}",
+            )
+
+        if chosen is None:
+            candidate = next(
+                (item for item in result.candidates if item.board_id == board_id), None
+            )
+            if candidate is None or not candidate.dimensions_consistent:
+                what = "proportions" if not analysis.measured else "size"
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"The board's {what} in the photo do not match {board_id}: it "
+                        "is not that design, or the photo shows it the other way round"
+                    ),
+                )
+            with STATE_LOCK:
+                identification["resolved_board_id"] = board_id
+                identification["resolved_at"] = current_time()
+
+        chosen = board_id
+
+    response = {
+        "board_preview": board_preview(analysis.board_image),
+        "photo": analysis.to_dict(),
+    }
+
+    if chosen is None:
+        return {
+            **identification_response(identification),
+            **response,
+            "inspection_id": None,
+            "warnings": list(analysis.warnings),
+        }
+
+    board = boards[chosen]
+
+    if not references_complete(board):
+        raise HTTPException(
+            status_code=409,
+            detail=f"{chosen} has no complete set of golden references",
+        )
+
+    regions, detail_warnings = photo_regions(analysis, board)
+
+    with STATE_LOCK:
+        identification["matched_board"] = board_response(board)
+
+    created = create_inspection(InspectionCreate(identification_id=identification_id))
+    inspection = inspections[created["inspection_id"]]
+
+    for region_no, scan_x_mm, image in regions:
+        ok, encoded = cv2.imencode(".png", image)
+        if not ok:
+            raise HTTPException(status_code=500, detail=f"Could not encode region {region_no}")
+        add_region_image(
+            inspection, region_no, scan_x_mm, encoded.tobytes(), ".png",
+            time_module.perf_counter(),
+        )
+
+    run_inspection(created["inspection_id"], background_tasks)
+
+    return {
+        **identification_response(identification),
+        **response,
+        "inspection_id": created["inspection_id"],
+        "board_id": chosen,
+        "warnings": list(analysis.warnings) + detail_warnings,
     }
 
 

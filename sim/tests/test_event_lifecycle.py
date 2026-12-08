@@ -15,6 +15,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +48,10 @@ class FakeAPI:
         self.boards = {}
         self.inspections = {}
         self.identification_count = 0
+        # What the simulator sent with its overview sweeps.
+        self.sweeps = []
+        self.position_sources = set()
+        self.refused = {}
 
     def plan(self, board_id):
         board = self.boards[board_id]
@@ -114,10 +119,22 @@ class FakeAPI:
         self.identification_count += 1
         return {"identification_id": f"IDN-{self.identification_count:04d}"}
 
-    def upload_overview_frame(self, identification_id, image_path, frame_no, camera_x_mm):
+    def upload_overview_frame(self, identification_id, image_path, frame_no, camera_x_mm,
+                              position_source=None):
+        self.position_sources.add(position_source)
         return {}
 
-    def run_identification(self, identification_id):
+    def run_identification(self, identification_id, sweep=None):
+        self.sweeps.append(sweep)
+        if sweep is not None and sweep["status"] != "complete":
+            # As the backend: a failed sweep is refused (422), recorded.
+            self.refused[identification_id] = {
+                "identification_id": identification_id, "status": "sweep_failed",
+                "board_id": None, "result": None, "overview": None,
+                "sweep": {**sweep, "found_by": "machine", "verified_by_backend": False},
+                "error": f"Overview sweep {sweep['status']}: {sweep['reason']}",
+            }
+            raise APIError("POST /run failed (422): sweep not complete", status_code=422)
         board_id = self.identifications[self.identification_count - 1]
         result = {
             "identification_id": identification_id, "status": "done",
@@ -134,6 +151,9 @@ class FakeAPI:
             result["matched_board"] = {**self.boards[board_id],
                                        "scan_plan": self.plan(board_id)}
         return result
+
+    def get_identification(self, identification_id):
+        return self.refused[identification_id]
 
     def close(self):
         pass
@@ -288,3 +308,80 @@ def test_cli_returns_the_simulator_exit_code(monkeypatch):
     monkeypatch.setattr(sim.integrated, "main", lambda: 1)
     monkeypatch.setattr(sys, "argv", ["sim", "visual"])
     assert cli.main() == 1
+
+
+# ------------------------------------------------------------
+# Overview sweep: one automatic retry, then the operator
+# ------------------------------------------------------------
+
+def outputs(rows, action):
+    return [json.loads(r["output_data"]) for r in rows if r["action"] == action]
+
+
+def test_two_failed_sweeps_hold_the_board(tmp_path, designs):
+    # Nothing on the fixture contrasts with the belt: both sweeps fail.
+    blank = save_design(np.full((int(HEIGHT * 32), int(WIDTH * 32), 3), 40, np.uint8),
+                        tmp_path / "blank.png")
+    metas = boards({**designs, "D-UNKNOWN": blank}, ["D-UNKNOWN"])
+    api = FakeAPI(identifications=[None])
+    sim = run(tmp_path, metas, api, identify=True)
+
+    assert sim.state == "COMPLETE", sim.error
+    assert validate_run(sim.run_dir) == []
+    rows = actions_of(sim, "PCB-001")
+    sweeps = [r for r in rows if r["action"] == "overview_completed"]
+    assert [r["status"] for r in sweeps] == ["FAILED", "FAILED"]
+    assert [o["attempt"] for o in outputs(rows, "overview_completed")] == [1, 2]
+    assert len(outputs(rows, "overview_retry")) == 1  # one retry, never more
+
+    # Sent once, with its status: refused, never identified.
+    assert len(api.sweeps) == 1 and api.sweeps[0]["status"] == "no_board"
+    assert api.sweeps[0]["attempts"] == 2
+    by = {r["action"]: r for r in rows}
+    assert by["pcb_identification_completed"]["status"] == "HELD"
+    identified = json.loads(by["pcb_identification_completed"]["output_data"])
+    assert identified["sweep_status"] == "no_board" and identified["sweep_attempts"] == 2
+    released = json.loads(by["board_released_from_station"]["output_data"])
+    assert "after 2 attempt(s)" in released["reason"] and released["overview_attempts"] == 2
+    final = json.loads(by["pcb_sorting_completed"]["output_data"])
+    assert final["final_tray"] == "FAIL" and final["report_decision"] == "UNIDENTIFIED"
+    assert not api.inspections
+
+
+def test_failed_sweep_retried_once_then_identified(tmp_path, designs, monkeypatch):
+    from sim.scanner import ScanController
+
+    # The first sweep sees only belt (lighting off, say); the retry works.
+    real_camera = InspectionRunner.physical_camera
+    real_retry = ScanController.retry_overview
+
+    def flaky_camera(self, board):
+        camera = real_camera(self, board)
+        capture = camera.capture_at
+        camera.retried = False
+
+        def capture_at(x):
+            frame, position = capture(x)
+            return (frame if camera.retried else np.full_like(frame, 40)), position
+
+        camera.capture_at = capture_at
+        return camera
+
+    def retry(self):
+        self.camera.retried = True
+        real_retry(self)
+
+    monkeypatch.setattr(InspectionRunner, "physical_camera", flaky_camera)
+    monkeypatch.setattr(ScanController, "retry_overview", retry)
+
+    api = FakeAPI(decisions=["PASS"], identifications=["D-A"])
+    sim = run(tmp_path, boards(designs, ["D-A"]), api, identify=True)
+
+    assert sim.state == "COMPLETE", sim.error
+    assert validate_run(sim.run_dir) == []
+    rows = actions_of(sim, "PCB-001")
+    assert [r["status"] for r in rows if r["action"] == "overview_completed"] == ["FAILED", "SUCCESS"]
+    assert len(outputs(rows, "overview_retry")) == 1
+    assert api.sweeps == [{"status": "complete", "reason": api.sweeps[0]["reason"], "attempts": 2}]
+    assert api.position_sources == {"simulated"}
+    assert len(api.inspections) == 1

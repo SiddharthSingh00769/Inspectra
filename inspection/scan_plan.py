@@ -47,6 +47,10 @@ class ScanPlanError(ValueError):
     """The board cannot be scanned with this camera set-up."""
 
 
+class CameraTravelError(ScanPlanError):
+    """A camera position outside the X axis's permitted range."""
+
+
 # ------------------------------------------------------------
 # Camera calibration
 # ------------------------------------------------------------
@@ -64,7 +68,7 @@ class CameraConfig:
     # Minimum overlap between neighbouring frames (0.2 = 20 %).
     min_overlap: float = 0.2
 
-    # How far the X axis can move the camera, in mm.
+    # How far the X axis can move the camera, in mm (the axis's length).
     x_travel_mm: float = 300.0
 
     # Resolution every image is resampled to before comparison.
@@ -77,6 +81,12 @@ class CameraConfig:
     # reported camera position (belt overshoot etc.), in mm. The plan
     # adds this much extra overlap so stitching still works.
     max_position_error_mm: float = 3.0
+
+    # Lowest permitted camera position (the frame's left edge), machine
+    # mm, 0 = the stopper. The highest is x_min_mm + x_travel_mm. The
+    # default matches config/machine.yaml; whether the physical axis
+    # reaches 5 mm before the stopper is NOT verified on hardware.
+    x_min_mm: float = -5.0
 
     def __post_init__(self):
 
@@ -93,6 +103,9 @@ class CameraConfig:
 
         if self.x_travel_mm < 0:
             raise ValueError("camera.x_travel_mm must be 0 or more")
+
+        if not math.isfinite(self.x_min_mm):
+            raise ValueError("camera.x_min_mm must be a number")
 
         if self.canonical_px_per_mm <= 0 or self.min_px_per_mm <= 0:
             raise ValueError("processing px_per_mm values must be positive")
@@ -119,6 +132,24 @@ class CameraConfig:
         return self.resolution_px[1] * self.mm_per_px
 
     @property
+    def x_max_mm(self) -> float:
+        """Highest permitted camera position, machine mm."""
+        return self.x_min_mm + self.x_travel_mm
+
+    def check_travel(self, x_mm: float, what: str = "camera position",
+                     tolerance_mm: float = 0.0) -> None:
+        """Raises CameraTravelError when x_mm is outside the axis's range
+        (widened by tolerance_mm, e.g. for a reported position)."""
+        if not (math.isfinite(x_mm)
+                and self.x_min_mm - tolerance_mm - EPSILON_MM
+                <= x_mm <= self.x_max_mm + tolerance_mm + EPSILON_MM):
+            raise CameraTravelError(
+                f"{what} {x_mm:g} mm is outside the X axis's range "
+                f"{self.x_min_mm:g} to {self.x_max_mm:g} mm"
+                + (f" (+/- {tolerance_mm:g} mm)" if tolerance_mm else "")
+            )
+
+    @property
     def max_step_mm(self) -> float:
         """Largest camera step that keeps min_overlap despite position errors."""
         return self.fov_width_mm * (1 - self.min_overlap) - self.max_position_error_mm
@@ -130,13 +161,20 @@ class CameraConfig:
         camera = config.get("camera") or {}
         processing = config.get("processing") or {}
 
-        resolution = camera.get("resolution_px", [800, 1280])
+        # The calibration itself has no default: a guessed mm/px would
+        # silently size every board wrongly.
+        for key in ("resolution_px", "mm_per_px"):
+            if key not in camera:
+                raise ValueError(f"config camera.{key} is required (config/machine.yaml)")
+
+        resolution = camera["resolution_px"]
 
         return cls(
             resolution_px=(int(resolution[0]), int(resolution[1])),
-            mm_per_px=float(camera.get("mm_per_px", 0.0215)),
+            mm_per_px=float(camera["mm_per_px"]),
             min_overlap=float(camera.get("min_overlap", 0.2)),
             x_travel_mm=float(camera.get("x_travel_mm", 300)),
+            x_min_mm=float(camera.get("x_min_mm", -5.0)),
             canonical_px_per_mm=float(processing.get("px_per_mm", 40)),
             min_px_per_mm=float(processing.get("min_px_per_mm", 20)),
             max_position_error_mm=float(
@@ -154,6 +192,8 @@ class CameraConfig:
             "fov_height_mm": round(self.fov_height_mm, 3),
             "min_overlap": self.min_overlap,
             "x_travel_mm": self.x_travel_mm,
+            "x_min_mm": self.x_min_mm,
+            "x_max_mm": round(self.x_max_mm, 3),
             "canonical_px_per_mm": self.canonical_px_per_mm,
             "min_px_per_mm": self.min_px_per_mm,
             "max_position_error_mm": self.max_position_error_mm,
@@ -274,6 +314,22 @@ def plan_scan(
             f"{camera.x_travel_mm:g} mm."
         )
 
+    # Every camera position must lie on the axis: region 1 at 0 (the
+    # stopper), the last at width - FOV, plus up to max_position_error_mm
+    # of belt overshoot when the camera aims relative to the board.
+    if camera.x_min_mm > EPSILON_MM:
+        raise CameraTravelError(
+            f"The X axis starts at {camera.x_min_mm:g} mm, after the stopper "
+            "(0 mm): the board's first frame cannot be taken"
+        )
+    last_position = travel_needed + camera.max_position_error_mm
+    if last_position > camera.x_max_mm + EPSILON_MM:
+        raise CameraTravelError(
+            f"Board width {width_mm:g} mm needs the camera at up to "
+            f"{last_position:.2f} mm (including {camera.max_position_error_mm:g} mm "
+            f"of belt overshoot), beyond the X axis's end at {camera.x_max_mm:g} mm."
+        )
+
     if width_mm <= fov_w + EPSILON_MM:
 
         count = 1
@@ -342,20 +398,23 @@ def camera_targets(
     single-frame board's window is the board itself, so it is not moved.
     """
 
+    camera = plan.camera
     margin = (
-        min(repeatability_mm, plan.camera.max_position_error_mm)
+        min(repeatability_mm, camera.max_position_error_mm)
         if plan.total_regions > 1
         else 0.0
     )
     targets = []
 
     for region in plan.regions:
-        x = region.x_mm
+        x = region.x_mm + board_offset_mm
+        # The outward margin is a nicety: kept inside the axis's range.
         if region.region_no == 1:
-            x -= margin
+            x = max(x - margin, min(x, camera.x_min_mm))
         elif region.region_no == plan.total_regions:
-            x += margin
-        targets.append(round(x + board_offset_mm, 3))
+            x = min(x + margin, max(x, camera.x_max_mm))
+        camera.check_travel(x, f"Region {region.region_no}'s camera target")
+        targets.append(round(x, 3))
 
     return targets
 

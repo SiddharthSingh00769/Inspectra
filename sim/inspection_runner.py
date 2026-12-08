@@ -13,7 +13,7 @@ from pathlib import Path
 import cv2
 
 from sim.config import DEFAULT_API_URL, OUTPUT_DIR
-from sim.api_client import InspectraAPI
+from sim.api_client import APIError, InspectraAPI
 from sim.camera import VirtualCamera
 from sim.servo import ServoController
 from sim.events import (
@@ -23,7 +23,7 @@ from sim.events import (
     inspection_output,
 )
 
-from inspection.overview_scanner import OverviewScanner, OverviewSettings
+from inspection.overview_scanner import OverviewScanner, OverviewSettings, sweep_with_retry
 from inspection.scan_plan import load_camera_config, load_config, plan_scan
 
 
@@ -367,18 +367,23 @@ class InspectionRunner:
         """
         Sweeps the camera over the board from the stopper until the
         board's far edge is seen (inspection/overview_scanner.py),
-        uploads the frames and lets the backend identify the board.
-        Returns the backend's identification.
+        retrying a failed sweep once (overview.max_attempts), uploads
+        the frames of the last sweep with its status and lets the
+        backend identify the board. Returns the backend's
+        identification; after a failed last sweep it is a refusal
+        (status "sweep_failed"), never an identified board.
         """
 
-        scan = self.overview_scanner().run(camera.capture_at)
+        sweeps = sweep_with_retry(self.overview_scanner(), camera.capture_at)
+        scan = sweeps.scan
 
-        print(
-            f"\nOverview sweep: {len(scan.frames)} frames, "
-            f"{scan.status} ({scan.reason})"
-        )
+        for attempt in sweeps.attempts:
+            print(
+                f"Overview sweep {attempt.attempt}: {len(attempt.frames)} frames, "
+                f"{attempt.status} ({attempt.reason})"
+            )
 
-        return self.send_identification(scan.frames, capture_root)
+        return self.send_identification(scan.frames, capture_root, sweep=scan)
 
     def overview_scanner(self):
         """The sweep for an unknown board, from machine.yaml."""
@@ -387,12 +392,20 @@ class InspectionRunner:
             load_camera_config(), OverviewSettings.from_config(load_config())
         )
 
-    def send_identification(self, frames, capture_root):
+    def send_identification(self, frames, capture_root, sweep=None):
         """
         Uploads overview frames (OverviewFrame: frame_no, camera_x_mm,
-        image) to a new identification and runs it. Returns the
-        backend's identification.
+        image) to a new identification and runs it, with the status of
+        the sweep they come from (an OverviewScan). Returns the backend's
+        identification. A sweep that is not complete is refused by the
+        backend (422): the identification is then returned with status
+        "sweep_failed" and the reason, and has no board_id.
         """
+
+        report = None
+        if sweep is not None:
+            report = {"status": sweep.status, "reason": sweep.reason,
+                      "attempts": getattr(sweep, "attempt", 1)}
 
         identification_id = self.api.create_identification()["identification_id"]
 
@@ -406,11 +419,22 @@ class InspectionRunner:
             if not cv2.imwrite(str(path), frame.image):
                 raise IOError(f"Cannot save {path}")
 
+            # The simulator's positions are simulated, not an encoder's.
             self.api.upload_overview_frame(
-                identification_id, path, frame.frame_no, frame.camera_x_mm
+                identification_id, path, frame.frame_no, frame.camera_x_mm,
+                position_source="simulated",
             )
 
-        result = self.api.run_identification(identification_id)
+        try:
+            result = self.api.run_identification(identification_id, sweep=report)
+        except APIError as exc:
+            if exc.status_code != 422:
+                raise
+            result = self.api.get_identification(identification_id)
+            if result.get("status") != "sweep_failed":
+                raise
+            print(f"Identification {identification_id} refused: {result.get('error')}")
+            return result
 
         outcome = (result.get("result") or {}).get("result", result["status"])
         boundary = (result.get("overview") or {}).get("boundary") or {}

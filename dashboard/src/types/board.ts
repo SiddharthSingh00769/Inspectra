@@ -7,6 +7,9 @@ export interface CameraInfo {
   fov_height_mm: number;
   min_overlap: number;
   x_travel_mm: number;
+  /** The camera's permitted range, machine mm (0 = the stopper). */
+  x_min_mm?: number;
+  x_max_mm?: number;
   canonical_px_per_mm: number;
   min_px_per_mm: number;
   max_position_error_mm: number;
@@ -44,15 +47,11 @@ export interface Board {
   /** Assigned by the backend (PCB-0001, ...); never typed by a user. */
   board_id: string;
   board_name: string;
-  /**
-   * null while the size is awaiting the machine: a design registered
-   * from a golden image of unknown scale is measured on its first board.
-   */
-  width_mm: number | null;
-  height_mm: number | null;
-  size_status?: "known" | "awaiting_machine";
-  size_source?: ScaleSource | null;
-  total_regions: number | null;
+  description?: string | null;
+  /** The physical size the operator registered: always known. */
+  width_mm: number;
+  height_mm: number;
+  total_regions: number;
   reference_regions: string[];
   /** All golden references present: the design can be inspected. */
   references_complete?: boolean;
@@ -63,8 +62,9 @@ export interface Board {
   /** The whole-board golden image, when registered from one. */
   golden?: GoldenRecord | null;
   status: "registered";
+  /** Registration time. */
   created_at: string;
-  scan_plan: ScanPlan | null;
+  scan_plan: ScanPlan;
 }
 
 export interface BoardList {
@@ -113,14 +113,13 @@ export interface ReferenceUploadResponse extends RegionGeometry {
   status: "uploaded";
 }
 
-/** Where a board's size (pixels -> mm) came from. */
-export type ScaleSource =
-  | "user_dimensions"
-  | "user_width"
-  | "user_height"
-  | "file_dpi"
-  /** Measured by the machine's calibrated camera on the first board. */
-  | "machine";
+/**
+ * Where an image's scale (pixels -> mm) came from: always
+ * user_dimensions for a golden image. A photo for inspection may have one
+ * side typed (user_width / user_height), or be mapped onto its design's
+ * registered size (design).
+ */
+export type ScaleSource = "user_dimensions" | "user_width" | "user_height" | "design";
 
 /** The board found in a whole-board golden image, and its size. */
 export interface GoldenAnalysis {
@@ -131,12 +130,20 @@ export interface GoldenAnalysis {
   angle_deg: number;
   corners_px: number[][];
   rectangularity: number | null;
-  /** null until the size is known (typed, scanner dpi, or the machine). */
+  /** The typed size; null only for a photo inspected without one. */
   width_mm: number | null;
   height_mm: number | null;
+  /** The image's detail: the lower of px_per_mm_x and px_per_mm_y. */
   px_per_mm: number | null;
+  /** board_px width / width_mm and board_px height / height_mm. */
+  px_per_mm_x: number | null;
+  px_per_mm_y: number | null;
+  /** board_px width / height. */
+  image_ratio: number;
+  /** |image_ratio - pcb_ratio| / pcb_ratio, in %, for a typed width and height. */
+  aspect_error_percent: number | null;
+  aspect_tolerance_percent: number;
   scale_source: ScaleSource | null;
-  file_dpi: [number, number] | null;
   measured: boolean;
   /** Width / height of the board. */
   aspect: number;
@@ -167,8 +174,6 @@ export interface GoldenReport {
   analysis: GoldenAnalysis;
   /** JPEG data URL of the board as found (cut out, straightened). */
   board_preview: string;
-  /** awaiting_machine: measured on the first board of the design. */
-  size_status: "known" | "awaiting_machine";
   /** Largest board the image has enough detail for, [width, height] mm. */
   max_inspectable_mm: [number, number];
   /** Largest board it shows in full inspection detail, [width, height] mm. */
@@ -185,9 +190,11 @@ export interface GoldenReport {
 /** Form fields of POST /boards/golden and /boards/golden/analyze. */
 export interface GoldenUpload {
   file: File;
+  /** The board's physical size: required by both endpoints. */
+  width_mm: number;
+  height_mm: number;
   board_name?: string;
-  width_mm?: number;
-  height_mm?: number;
+  description?: string;
 }
 
 export interface GoldenRecord {
@@ -197,10 +204,10 @@ export interface GoldenRecord {
   features: DesignFeatures;
   max_inspectable_mm: [number, number] | null;
   full_detail_mm: [number, number] | null;
-  /** The identification whose measurement sized the design. */
-  sized_by_identification: string | null;
-  /** Why the machine's measurement could not size it (e.g. too little detail). */
-  sizing_error: string | null;
+  /** The board as found in the golden image, [width, height] px. */
+  detected_px: [number, number];
+  /** The golden image's detail along each axis at the registered size. */
+  px_per_mm: { width: number; height: number };
 }
 
 /** POST /boards/golden */

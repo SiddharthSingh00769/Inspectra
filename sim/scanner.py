@@ -64,6 +64,9 @@ class ScanController:
         # Machine-mm target of the next overview frame.
         self.sweep_target = None
 
+        # Overview sweeps made for this board (1, then 2 on a retry).
+        self.overview_attempt = 0
+
         # Overview frames taken so far, in board mm (for drawing).
         self.overview_frames = []
 
@@ -132,11 +135,28 @@ class ScanController:
 
         self.stage = "overview"
         self.sweep = sweep
+        self.overview_attempt = 1
+        sweep.attempt = 1
         self.overview_frames = []
         self.sweep_target = sweep.begin()
         self.state = "OVERVIEW_MOVING"
 
         print("\nOVERVIEW SWEEP STARTED (design unknown)")
+
+    def retry_overview(self):
+        """
+        Sweeps the same board again after a failed sweep: the camera
+        drives back to the start and the frames of the failed sweep are
+        discarded. The caller limits the attempts (overview.max_attempts).
+        """
+
+        self.overview_attempt += 1
+        self.sweep.attempt = self.overview_attempt
+        self.overview_frames = []
+        self.sweep_target = self.sweep.begin()
+        self.state = "OVERVIEW_MOVING"
+
+        print(f"OVERVIEW SWEEP RETRY (attempt {self.overview_attempt})")
 
     @property
     def overview_scan(self):
