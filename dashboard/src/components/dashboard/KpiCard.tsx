@@ -41,7 +41,7 @@ const TONES: Record<Tone, { text: string; tile: string; glow: string; stroke: st
   },
   neutral: {
     text: "text-muted-foreground",
-    tile: "bg-white/5 ring-white/10",
+    tile: "bg-foreground/5 ring-foreground/10",
     glow: "from-white/5",
     stroke: "var(--color-muted-foreground)",
   },
@@ -127,7 +127,7 @@ export function KpiCard({
   return (
     <div
       className={cn(
-        "group relative overflow-hidden rounded-2xl border border-white/7 bg-card/80 p-4 shadow-lg shadow-black/20 transition-all duration-300 hover:-translate-y-0.5 hover:border-white/15 sm:p-5",
+        "group relative overflow-hidden rounded-2xl border border-foreground/7 bg-card/80 p-4 shadow-lg shadow-black/20 transition-all duration-300 hover:-translate-y-0.5 hover:border-foreground/15 sm:p-5",
         className
       )}
     >
@@ -154,7 +154,7 @@ export function KpiCard({
       </p>
 
       {share !== undefined && (
-        <div className="relative mt-2.5 h-1 overflow-hidden rounded-full bg-white/8">
+        <div className="relative mt-2.5 h-1 overflow-hidden rounded-full bg-foreground/8">
           <div
             className="h-full rounded-full transition-all duration-700"
             style={{ width: `${Math.min(100, Math.max(0, share))}%`, background: style.stroke }}

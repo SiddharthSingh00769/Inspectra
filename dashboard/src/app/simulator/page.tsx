@@ -30,7 +30,7 @@ const FactoryScene = dynamic(
   {
     ssr: false,
     loading: () => (
-      <div className="flex h-[460px] items-center justify-center rounded-xl bg-black/30 text-sm text-muted-foreground sm:h-[560px]">
+      <div className="flex h-[460px] items-center justify-center rounded-xl bg-muted/50 text-sm text-muted-foreground sm:h-[560px]">
         Loading 3D view…
       </div>
     ),
@@ -385,7 +385,7 @@ function SimulatorView({
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
-              <div className="flex justify-center rounded-xl border border-white/7 bg-black/40 p-2">
+              <div className="flex justify-center rounded-xl border border-foreground/7 bg-muted/70 p-2">
                 {snapshot.capture_count > 0 ? (
                   // Latest frame from the simulator; a changing query string
                   // fetches the new one after each capture.

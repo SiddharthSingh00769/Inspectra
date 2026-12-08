@@ -62,7 +62,7 @@ export function PipelineSteps({
                   "absolute top-5 right-1/2 h-px w-full -translate-y-1/2",
                   index <= current
                     ? "bg-gradient-to-r from-decision-pass/70 to-primary/70"
-                    : "bg-white/10"
+                    : "bg-foreground/10"
                 )}
               />
             )}
@@ -71,7 +71,7 @@ export function PipelineSteps({
                 "relative z-10 flex size-10 items-center justify-center rounded-xl ring-1 transition-all duration-500",
                 done && "bg-decision-pass/15 text-decision-pass ring-decision-pass/30",
                 active && "bg-primary/20 text-primary shadow-[0_0_24px_-4px] shadow-primary/60 ring-primary/50",
-                !done && !active && "bg-white/4 text-muted-foreground ring-white/10",
+                !done && !active && "bg-foreground/4 text-muted-foreground ring-foreground/10",
                 failed && index === Math.max(current, 1) && "bg-decision-fail/15 text-decision-fail ring-decision-fail/40"
               )}
             >

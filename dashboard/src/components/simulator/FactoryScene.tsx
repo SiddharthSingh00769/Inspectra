@@ -1012,7 +1012,7 @@ export function FactoryScene({
   return (
     <div
       ref={containerRef}
-      className="relative h-[480px] w-full overflow-hidden rounded-xl ring-1 ring-white/10 sm:h-[600px]"
+      className="relative h-[480px] w-full overflow-hidden rounded-xl ring-1 ring-foreground/10 sm:h-[600px]"
       aria-label="3D model of the inspection prototype"
       role="img"
     />

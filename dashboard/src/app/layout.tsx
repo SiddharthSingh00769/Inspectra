@@ -3,6 +3,7 @@ import "./globals.css";
 import { QueryProvider } from "@/lib/query-provider";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
+import Script from "next/script";
 
 export const metadata: Metadata = {
   title: "Inspectra | PCB Inspection Dashboard",
@@ -13,7 +14,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   themeColor: "#151b27",
-  colorScheme: "dark",
+  colorScheme: "light dark",
 };
 
 export default function RootLayout({
@@ -22,8 +23,17 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className="dark">
+    <html lang="en" suppressHydrationWarning>
       <body className="antialiased">
+        <Script id="theme-init" strategy="beforeInteractive">
+          {`try {
+            const theme = localStorage.getItem("inspectra-theme");
+            document.documentElement.classList.add(theme === "light" ? "light" : "dark");
+          } catch (error) {
+            console.error("Could not read the saved theme preference.", error);
+            document.documentElement.classList.add("dark");
+          }`}
+        </Script>
         <QueryProvider>
           <Sidebar />
 

@@ -108,7 +108,7 @@ function RegionTile({
   );
 
   return (
-    <div className="rounded-xl border border-white/7 bg-black/20 p-3 transition-colors hover:border-white/15">
+    <div className="rounded-xl border border-foreground/7 bg-muted/50 p-3 transition-colors hover:border-foreground/15">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <p className="flex items-center gap-2 text-sm font-medium">
           <span className="rounded-md bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold text-primary">R{regionNumber}</span>
@@ -131,7 +131,7 @@ function RegionTile({
 
       {region?.image_url && !failed ? (
         <div
-          className="relative w-full overflow-hidden rounded-lg border border-white/10 bg-black/40"
+          className="relative w-full overflow-hidden rounded-lg border border-foreground/10 bg-muted/70"
           style={{ aspectRatio: `${region.width_px} / ${region.height_px}` }}
         >
           <Image
@@ -170,7 +170,7 @@ function RegionTile({
           </svg>
         </div>
       ) : (
-        <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed border-white/10 bg-white/2 text-sm text-muted-foreground">
+        <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed border-foreground/10 bg-foreground/2 text-sm text-muted-foreground">
           Region image not available
         </div>
       )}

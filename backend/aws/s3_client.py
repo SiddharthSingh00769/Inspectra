@@ -1,7 +1,8 @@
 
 """
-S3 storage helpers for Inspectra. Not yet used by main.py, which still
-stores files locally under STORAGE_ROOT with the same keys.
+Optional S3 upload helpers for Inspectra. The backend stores files locally
+under STORAGE_ROOT by default and mirrors reference images to S3 only when
+INSPECTRA_STORAGE_MODE=s3.
 
 Bucket and region come from the environment so other deployments (and
 tests) need no code change:

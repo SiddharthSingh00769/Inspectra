@@ -14,7 +14,7 @@ export function DefectClassLabel({ defect }: { defect: Defect }) {
   return (
     <span className="flex items-center gap-2 font-medium capitalize">
       <span
-        className="size-2.5 shrink-0 rounded-full ring-2 ring-white/10"
+        className="size-2.5 shrink-0 rounded-full ring-2 ring-foreground/10"
         style={{ background: DEFECT_COLORS[defect.class] }}
       />
       {formatLabel(defect.class)}
@@ -28,7 +28,7 @@ export function ConfidenceBar({ value }: { value: number }) {
 
   return (
     <span className="flex items-center gap-2">
-      <span className="h-1.5 w-16 overflow-hidden rounded-full bg-white/8">
+      <span className="h-1.5 w-16 overflow-hidden rounded-full bg-foreground/8">
         <span
           className="block h-full rounded-full bg-gradient-to-r from-primary to-chart-2"
           style={{ width: `${Math.min(100, pct)}%` }}
@@ -41,7 +41,7 @@ export function ConfidenceBar({ value }: { value: number }) {
 
 export function DefectCard({ defect }: { defect: Defect }) {
   return (
-    <div className="rounded-xl border border-white/7 bg-white/2 p-4">
+    <div className="rounded-xl border border-foreground/7 bg-foreground/2 p-4">
       <div className="flex items-center justify-between gap-3">
         <DefectClassLabel defect={defect} />
         <ConfidenceBar value={defect.confidence} />

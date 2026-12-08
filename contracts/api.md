@@ -4,7 +4,7 @@
 **Version:** 1.0.0  
 **Backend:** FastAPI  
 **Database:** AWS DynamoDB (in-memory store until integrated)  
-**Image Storage:** AWS S3 (local `storage/` folder until integrated)  
+**Image Storage:** Local `storage/` by default; optional AWS S3 uploads
 **API Base URL:** `http://127.0.0.1:8000`
 
 Example responses for every endpoint are in [`mocks/`](mocks/).
@@ -29,6 +29,7 @@ The backend communicates with:
 - **Image sizes are free.** Region and reference images may have any pixel size at or above the board's minimum (`processing.min_px_per_mm`). They are resampled to the canonical resolution (`processing.px_per_mm`) and aligned before comparison.
 - **Coordinates:** board millimetres have their origin at the board's top-left corner, X along the direction of camera travel.
 - **Storage keys** (`s3_key`, `reference_regions`, `annotated_images`) are paths such as `inspections/INS-001/region_1.jpg`. They stay the same when storage moves to S3.
+- **Storage mode:** `INSPECTRA_STORAGE_MODE` defaults to `local`. Set it to `s3` to also upload reference images to the configured private bucket; files remain available locally.
 - **Image URLs:** while storage is local, a stored image is served at `GET /files/{storage_key}`, for example `/files/inspections/INS-001/region_1.jpg`. Responses that include images also give the ready-made URL.
 - **Errors** are returned as `{"detail": "<message>"}` with a 4xx status code. Request-validation errors use `422`.
 
@@ -362,7 +363,7 @@ Fields: `board_name`, `file`, `width_mm`, `height_mm` (required) and `descriptio
 1. assigns the `board_id`;
 2. stores the original image (`references/{id}/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px);
 3. makes the scan plan from the size;
-4. cuts one golden reference per region (`references/{id}/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`), stores each locally and uploads it to S3 under the same key;
+4. cuts one golden reference per region (`references/{id}/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`) and stores each locally; it also uploads each to S3 when `INSPECTRA_STORAGE_MODE=s3`;
 5. keeps the identification profile.
 
 Nothing is kept if any step fails. Response: the Board (2.1, with `registered_from: "golden_image"`, `description` and `golden`) plus `similar_designs` and `warnings`.

@@ -57,8 +57,8 @@ function Stat({
   value: React.ReactNode;
 }) {
   return (
-    <div className="flex min-w-0 items-center gap-3 rounded-xl border border-white/7 bg-black/20 px-3 py-2.5">
-      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-white/5 ring-1 ring-white/10">
+    <div className="flex min-w-0 items-center gap-3 rounded-xl border border-foreground/7 bg-muted/50 px-3 py-2.5">
+      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/5 ring-1 ring-foreground/10">
         <Icon className="size-4 text-muted-foreground" />
       </div>
       <div className="min-w-0">
@@ -97,7 +97,7 @@ function TimingBar({ timings }: { timings: Timings }) {
           {total} <span className="text-sm font-normal text-muted-foreground">ms</span>
         </p>
       </div>
-      <div className="flex h-3 overflow-hidden rounded-full bg-white/6">
+      <div className="flex h-3 overflow-hidden rounded-full bg-foreground/6">
         {parts.map((part) => (
           <div
             key={part.key}

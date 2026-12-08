@@ -57,7 +57,7 @@ export function DecisionBadge({
           ? "border-decision-fail/30 bg-decision-fail/12 text-decision-fail"
           : busy
             ? "border-primary/30 bg-primary/12 text-primary"
-            : "border-white/10 bg-white/5 text-muted-foreground",
+            : "border-foreground/10 bg-foreground/5 text-muted-foreground",
         large
       )}
     >

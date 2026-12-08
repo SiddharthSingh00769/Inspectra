@@ -17,7 +17,7 @@ const TONES: Record<Tone, { dot: string; pill: string }> = {
   },
   idle: {
     dot: "bg-muted-foreground",
-    pill: "border-white/10 bg-white/5 text-muted-foreground",
+    pill: "border-foreground/10 bg-foreground/5 text-muted-foreground",
   },
 };
 
