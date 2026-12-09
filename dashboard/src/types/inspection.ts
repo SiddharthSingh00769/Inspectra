@@ -89,6 +89,22 @@ export interface InspectionDetail {
   sorted_at: string | null;
   /** Outcome of the node CSV upload, set once the board is sorted. */
   machine_logs?: MachineLogs | null;
+  /** The input region images stitched into one board PNG, uploaded to S3 on completion. */
+  stitched_image?: StitchedImage | null;
+}
+
+/** inspections/{id}/stitched.png: the board as captured, one image. */
+export interface StitchedImage {
+  status: "uploaded" | "failed";
+  s3_key: string;
+  s3_uri: string | null;
+  /** Local copy ("/files/..."); null if stitching failed. */
+  image_url: string | null;
+  stitching_status: "ok" | "low_quality" | "failed" | null;
+  width_px: number | null;
+  height_px: number | null;
+  error: string | null;
+  attempted_at: string;
 }
 
 export type MachineNode = "input" | "camera" | "conveyor" | "tray";

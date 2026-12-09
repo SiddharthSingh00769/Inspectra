@@ -798,15 +798,33 @@ A re-run after an error logs the run events again. Timestamps are UTC with micro
 
 **CSV logs.** Four files per inspection, `input_log.csv`, `camera_log.csv`, `conveyor_log.csv` and `tray_log.csv`, with columns `timestamp, event_id, inspection_id, node_id, operation, status, details` (`details` as JSON). Each file has its header even when its node has no events; an empty file means no events, never success. They are written to `{storage}/machine_logs/{inspection_id}/` and uploaded to `s3://{bucket}/inspections/{inspection_id}/{node}_log.csv` (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`, region `ap-south-1`) **automatically, for every inspection that completes (`done`)**, in the background right after its result is stored; no operator action is needed. Each upload rebuilds them from DynamoDB and overwrites the same keys. Inspections that end in `error` get the FAILED events above but no upload.
 
+**Stitched input image.** With the CSVs, every completed inspection's input region images (as uploaded, at the camera positions they report) are stitched into one board image at `camera.canonical_px_per_mm` (`inspection/stitch.py`), saved as `{storage}/inspections/{inspection_id}/stitched.png` (served at `/files/inspections/{inspection_id}/stitched.png`) and uploaded to `s3://{bucket}/inspections/{inspection_id}/stitched.png`. `GET /inspections/{id}` reports it as `stitched_image`, `null` until the upload has run:
+
+```json
+"stitched_image": {
+  "status": "uploaded",
+  "s3_key": "inspections/INS-001/stitched.png",
+  "s3_uri": "s3://inspectra-pcb-storage-2026/inspections/INS-001/stitched.png",
+  "image_url": "/files/inspections/INS-001/stitched.png",
+  "stitching_status": "ok",
+  "width_px": 2120,
+  "height_px": 1080,
+  "error": null,
+  "attempted_at": "2026-12-10T10:00:00Z"
+}
+```
+
+`status` is `uploaded` or `failed` (with `error`). `stitching_status`: `ok`, `low_quality` (a joint placed from the camera positions alone) or `failed` (neighbouring frames overlap too little). A failure never changes the inspection's result.
+
 ---
 
 ## 3.9b Retry the Log Upload
 
 **Endpoint:** `POST /inspections/{id}/machine-logs`
 
-Builds the four CSVs again and uploads them, for a completed (`done`) inspection whose `machine_logs.status` is `failed` or `incomplete`. Saves pending events first and records no new event, so retrying duplicates nothing.
+Builds the four CSVs again and uploads them, for a completed (`done`) inspection whose `machine_logs.status` is `failed` or `incomplete`. Saves pending events first and records no new event, so retrying duplicates nothing. The stitched image is uploaded again too if it is not in S3 yet (the saved PNG is reused).
 
-**Success Response: `200 OK`:** `{"inspection_id": "INS-001", "machine_logs": { ... as in 3.9 }}`. A retry that fails again is still `200`, with `status: "failed"`.
+**Success Response: `200 OK`:** `{"inspection_id": "INS-001", "machine_logs": { ... as in 3.9 }, "stitched_image": { ... }}`. A retry that fails again is still `200`, with `status: "failed"`.
 
 **Errors:** `404` unknown inspection; `409` if it is not `done`.
 

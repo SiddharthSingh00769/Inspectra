@@ -74,6 +74,7 @@ from inspection.overview_scanner import (  # noqa: E402
     plan_overview,
 )
 from inspection.inspection import inspect_regions  # noqa: E402
+from inspection.stitch import stitch_regions  # noqa: E402
 from inspection.preprocess import apply_transform, resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
     CameraConfig,
@@ -200,16 +201,36 @@ from backend.routes.machine_events import router as machine_events_router
 app.include_router(machine_events_router)
 
 # Allow the Next.js frontend to communicate with FastAPI.
+# Local development origins, always allowed.
+LOCAL_ORIGINS = ["http://localhost:3000", "http://127.0.0.1:3000"]
+
+# The deployed dashboard's origin(s), from the environment, e.g. on Render:
+#   INSPECTRA_CORS_ORIGINS=https://inspectra.vercel.app
+# (comma-separated, scheme + host, no path or trailing slash). Optional
+# INSPECTRA_CORS_ORIGIN_REGEX also allows matching origins, e.g. the
+# project's Vercel preview deployments:
+#   ^https://inspectra-[a-z0-9-]+-myteam\.vercel\.app$
+# A wildcard "*" is refused: credentials are allowed.
+CORS_ORIGINS = LOCAL_ORIGINS + [
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("INSPECTRA_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+CORS_ORIGIN_REGEX = os.environ.get("INSPECTRA_CORS_ORIGIN_REGEX", "").strip() or None
+
+if "*" in CORS_ORIGINS:
+    raise ValueError("INSPECTRA_CORS_ORIGINS must list origins, not '*'")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000"
-    ],
+    allow_origins=CORS_ORIGINS,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"]
 )
+
+logger.info("CORS origins: %s; regex: %s", CORS_ORIGINS, CORS_ORIGIN_REGEX)
 
 
 # ============================================================
@@ -335,6 +356,71 @@ def upload_machine_logs(inspection: dict) -> dict:
         inspection["machine_logs"] = machine_logs
 
     return machine_logs
+
+
+def stitched_image_key(inspection_id: str) -> str:
+    return f"inspections/{inspection_id}/stitched.png"
+
+
+def upload_stitched_image(inspection: dict) -> dict:
+    """
+    Stitches the inspection's input region images (as uploaded, at the
+    camera positions they report) into one board image, saves it as
+    inspections/{id}/stitched.png and uploads it to S3 next to the node
+    CSVs. Runs when an inspection completes; a retry reuses the saved
+    image. Never raises: the result does not depend on it. The outcome
+    is kept on the inspection ("stitched_image").
+    """
+
+    inspection_id = inspection["inspection_id"]
+    key = stitched_image_key(inspection_id)
+    path = STORAGE_ROOT / key
+    previous = inspection.get("stitched_image") or {}
+
+    record = {
+        "status": "failed",
+        "s3_key": key,
+        "s3_uri": None,
+        "image_url": None,
+        # Stitching quality: "ok", "low_quality" (a joint placed from camera
+        # positions only) or "failed" (frames overlap too little).
+        "stitching_status": previous.get("stitching_status"),
+        "width_px": previous.get("width_px"),
+        "height_px": previous.get("height_px"),
+        "error": None,
+        "attempted_at": current_time(),
+    }
+
+    try:
+        if not path.is_file():
+            regions = [
+                inspection["regions"][region_no]
+                for region_no in inspection["plan"].region_numbers()
+            ]
+            result = stitch_regions(
+                images=[load_stored_image(region["s3_key"]) for region in regions],
+                scan_x_mm=[region["scan_x_mm"] for region in regions],
+                px_per_mm=[region["px_per_mm"] for region in regions],
+                canonical_px_per_mm=CAMERA.canonical_px_per_mm,
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            save_png(path, result.image)
+            record["stitching_status"] = result.status
+            record["height_px"], record["width_px"] = result.image.shape[:2]
+
+        record["image_url"] = file_url(key)
+        # Raises unless S3 accepted the object.
+        record["s3_uri"] = upload_file(str(path), key)
+        record["status"] = "uploaded"
+
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal
+        logger.exception("Stitched image of %s not uploaded", inspection_id)
+        record["error"] = str(exc)
+
+    with STATE_LOCK:
+        inspection["stitched_image"] = record
+
+    return record
 
 def generate_inspection_id() -> str:
     return f"INS-{uuid4().hex[:8].upper()}"
@@ -2085,7 +2171,9 @@ def create_inspection(request: InspectionCreate):
         "sorted_tray": None,
         "sorted_at": None,
         # Outcome of the node CSV upload after sorting.
-        "machine_logs": None
+        "machine_logs": None,
+        # Outcome of the stitched input image upload (inspections/{id}/stitched.png).
+        "stitched_image": None
     }
 
     with STATE_LOCK:
@@ -2713,8 +2801,10 @@ def process_inspection(inspection_id: str):
         }
     )
 
-    # Every completed inspection gets its four node CSVs in S3, with no
-    # operator action. Never raises: the result above stays as it is.
+    # Every completed inspection gets its stitched input image and its
+    # four node CSVs in S3, with no operator action. Neither raises: the
+    # result above stays as it is.
+    upload_stitched_image(inspection)
     upload_machine_logs(inspection)
 
 
@@ -3030,7 +3120,8 @@ def get_inspection(inspection_id: str):
         "created_at": inspection["created_at"],
         "completed_at": inspection["completed_at"],
         "sorted_at": inspection["sorted_at"],
-        "machine_logs": inspection.get("machine_logs")
+        "machine_logs": inspection.get("machine_logs"),
+        "stitched_image": inspection.get("stitched_image")
     }
 
 
@@ -3184,8 +3275,9 @@ def record_sorted(
 def retry_machine_logs(inspection_id: str):
     """
     Builds the four node CSVs again from DynamoDB and uploads them,
-    overwriting the same S3 keys: for a completed inspection whose
-    automatic upload failed or was incomplete. Saves any events still
+    overwriting the same S3 keys, and uploads the stitched input image
+    again if it is not in S3: for a completed inspection whose automatic
+    upload failed or was incomplete. Saves any events still
     pending first; never records new ones, so a retry duplicates nothing.
     """
 
@@ -3198,9 +3290,15 @@ def retry_machine_logs(inspection_id: str):
                 detail="Machine logs are generated once the inspection is done"
             )
 
+    # The stitched image too, unless it is already in S3.
+    stitched = inspection.get("stitched_image") or {}
+    if stitched.get("status") != "uploaded":
+        stitched = upload_stitched_image(inspection)
+
     return {
         "inspection_id": inspection_id,
-        "machine_logs": upload_machine_logs(inspection)
+        "machine_logs": upload_machine_logs(inspection),
+        "stitched_image": stitched,
     }
 
 

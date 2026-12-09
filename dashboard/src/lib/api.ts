@@ -46,8 +46,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   try {
     response = await fetch(`${API_URL}${path}`, { cache: "no-store", ...init });
   } catch {
+    // No HTTP response at all: the network failed, the server is asleep
+    // or down, or the browser blocked the response (CORS). An HTTP error
+    // status is reported below with the backend's own message instead.
     throw new ApiError(
-      `Cannot reach the Inspectra backend at ${API_URL}`,
+      `Cannot reach the Inspectra backend at ${API_URL}. It may still be ` +
+        "starting up (try again in a minute), or the browser blocked the " +
+        "request: the backend must allow this site's origin " +
+        `(${typeof window === "undefined" ? "this site" : window.location.origin}) ` +
+        "in INSPECTRA_CORS_ORIGINS.",
       0
     );
   }

@@ -513,3 +513,54 @@ def test_f_log_retry_needs_a_finished_inspection(client):
     inspection_id = test_api.new_inspection(client)
     assert client.post(f"/inspections/{inspection_id}/machine-logs").status_code == 409
     assert client.post("/inspections/INS-NOPE/machine-logs").status_code == 404
+
+
+# ---------- stitched input image, uploaded with the logs ----------
+
+def test_completed_inspection_uploads_its_stitched_input_image(client, events_table, s3, no_aws):
+    test_api.register_board(client)
+    test_api.upload_references(client)
+    inspection_id, detail = run_inspection(client)
+
+    stitched = detail["stitched_image"]
+    key = f"inspections/{inspection_id}/stitched.png"
+    assert stitched["status"] == "uploaded", stitched
+    assert stitched["s3_key"] == key and stitched["s3_uri"].endswith(key)
+    assert stitched["image_url"] == f"/files/{key}"
+    assert stitched["error"] is None and stitched["stitching_status"]
+    assert key in no_aws                                   # sent to S3 (stubbed)
+
+    # A PNG of the whole board at the canonical resolution (53 x 27 mm).
+    import cv2
+    image = cv2.imread(str(main.STORAGE_ROOT / key))
+    assert image is not None
+    ppm = main.CAMERA.canonical_px_per_mm
+    assert image.shape[1] >= 53 * ppm * 0.95
+    assert (stitched["width_px"], stitched["height_px"]) == (image.shape[1], image.shape[0])
+    assert client.get(stitched["image_url"]).status_code == 200
+
+
+def test_stitched_image_failure_keeps_result_and_retry_uploads_it(client, events_table, s3, monkeypatch):
+    test_api.register_board(client)
+    test_api.upload_references(client)
+
+    def outage(local_path, key):
+        raise RuntimeError("simulated S3 outage")
+
+    monkeypatch.setattr(main, "upload_file", outage)
+    inspection_id, detail = run_inspection(client)
+    assert detail["status"] == "done" and detail["decision"] == "FAIL"   # result intact
+    assert detail["stitched_image"]["status"] == "failed"
+    assert "outage" in detail["stitched_image"]["error"]
+    assert detail["machine_logs"]["status"] == "uploaded"               # logs unaffected
+
+    sent = []
+    monkeypatch.setattr(main, "upload_file", lambda local, key: sent.append(key) or f"s3://b/{key}")
+    retry = client.post(f"/inspections/{inspection_id}/machine-logs").json()
+    assert retry["stitched_image"]["status"] == "uploaded"
+    assert sent == [f"inspections/{inspection_id}/stitched.png"]
+
+    # Already in S3: a later retry does not upload it again.
+    client.post(f"/inspections/{inspection_id}/machine-logs")
+    assert len(sent) == 1
+
