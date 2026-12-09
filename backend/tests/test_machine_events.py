@@ -57,9 +57,11 @@ def client():
 
 @pytest.fixture
 def events_table(dynamodb_tables):
-    from fake_aws import FakeTable
+    from fake_aws import make_table
 
-    return dynamodb_tables.setdefault(dynamodb_client.MACHINE_EVENTS_TABLE, FakeTable())
+    return dynamodb_tables.setdefault(
+        dynamodb_client.MACHINE_EVENTS_TABLE, make_table(dynamodb_client.MACHINE_EVENTS_TABLE)
+    )
 
 
 @pytest.fixture
@@ -544,8 +546,12 @@ def test_stitched_image_failure_keeps_result_and_retry_uploads_it(client, events
     test_api.register_board(client)
     test_api.upload_references(client)
 
+    real_upload = main.upload_file
+
     def outage(local_path, key):
-        raise RuntimeError("simulated S3 outage")
+        if key.endswith("/stitched.png"):
+            raise RuntimeError("simulated S3 outage")
+        return real_upload(local_path, key)
 
     monkeypatch.setattr(main, "upload_file", outage)
     inspection_id, detail = run_inspection(client)

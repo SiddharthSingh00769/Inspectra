@@ -3,8 +3,8 @@
 **Project:** Inspectra – PCB Inspection System  
 **Version:** 1.0.0  
 **Backend:** FastAPI  
-**Database:** AWS DynamoDB (in-memory store until integrated)  
-**Image Storage:** Local `storage/` by default; optional AWS S3 uploads
+**Database:** AWS DynamoDB (source of truth; see [1.3](#13-persistence-and-restarts))  
+**Image Storage:** AWS S3, bucket `inspectra-pcb-storage-2026` (local `storage/` folder is only a cache)  
 **API Base URL:** `http://127.0.0.1:8000`
 
 Example responses for every endpoint are in [`mocks/`](mocks/).
@@ -28,9 +28,14 @@ The backend communicates with:
 - **Regions are per board.** The camera moves along X only. When a board is registered, the backend works out its *scan plan* from the board's size and the camera calibration in `config/machine.yaml` (see [1.2](#12-scan-plan)). `total_regions` therefore differs between boards; region numbers run from `1` to the board's `total_regions`.
 - **Image sizes are free.** Region and reference images may have any pixel size at or above the board's minimum (`processing.min_px_per_mm`). They are resampled to the canonical resolution (`processing.px_per_mm`) and aligned before comparison.
 - **Coordinates:** board millimetres have their origin at the board's top-left corner, X along the direction of camera travel.
-- **Storage keys** (`s3_key`, `reference_regions`, `annotated_images`) are paths such as `inspections/INS-001/region_1.jpg`. They stay the same when storage moves to S3.
-- **Storage mode:** `INSPECTRA_STORAGE_MODE` defaults to `local`. Set it to `s3` to also upload reference images to the configured private bucket; files remain available locally.
-- **Image URLs:** while storage is local, a stored image is served at `GET /files/{storage_key}`, for example `/files/inspections/INS-001/region_1.jpg`. Responses that include images also give the ready-made URL.
+- **Storage keys** (`s3_key`, `reference_regions`, `annotated_images`) are S3 object keys in the bucket, laid out per board and per inspection:
+  - `boards/{board_id}/golden/`: the golden image (`golden.<ext>`) and the straightened board (`golden_board.png`);
+  - `boards/{board_id}/references/region_{n}.<ext>`: golden references;
+  - `inspections/{id}/regions/region_{n}.<ext>`: the camera's region images;
+  - `inspections/{id}/annotated/region_{n}.png`: annotated results;
+  - `inspections/{id}/{node}_log.csv`: machine-node logs (3.9a);
+  - `identifications/{id}/`: overview frames, the stitched overview, photos.
+- **Image URLs:** a stored file is served at `GET /files/{storage_key}`, for example `/files/inspections/INS-001/regions/region_1.jpg` (3.11). Responses that include images also give the ready-made URL.
 - **Errors** are returned as `{"detail": "<message>"}` with a 4xx status code. Request-validation errors use `422`.
 
 ### 1.2 Scan plan
@@ -87,6 +92,41 @@ All modules use the same implementation: [`inspection/scan_plan.py`](../inspecti
 | `min_width_px`, `min_height_px` | Smallest accepted image for this region |
 | `canonical_width_px`, `canonical_height_px` | Size after resampling to `canonical_px_per_mm` |
 
+### 1.3 Persistence and restarts
+
+Every record is in DynamoDB and every file in S3; nothing depends on the backend process staying up.
+
+| Table | Key | Holds |
+|-------|-----|-------|
+| `Boards` | `board_id` | registered designs: size, scan plan, golden-reference keys and metadata, golden-image analysis |
+| `Inspections` | `inspection_id` | the whole inspection: status, scan plan, region metadata, decision, defects, CV candidates, model version, timings, sorting, `machine_logs`, error |
+| `InspectraIdentifications` | `identification_id` | overview sweeps and photo identifications. **Optional, not yet created**: while it does not exist, identifications are kept in memory only (see below) |
+| `InspectraMachineEvents` | `inspection_id` + `event_key` | machine-node events (3.9a) |
+
+- **Creating** a board, inspection or identification answers `503` if DynamoDB did not store it, and `409` if a record with that ID already exists (also one this process has not seen): nothing is accepted that a restart would lose, and nothing is overwritten.
+- **Uploaded images** (golden image, references, region images, overview frames) are stored in S3 before they are recorded; if S3 refuses one the upload answers `503` and can be sent again.
+- **Changes** to existing records (status, results, sorting, log status) and **files the backend makes** (annotated images) are retried in the background when DynamoDB or S3 fails, from the latest state; a delayed retry never overwrites a newer change. The result of an inspection is never dropped because a write failed.
+- **On startup** the backend reloads every record from DynamoDB. Inspections that were `inspecting` when it stopped become `error` with an explanation and FAILED machine events; they are not rerun automatically, but their images are in S3, so `POST /inspections/{id}/run` runs them again. Identifications that were `processing` become `failed`. Machine-log and file uploads still pending are retried. `GET /health` reports this under `storage` (`records_loaded`, `unsaved_changes`, `recovery`).
+- **Identifications without their table.** `InspectraIdentifications` (partition key `identification_id`, String; no sort key, no index; on-demand capacity) does not exist yet. Until it is created, identification records are kept in memory only: identification and photo inspection work normally, nothing is reported as saved, no writes are retried, and `GET /health` lists `"memory_only": {"identification": "<reason>"}`. After a restart those identifications are gone (`404`); the boards and inspections they led to are not. Set `INSPECTRA_IDENTIFICATIONS_TABLE` to another table name, or to an empty value to run memory-only on purpose.
+- **Large records.** DynamoDB refuses items over 400 KB. A record above ~350 KB keeps its largest fields in S3 as JSON (`{boards|inspections|identifications}/{id}/record/{field}.json`) with `{"__s3_json__": "<key>"}` in their place; they are read back when the record is loaded. If S3 cannot be read the load is retried, never completed without them.
+- **A registration that fails** (from a golden image) removes its board record and the files it had stored, locally and in S3; only that request wrote under its freshly assigned ID. A design is never inspectable before all its golden references are stored.
+- **Images in the dashboard** are served by the backend (`GET /files/{key}`, 3.11): from the local cache, or downloaded from S3 into it when missing. The bucket stays private; no presigned URLs are needed.
+- Run **one** backend process: each keeps a cache of the records it works on.
+
+**S3 layout** (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`):
+
+```text
+boards/{board_id}/golden/golden.{ext}            original golden image
+boards/{board_id}/golden/golden_board.png        straightened, at camera.canonical_px_per_mm
+boards/{board_id}/references/region_{n}.{ext}    golden reference per camera region
+inspections/{id}/regions/region_{n}.{ext}        captured region images
+inspections/{id}/annotated/region_{n}.png        annotated results
+inspections/{id}/stitched.png                    the input regions stitched (3.9a)
+inspections/{id}/{node}_log.csv                  machine-node logs (3.9a)
+identifications/{id}/...                         overview frames, overview / board images, photo
+{kind}s/{id}/record/{field}.json                 fields of records too large for DynamoDB
+```
+
 ## 2. Common Data Structures
 
 ### 2.1 Board
@@ -101,11 +141,11 @@ Represents a registered PCB.
   "height_mm": 27,
   "total_regions": 5,
   "reference_regions": [
-    "references/PCB-001/region_1.png",
-    "references/PCB-001/region_2.png",
-    "references/PCB-001/region_3.png",
-    "references/PCB-001/region_4.png",
-    "references/PCB-001/region_5.png"
+    "boards/PCB-001/references/region_1.png",
+    "boards/PCB-001/references/region_2.png",
+    "boards/PCB-001/references/region_3.png",
+    "boards/PCB-001/references/region_4.png",
+    "boards/PCB-001/references/region_5.png"
   ],
   "status": "registered",
   "created_at": "2026-12-04T10:00:00Z",
@@ -137,7 +177,7 @@ Represents one golden-reference camera region.
   "width_px": 688,
   "height_px": 1080,
   "px_per_mm": 40.0,
-  "s3_key": "references/PCB-001/region_1.png"
+  "s3_key": "boards/PCB-001/references/region_1.png"
 }
 ```
 
@@ -156,7 +196,7 @@ Represents an image captured during PCB inspection.
   "width_px": 800,
   "height_px": 1280,
   "px_per_mm": 22.222,
-  "s3_key": "inspections/INS-001/region_1.jpg"
+  "s3_key": "inspections/INS-001/regions/region_1.jpg"
 }
 ```
 
@@ -361,9 +401,9 @@ Fields: `file` (image), `width_mm`, `height_mm` (all required). Registers nothin
 Fields: `board_name`, `file`, `width_mm`, `height_mm` (required) and `description` (optional, up to 500 characters). After the checks above, the backend:
 
 1. assigns the `board_id`;
-2. stores the original image (`references/{id}/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px);
+2. stores the original image (`boards/{id}/golden/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`boards/{id}/golden/golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px) in S3;
 3. makes the scan plan from the size;
-4. cuts one golden reference per region (`references/{id}/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`) and stores each locally; it also uploads each to S3 when `INSPECTRA_STORAGE_MODE=s3`;
+4. cuts one golden reference per region (`boards/{id}/references/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`), stores each locally and uploads it to S3 under the same key;
 5. keeps the identification profile.
 
 Nothing is kept if any step fails. Response: the Board (2.1, with `registered_from: "golden_image"`, `description` and `golden`) plus `similar_designs` and `warnings`.
@@ -381,7 +421,9 @@ curl -F board_name="Arduino UNO" -F width_mm=68.6 -F height_mm=53.3 -F descripti
 
 **Endpoint:** `GET /boards`
 
-**Purpose:** Retrieves all registered PCB records.
+**Purpose:** Retrieves all registered PCB records (oldest first).
+
+**Query Parameters (optional):** `limit` (1–1000) and `offset` (default 0) return one page; `total` is always the number of all boards.
 
 **Success Response: `200 OK`**
 
@@ -430,8 +472,8 @@ Also available:
   "width_px": 688,
   "height_px": 1080,
   "px_per_mm": 40.0,
-  "s3_key": "references/PCB-001/region_1.png",
-  "image_url": "/files/references/PCB-001/region_1.png",
+  "s3_key": "boards/PCB-001/references/region_1.png",
+  "image_url": "/files/boards/PCB-001/references/region_1.png",
   "status": "uploaded"
 }
 ```
@@ -519,7 +561,7 @@ The file's content must match its extension. A non-image file renamed to `.png` 
   "width_px": 800,
   "height_px": 1280,
   "px_per_mm": 22.222,
-  "s3_key": "inspections/INS-001/region_1.jpg",
+  "s3_key": "inspections/INS-001/regions/region_1.jpg",
   "status": "uploaded",
   "regions_received": 1,
   "total_regions": 5
@@ -641,8 +683,8 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
       "width_px": 800,
       "height_px": 1280,
       "px_per_mm": 22.222,
-      "s3_key": "inspections/INS-001/region_1.jpg",
-      "image_url": "/files/inspections/INS-001/region_1.jpg",
+      "s3_key": "inspections/INS-001/regions/region_1.jpg",
+      "image_url": "/files/inspections/INS-001/regions/region_1.jpg",
       "uploaded_at": "2026-12-04T10:30:01Z"
     }
   ],
@@ -680,6 +722,7 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
 | `decision` | Filter by `PASS`, `FAIL` or `REVIEW` |
 | `from` | Start, inclusive: a date (`2026-12-04`) or a date-time (`2026-12-04T10:00:00Z`) |
 | `to` | End, inclusive. A bare date covers the whole day |
+| `limit`, `offset` | Optional paging of the newest-first results (`limit` 1–1000); `total` counts every match |
 
 **Example Request:**
 
@@ -794,7 +837,7 @@ The backend records one event per workflow step, per machine node, in the Dynamo
 
 A re-run after an error logs the run events again. Timestamps are UTC with microseconds (`2026-12-04T10:31:00.123456Z`) and strictly increasing, so events read back in the order they happened.
 
-**Logging never changes an inspection.** If DynamoDB cannot be reached, the request succeeds as usual; the event is kept in memory and retried (same `event_id`, conditional write, so never stored twice) before the next event of that inspection and before its logs are built. Pending events are lost if the backend restarts first, like the in-memory inspections themselves.
+**Logging never changes an inspection.** If DynamoDB cannot be reached, the request succeeds as usual; the event is kept in memory and retried (same `event_id`, conditional write, so never stored twice) before the next event of that inspection and before its logs are built. Pending events are kept in memory only: they are lost if the backend stops before DynamoDB is reachable again.
 
 **CSV logs.** Four files per inspection, `input_log.csv`, `camera_log.csv`, `conveyor_log.csv` and `tray_log.csv`, with columns `timestamp, event_id, inspection_id, node_id, operation, status, details` (`details` as JSON). Each file has its header even when its node has no events; an empty file means no events, never success. They are written to `{storage}/machine_logs/{inspection_id}/` and uploaded to `s3://{bucket}/inspections/{inspection_id}/{node}_log.csv` (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`, region `ap-south-1`) **automatically, for every inspection that completes (`done`)**, in the background right after its result is stored; no operator action is needed. Each upload rebuilds them from DynamoDB and overwrites the same keys. Inspections that end in `error` get the FAILED events above but no upload.
 
@@ -893,7 +936,7 @@ For machine nodes or tools that report their own events. The backend records the
 
 **Endpoint:** `GET /files/{storage_key}`
 
-**Purpose:** Serves a stored image (region, reference or annotated) while storage is local. This will be replaced by S3 pre-signed URLs, so clients should use the `image_url` / `annotated_image_urls` values from responses rather than building these paths themselves.
+**Purpose:** Serves a stored file (region, reference, golden, annotated image or log) by its storage key: from the backend's local cache, or downloaded from S3 when the cache does not have it (e.g. after a restart on another machine). `404` for unknown keys and for paths outside the storage layout. Clients should use the `image_url` / `annotated_image_urls` values from responses rather than building these paths themselves.
 
 ---
 

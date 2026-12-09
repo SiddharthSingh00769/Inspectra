@@ -259,9 +259,12 @@ def test_registered_design_is_ready_to_identify_and_inspect(client, design, no_a
     # One reference per region, stored and uploaded to S3 under its key.
     stored = main.boards[board_id]["references"]
     assert sorted(stored) == list(range(1, plan.total_regions + 1))
-    assert no_aws == [f"references/{board_id}/region_{n}.png" for n in sorted(stored)]
+    golden_keys = [f"boards/{board_id}/golden/golden.png", f"boards/{board_id}/golden/golden_board.png"]
+    assert no_aws == golden_keys + [
+        f"boards/{board_id}/references/region_{n}.png" for n in sorted(stored)
+    ]
     # The straightened golden board, normalised to 40 px/mm.
-    golden = cv2.imread(str(main.STORAGE_ROOT / "references" / board_id / "golden_board.png"))
+    golden = cv2.imread(str(main.STORAGE_ROOT / "boards" / board_id / "golden" / "golden_board.png"))
     assert golden.shape[:2] == (800, 1600)
 
     fixture, result = identify(client, design)

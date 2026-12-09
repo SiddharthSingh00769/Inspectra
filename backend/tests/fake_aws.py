@@ -33,7 +33,7 @@ def _check_types(value, path="Item"):
 
 
 class FakeTable:
-    """A DynamoDB table with key (partition_key, sort_key)."""
+    """A DynamoDB table with key (partition_key[, sort_key])."""
 
     def __init__(self, partition_key="inspection_id", sort_key="event_key", page_size=3):
         self.partition_key = partition_key
@@ -41,25 +41,68 @@ class FakeTable:
         self.page_size = page_size   # small, so pagination is exercised
         self.items = {}
         self.available = True
+        # False: the table was never created (ResourceNotFoundException).
+        self.exists = True
         self.put_calls = 0
 
     def _key(self, item):
+        if self.sort_key is None:
+            return (item[self.partition_key],)
         return (item[self.partition_key], item[self.sort_key])
 
-    def put_item(self, Item, ConditionExpression=None):
-        self.put_calls += 1
+    def _check_available(self):
+        if not self.exists:
+            raise _client_error("ResourceNotFoundException", "DynamoDB")
         if not self.available:
             raise EndpointConnectionError(endpoint_url="https://dynamodb.ap-south-1.amazonaws.com")
+
+    def put_item(self, Item, ConditionExpression=None, ExpressionAttributeValues=None):
+        self.put_calls += 1
+        self._check_available()
         _check_types(Item)
         key = self._key(Item)
-        if ConditionExpression and "attribute_not_exists" in ConditionExpression and key in self.items:
-            raise _client_error("ConditionalCheckFailedException", "PutItem")
+        stored = self.items.get(key)
+        if ConditionExpression and stored is not None:
+            # The two conditions the backend uses: "only if new", and
+            # "only if newer than the stored record_version".
+            if "record_version < :version" in ConditionExpression:
+                version = ExpressionAttributeValues[":version"]
+                if "record_version" in stored and not stored["record_version"] < version:
+                    raise _client_error("ConditionalCheckFailedException", "PutItem")
+            elif "attribute_not_exists" in ConditionExpression:
+                raise _client_error("ConditionalCheckFailedException", "PutItem")
         self.items[key] = dict(Item)
         return {}
 
+    def get_item(self, Key):
+        self._check_available()
+        key = (Key[self.partition_key], Key[self.sort_key]) if self.sort_key else (Key[self.partition_key],)
+        item = self.items.get(key)
+        return {"Item": dict(item)} if item is not None else {}
+
+    def delete_item(self, Key):
+        self._check_available()
+        key = (Key[self.partition_key], Key[self.sort_key]) if self.sort_key else (Key[self.partition_key],)
+        self.items.pop(key, None)
+        return {}
+
+    def scan(self, ExclusiveStartKey=None, **_):
+        self._check_available()
+        keys = sorted(self.items, key=str)
+        if ExclusiveStartKey is not None:
+            start = self._key(ExclusiveStartKey)
+            keys = keys[keys.index(start) + 1:]
+        page = keys[:self.page_size]
+        response = {"Items": [dict(self.items[key]) for key in page]}
+        if len(keys) > self.page_size:
+            last = self.items[page[-1]]
+            response["LastEvaluatedKey"] = {
+                name: last[name] for name in (self.partition_key, self.sort_key) if name
+            }
+        return response
+
     def query(self, KeyConditionExpression, ScanIndexForward=True, ExclusiveStartKey=None, **_):
-        if not self.available:
-            raise EndpointConnectionError(endpoint_url="https://dynamodb.ap-south-1.amazonaws.com")
+        self._check_available()
         value = KeyConditionExpression.get_expression()["values"][1]
         keys = sorted(key for key in self.items if key[0] == value)
         if not ScanIndexForward:
@@ -97,6 +140,11 @@ class FakeS3Client:
             raise _client_error("404", "HeadObject")
         Path(filename).write_bytes(self.objects[(bucket, key)])
 
+    def delete_object(self, Bucket, Key):
+        if not self.available:
+            raise EndpointConnectionError(endpoint_url="https://s3.ap-south-1.amazonaws.com")
+        self.objects.pop((Bucket, Key), None)
+
     def get_paginator(self, name):
         assert name == "list_objects_v2"
         objects = self.objects
@@ -110,3 +158,17 @@ class FakeS3Client:
 
         return Paginator()
 
+
+# Key schema of each table the backend uses (dynamodb_client defaults).
+TABLE_KEYS = {
+    "Boards": ("board_id", None),
+    "Inspections": ("inspection_id", None),
+    "Models": ("model_version", None),
+    "InspectraIdentifications": ("identification_id", None),
+    "InspectraMachineEvents": ("inspection_id", "event_key"),
+}
+
+
+def make_table(name: str) -> FakeTable:
+    partition_key, sort_key = TABLE_KEYS[name]
+    return FakeTable(partition_key, sort_key)

@@ -235,7 +235,7 @@ def test_board_id_rejects_path_characters(client):
     assert register_board(client, "../evil").status_code == 422
 
 
-def test_reference_upload(client, no_aws):
+def test_reference_upload(client):
     register_board(client)
     response = client.post(
         "/boards/PCB-001/references",
@@ -247,9 +247,7 @@ def test_reference_upload(client, no_aws):
     assert body["scan_x_mm"] == body["planned_x_mm"] == 0
     assert body["px_per_mm"] == pytest.approx(40)
     board = client.get("/boards/PCB-001").json()
-    assert board["reference_regions"] == ["references/PCB-001/region_1.png"]
-    assert no_aws == []
-    assert (main.STORAGE_ROOT / board["reference_regions"][0]).is_file()
+    assert board["reference_regions"] == ["boards/PCB-001/references/region_1.png"]
 
 
 def test_reference_upload_rejects_region_outside_plan(client):
@@ -319,7 +317,7 @@ def test_upload_response_matches_contract(client):
     assert body["scan_x_mm"] == 0
     assert body["width_px"] == 800 and body["height_px"] == 1280
     assert body["total_regions"] == BOARD_REGIONS
-    assert body["s3_key"] == f"inspections/{inspection_id}/region_1.png"
+    assert body["s3_key"] == f"inspections/{inspection_id}/regions/region_1.png"
 
 
 def test_reupload_with_other_extension_removes_old_file(client):
@@ -327,7 +325,7 @@ def test_reupload_with_other_extension_removes_old_file(client):
     inspection_id = new_inspection(client)
     upload(client, inspection_id, 1, "a.png", PNG)
     upload(client, inspection_id, 1, "a.jpg", JPEG)
-    folder = main.STORAGE_ROOT / "inspections" / inspection_id
+    folder = main.STORAGE_ROOT / "inspections" / inspection_id / "regions"
     assert [path.name for path in folder.iterdir()] == ["region_1.jpg"]
 
 

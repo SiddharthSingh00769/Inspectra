@@ -8,7 +8,7 @@ from fastapi import (
     UploadFile
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import FileResponse
 from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal, Optional
@@ -28,8 +28,10 @@ import time as time_module
 import cv2
 import numpy as np
 import yaml
+from backend.aws import s3_client
+from backend.aws.dynamodb_client import AlreadyExists
 from backend.aws.s3_client import upload_file
-from backend.services import machine_event_recorder
+from backend.services import machine_event_recorder, persistence
 from backend.services.machine_event_storage import (
     generate_and_upload_machine_logs
 )
@@ -234,15 +236,18 @@ logger.info("CORS origins: %s; regex: %s", CORS_ORIGINS, CORS_ORIGIN_REGEX)
 
 
 # ============================================================
-# 3. LOCAL STORAGE CONFIGURATION
+# 3. FILE STORAGE (S3, with a local cache)
 # ============================================================
 
-STORAGE_MODE = os.environ.get("INSPECTRA_STORAGE_MODE", "local").strip().lower()
-if STORAGE_MODE not in {"local", "s3"}:
-    raise ValueError("INSPECTRA_STORAGE_MODE must be 'local' or 's3'")
-
-# Storage keys (e.g. "inspections/INS-1/region_1.jpg") are paths
-# relative to STORAGE_ROOT, mirroring the future S3 key layout.
+# Every file is stored in S3 under its storage key:
+#   boards/{board_id}/golden/          golden image, straightened board
+#   boards/{board_id}/references/      one golden reference per region
+#   inspections/{id}/regions/          the camera's region images
+#   inspections/{id}/annotated/        annotated results
+#   inspections/{id}/*_log.csv         machine-node logs
+#   identifications/{id}/              overview frames, photos
+# STORAGE_ROOT holds a copy of each file under the same key. It is only a
+# cache: a file missing there is downloaded from S3 when needed.
 STORAGE_ROOT = Path(
     os.environ.get(
         "INSPECTRA_STORAGE_DIR",
@@ -250,26 +255,22 @@ STORAGE_ROOT = Path(
     )
 )
 
-(STORAGE_ROOT / "inspections").mkdir(parents=True, exist_ok=True)
-(STORAGE_ROOT / "references").mkdir(parents=True, exist_ok=True)
-(STORAGE_ROOT / "identifications").mkdir(parents=True, exist_ok=True)
+STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
 
 FILES_URL_PREFIX = "/files"
 
-# Serve stored images so the dashboard can display them.
-app.mount(
-    FILES_URL_PREFIX,
-    StaticFiles(directory=STORAGE_ROOT),
-    name="files"
-)
+# Top-level folders a storage key may start with.
+STORAGE_PREFIXES = ("boards", "inspections", "identifications")
 
 
 # ============================================================
-# 4. TEMPORARY IN-MEMORY DATABASE
+# 4. RECORDS: DynamoDB, cached in memory
 # ============================================================
 
-# These dictionaries temporarily replace DynamoDB.
-# Data will be lost when the server restarts.
+# DynamoDB (services/persistence.py) is the source of truth: Boards,
+# Inspections and InspectraIdentifications. These dictionaries are a
+# cache of the records, rebuilt from DynamoDB at startup
+# (recover_state); every change is written through to DynamoDB.
 
 boards = {}
 
@@ -280,7 +281,13 @@ identifications = {}
 
 # Guards inspection status transitions (upload / run / sort),
 # since sync endpoints and background tasks run in a thread pool.
-STATE_LOCK = threading.Lock()
+# Reentrant: records are copied for DynamoDB under it.
+STATE_LOCK = threading.RLock()
+
+persistence.configure(STATE_LOCK)
+
+# Whether the records were loaded from DynamoDB (GET /health).
+STORAGE_STATUS = {"loaded": False, "error": None, "recovery": None}
 
 
 # ============================================================
@@ -355,6 +362,8 @@ def upload_machine_logs(inspection: dict) -> dict:
     with STATE_LOCK:
         inspection["machine_logs"] = machine_logs
 
+    save_record("inspection", inspection)
+
     return machine_logs
 
 
@@ -393,6 +402,8 @@ def upload_stitched_image(inspection: dict) -> dict:
 
     try:
         if not path.is_file():
+            # Region images come from the local cache, or from S3 after a
+            # restart (load_stored_image).
             regions = [
                 inspection["regions"][region_no]
                 for region_no in inspection["plan"].region_numbers()
@@ -403,27 +414,160 @@ def upload_stitched_image(inspection: dict) -> dict:
                 px_per_mm=[region["px_per_mm"] for region in regions],
                 canonical_px_per_mm=CAMERA.canonical_px_per_mm,
             )
-            path.parent.mkdir(parents=True, exist_ok=True)
-            save_png(path, result.image)
+            ok, encoded = cv2.imencode(".png", result.image)
+            if not ok:
+                raise ValueError("Could not encode the stitched image")
             record["stitching_status"] = result.status
             record["height_px"], record["width_px"] = result.image.shape[:2]
+            stored = store_file(key, encoded.tobytes(), required=False)
+        else:
+            stored = False
+
+        if not stored:
+            # The saved PNG: upload it (raises unless S3 accepted it).
+            upload_file(str(path), key)
 
         record["image_url"] = file_url(key)
-        # Raises unless S3 accepted the object.
-        record["s3_uri"] = upload_file(str(path), key)
+        record["s3_uri"] = f"s3://{s3_client.BUCKET_NAME}/{key}"
         record["status"] = "uploaded"
 
     except Exception as exc:  # noqa: BLE001 - reported, never fatal
         logger.exception("Stitched image of %s not uploaded", inspection_id)
         record["error"] = str(exc)
+        if path.is_file():
+            record["image_url"] = file_url(key)
 
     with STATE_LOCK:
         inspection["stitched_image"] = record
 
+    save_record("inspection", inspection)
+
     return record
+
+def save_record(kind: str, record: dict, strict: bool = False) -> bool:
+    """
+    Writes a changed board / inspection / identification to DynamoDB.
+    Call it after the change, outside STATE_LOCK (it takes the lock only
+    to copy the record, not for the network call). A failure is retried
+    later (persistence.flush_dirty); strict=True also answers 503.
+    """
+
+    try:
+        return persistence.save(kind, record, strict=strict)
+    except persistence.PersistenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"The {kind} could not be saved to DynamoDB; try again: {exc}",
+        )
+
+
+def create_record(kind: str, record: dict) -> None:
+    """Stores a new record (never replacing one): 409 if its ID exists,
+    503 if DynamoDB failed. Nothing is cached unless this succeeds."""
+
+    try:
+        persistence.create(kind, record)
+    except AlreadyExists:
+        raise HTTPException(status_code=409, detail=f"{kind.capitalize()} already exists")
+    except persistence.PersistenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"The {kind} could not be saved to DynamoDB; try again: {exc}",
+        )
+
+
+def local_path(storage_key: str) -> Path:
+    """Where the cached copy of a storage key lives; refuses keys that
+    would leave STORAGE_ROOT."""
+
+    parts = Path(storage_key).parts
+
+    if not parts or parts[0] not in STORAGE_PREFIXES or ".." in parts:
+        raise FileNotFoundError(f"Not a storage key: {storage_key}")
+
+    path = (STORAGE_ROOT / storage_key).resolve()
+
+    if STORAGE_ROOT.resolve() not in path.parents:
+        raise FileNotFoundError(f"Not a storage key: {storage_key}")
+
+    return path
+
+
+def store_file(storage_key: str, data: bytes, required: bool = True) -> bool:
+    """
+    Stores a file in S3 (and its local copy). required: a failed upload
+    answers 503, nothing is recorded and the caller may send it again.
+    Otherwise (files the backend makes itself, e.g. annotated images) a
+    failure returns False; the caller keeps the key in its record's
+    pending_files and upload_pending_files sends it later.
+    """
+
+    path = local_path(storage_key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+    try:
+        upload_file(str(path), storage_key)
+        return True
+    except Exception as exc:  # noqa: BLE001 - reported below
+        logger.error("Upload of %s to S3 failed: %s", storage_key, exc)
+        if required:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not store {storage_key} in S3; send it again: {exc}",
+            )
+        return False
+
+
+def cached_file(storage_key: str) -> Path:
+    """The local copy of a stored file, downloaded from S3 if missing.
+    FileNotFoundError when it is in neither."""
+
+    path = local_path(storage_key)
+
+    if path.is_file():
+        return path
+
+    try:
+        s3_client.download_file(storage_key, str(path))
+    except Exception as exc:  # noqa: BLE001 - S3 down or object missing
+        raise FileNotFoundError(f"{storage_key} is not stored: {exc}") from exc
+
+    return path
+
+
+def upload_pending_files(kind: str, record: dict) -> int:
+    """Uploads the record's files whose upload failed earlier (from the
+    local copy); returns how many are still pending."""
+
+    pending = list(record.get("pending_files") or [])
+
+    if not pending:
+        return 0
+
+    remaining = []
+
+    for key in pending:
+        try:
+            upload_file(str(local_path(key)), key)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Upload of %s still failing: %s", key, exc)
+            remaining.append(key)
+
+    with STATE_LOCK:
+        record["pending_files"] = remaining
+
+    save_record(kind, record)
+
+    return len(remaining)
+
 
 def generate_inspection_id() -> str:
     return f"INS-{uuid4().hex[:8].upper()}"
+
+
+# IDs found taken in DynamoDB by records this process could not read.
+TAKEN_BOARD_IDS = set()
 
 
 def generate_board_id() -> str:
@@ -431,7 +575,7 @@ def generate_board_id() -> str:
 
     number = len(boards) + 1
 
-    while f"PCB-{number:04d}" in boards:
+    while f"PCB-{number:04d}" in boards or f"PCB-{number:04d}" in TAKEN_BOARD_IDS:
         number += 1
 
     return f"PCB-{number:04d}"
@@ -446,12 +590,8 @@ def load_stored_image(storage_key: str) -> np.ndarray:
     Loads an image from local storage and returns an OpenCV image.
     """
 
-    image_path = STORAGE_ROOT / storage_key
-
-    if not image_path.exists():
-        raise FileNotFoundError(
-            f"Image not found in storage: {storage_key}"
-        )
+    # From the local cache, or S3 after a restart on a clean machine.
+    image_path = cached_file(storage_key)
 
     image_bytes = np.frombuffer(
         image_path.read_bytes(),
@@ -493,9 +633,24 @@ def load_reference_image(board: dict, region_no: int) -> np.ndarray:
     return normalized_reference
 
 
+def cached_record(kind: str, cache: dict, record_id: str) -> Optional[dict]:
+    """A record from the cache, or from DynamoDB (then cached): another
+    process may have stored it since this one loaded its cache."""
+
+    record = cache.get(record_id)
+
+    if record is None:
+        record = persistence.fetch(kind, record_id)
+        if record is not None:
+            with STATE_LOCK:
+                record = cache.setdefault(record_id, record)
+
+    return record
+
+
 def get_inspection_or_404(inspection_id: str) -> dict:
 
-    inspection = inspections.get(inspection_id)
+    inspection = cached_record("inspection", inspections, inspection_id)
 
     if inspection is None:
         raise HTTPException(
@@ -508,7 +663,7 @@ def get_inspection_or_404(inspection_id: str) -> dict:
 
 def get_board_or_404(board_id: str) -> dict:
 
-    board = boards.get(board_id)
+    board = cached_record("board", boards, board_id)
 
     if board is None:
         raise HTTPException(
@@ -798,26 +953,30 @@ async def read_and_validate_image(file: UploadFile) -> tuple:
 
 
 def save_region_file(
-    folder: Path,
+    folder_key: str,
     region_no: int,
     extension: str,
     contents: bytes
 ) -> str:
-    """Saves region_<n><ext> in folder and returns its file name."""
-
-    folder.mkdir(parents=True, exist_ok=True)
+    """
+    Stores region_<n><ext> under folder_key in S3 (and the local cache)
+    and returns its storage key; 503 if S3 refuses it. A local copy of an
+    earlier upload with another extension is removed (its S3 object is
+    left: S3 data is never deleted, and no record points to it).
+    """
 
     image_name = f"region_{region_no}{extension}"
+    storage_key = f"{folder_key}/{image_name}"
 
-    # Remove an earlier upload of this region with another extension.
-    for old_file in folder.glob(f"region_{region_no}.*"):
-        if old_file.name != image_name:
-            old_file.unlink(missing_ok=True)
+    folder = local_path(storage_key).parent
+    if folder.is_dir():
+        for old_file in folder.glob(f"region_{region_no}.*"):
+            if old_file.name != image_name:
+                old_file.unlink(missing_ok=True)
 
-    with open(folder / image_name, "wb") as image_file:
-        image_file.write(contents)
+    store_file(storage_key, contents)
 
-    return image_name
+    return storage_key
 
 
 
@@ -954,8 +1113,30 @@ def health():
 
     return {
         "status": "healthy",
-        "service": "Inspectra API"
+        "service": "Inspectra API",
+        # Records loaded from DynamoDB at startup, and changes not yet
+        # saved there (retried in the background).
+        "storage": {
+            "records_loaded": STORAGE_STATUS["loaded"],
+            "error": STORAGE_STATUS["error"],
+            "unsaved_changes": persistence.dirty_count(),
+            # Kinds kept in memory only, with why (e.g. identifications
+            # while their DynamoDB table does not exist).
+            "memory_only": persistence.unavailable(),
+            "recovery": STORAGE_STATUS["recovery"],
+        },
     }
+
+
+@app.get(FILES_URL_PREFIX + "/{storage_key:path}")
+def get_stored_file(storage_key: str):
+    """A stored file (image, CSV) by its storage key, from the local
+    cache or S3."""
+
+    try:
+        return FileResponse(cached_file(storage_key))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
 
 
 @app.get("/camera")
@@ -1019,19 +1200,8 @@ def add_board(board_id: Optional[str], board_name: str, width_mm: float,
     its physical size and scan plan: no design is stored without them.
     """
 
-    with STATE_LOCK:
-
-        if board_id is None:
-            board_id = generate_board_id()
-
-        elif board_id in boards:
-
-            raise HTTPException(
-                status_code=409,
-                detail="Board already registered"
-            )
-
-        record = {
+    def new_record(board_id: str) -> dict:
+        return {
             "board_id": board_id,
             "board_name": board_name,
             "width_mm": width_mm,
@@ -1047,12 +1217,48 @@ def add_board(board_id: Optional[str], board_name: str, width_mm: float,
             "description": None,
             "status": "registered",
             "created_at": current_time(),
+            # Files whose S3 upload is still to be retried.
+            "pending_files": [],
             **extra,
         }
 
-        boards[board_id] = record
+    automatic = board_id is None
 
-    return record
+    # The ID is taken only once DynamoDB has stored the record, and never
+    # from an existing one (also one this process has not seen).
+    for _ in range(1000):
+
+        with STATE_LOCK:
+            if automatic:
+                board_id = generate_board_id()
+            elif board_id in boards:
+                raise HTTPException(status_code=409, detail="Board already registered")
+            record = new_record(board_id)
+
+        try:
+            persistence.create("board", record)
+        except AlreadyExists:
+            if not automatic:
+                raise HTTPException(status_code=409, detail="Board already registered")
+            # Taken by a record not in the cache: cache it, try the next.
+            stored = persistence.fetch("board", board_id)
+            with STATE_LOCK:
+                TAKEN_BOARD_IDS.add(board_id)
+                if stored is not None:
+                    boards.setdefault(board_id, stored)
+            continue
+        except persistence.PersistenceError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail=f"The board could not be saved to DynamoDB; try again: {exc}",
+            )
+
+        with STATE_LOCK:
+            boards[board_id] = record
+
+        return record
+
+    raise HTTPException(status_code=503, detail="No free board ID")
 
 
 # ============================================================
@@ -1088,11 +1294,18 @@ def board_response(board: dict) -> dict:
 
 
 @app.get("/boards")
-def get_boards():
+def get_boards(
+    # Optional paging; total is always the number of all boards.
+    limit: Optional[int] = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+):
+
+    every = sorted(list(boards.values()), key=lambda board: board["created_at"])
+    page = every[offset:offset + limit if limit else None]
 
     return {
-        "boards": [board_response(board) for board in list(boards.values())],
-        "total": len(boards)
+        "boards": [board_response(board) for board in page],
+        "total": len(every)
     }
 
 
@@ -1138,6 +1351,8 @@ async def upload_reference(
         # region images, not the whole-board golden image.
         board["profile_source"] = "references"
 
+    save_record("board", board)
+
     return {
         **reference,
         "image_url": file_url(reference["s3_key"]),
@@ -1156,23 +1371,16 @@ def store_reference(board: dict, region_no: int, scan_x_mm: Optional[float],
         uploaded=dict(board["references"])
     )
 
-    image_name = save_region_file(
-        STORAGE_ROOT / "references" / board_id,
-        region_no,
-        extension,
-        contents
+    # Stored in S3 first: only a stored image is recorded.
+    storage_key = save_region_file(
+        f"boards/{board_id}/references", region_no, extension, contents
     )
-
-    local_path = STORAGE_ROOT / "references" / board_id / image_name
 
     reference = {
         "board_id": board_id,
         **geometry,
-        "s3_key": f"references/{board_id}/{image_name}"
+        "s3_key": storage_key
     }
-
-    if STORAGE_MODE == "s3":
-        upload_file(str(local_path), reference["s3_key"])
 
     with STATE_LOCK:
 
@@ -1185,6 +1393,8 @@ def store_reference(board: dict, region_no: int, scan_x_mm: Optional[float],
             board["references"][number]["s3_key"]
             for number in sorted(board["references"])
         ]
+
+    save_record("board", board)
 
     return reference
 
@@ -1385,13 +1595,6 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
     return report
 
 
-def save_png(path: Path, image: np.ndarray) -> None:
-    ok, encoded = cv2.imencode(".png", image)
-    if not ok:
-        raise ValueError(f"Could not encode {path.name}")
-    path.write_bytes(encoded.tobytes())
-
-
 def store_golden_references(board: dict, analysis: GoldenAnalysis, plan: ScanPlan) -> None:
     """Cuts the per-region golden references from the golden board."""
 
@@ -1470,16 +1673,17 @@ async def register_from_golden(
         description=description,
     )
     board_id = board["board_id"]
-    folder = STORAGE_ROOT / "references" / board_id
+    golden_folder = f"boards/{board_id}/golden"
 
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-
-        (folder / f"golden{extension}").write_bytes(contents)
+        store_file(f"{golden_folder}/golden{extension}", contents)
 
         # The straightened board, normalised to the canonical resolution
         # every comparison runs at (a 100 x 50 mm board: 4000 x 2000 px).
-        save_png(folder / "golden_board.png", board_at(analysis, CAMERA.canonical_px_per_mm))
+        ok, encoded = cv2.imencode(".png", board_at(analysis, CAMERA.canonical_px_per_mm))
+        if not ok:
+            raise ValueError("Could not encode golden_board.png")
+        store_file(f"{golden_folder}/golden_board.png", encoded.tobytes())
 
         # One golden reference per camera region, at the image's own
         # detail capped to the camera's (resampled to the canonical
@@ -1491,8 +1695,8 @@ async def register_from_golden(
 
         with STATE_LOCK:
             board["golden"] = {
-                "image_key": f"references/{board_id}/golden{extension}",
-                "board_key": f"references/{board_id}/golden_board.png",
+                "image_key": f"{golden_folder}/golden{extension}",
+                "board_key": f"{golden_folder}/golden_board.png",
                 "analysis": analysis.to_dict(),
                 "features": features,
                 "max_inspectable_mm": report["max_inspectable_mm"],
@@ -1500,12 +1704,21 @@ async def register_from_golden(
             }
             board["_profile"] = profile
 
+        # The completed registration must be stored to count.
+        save_record("board", board, strict=True)
+
     except Exception:
-        # All or nothing: no half-registered design.
+        # All or nothing: no half-registered design. The record this
+        # request created is removed, with the files it stored locally
+        # and in S3. Only this request wrote under this ID (the record
+        # was created with a conditional write), so nothing else is lost.
         with STATE_LOCK:
             boards.pop(board_id, None)
-        for path in folder.glob("*"):
-            path.unlink(missing_ok=True)
+        try:
+            persistence.delete("board", board_id)
+        except RuntimeError:
+            logger.exception("Could not remove the failed registration %s", board_id)
+        remove_board_files(board_id)
         raise
 
     return {
@@ -1522,6 +1735,22 @@ async def register_from_golden(
 # POST /identifications/{id}/run, GET /identifications/{id},
 # POST /identifications/{id}/resolve
 # ============================================================
+
+def remove_board_files(board_id: str) -> None:
+    """Deletes the golden and reference files of a registration that
+    failed, locally and in S3. Best effort: what cannot be deleted is
+    logged; nothing refers to it, and a later design given this ID
+    overwrites it."""
+
+    for folder in (f"boards/{board_id}/golden", f"boards/{board_id}/references"):
+        for path in local_path(folder).glob("*") if local_path(folder).is_dir() else []:
+            path.unlink(missing_ok=True)
+        try:
+            for key in s3_client.list_files(folder + "/"):
+                s3_client.delete_file(key)
+        except Exception as exc:  # noqa: BLE001 - logged, never hides the real error
+            logger.warning("Could not delete S3 files of failed registration %s: %s", board_id, exc)
+
 
 def references_complete(board: dict) -> bool:
     plan = board_plan(board)
@@ -1576,7 +1805,7 @@ def design_profile(board: dict) -> DesignProfile:
 
 def get_identification_or_404(identification_id: str) -> dict:
 
-    identification = identifications.get(identification_id)
+    identification = cached_record("identification", identifications, identification_id)
 
     if identification is None:
         raise HTTPException(status_code=404, detail="Identification not found")
@@ -1711,7 +1940,7 @@ def identification_response(identification: dict) -> dict:
 def save_overview_images(identification: dict, overview) -> None:
     """Stitched overview with the measured outline, and the board cut out."""
 
-    folder = STORAGE_ROOT / "identifications" / identification["identification_id"]
+    folder_key = f"identifications/{identification['identification_id']}"
 
     if overview.stitch is None:
         return
@@ -1725,17 +1954,20 @@ def save_overview_images(identification: dict, overview) -> None:
             (0, 200, 255), 2, cv2.LINE_AA
         )
 
-    if cv2.imwrite(str(folder / "overview.png"), image):
-        identification["overview_key"] = (
-            f"identifications/{identification['identification_id']}/overview.png"
-        )
-
-    if overview.boundary.board_image is not None and cv2.imwrite(
-        str(folder / "board.png"), overview.boundary.board_image
+    for name, picture, field in (
+        ("overview.png", image, "overview_key"),
+        ("board.png", overview.boundary.board_image, "board_key"),
     ):
-        identification["board_key"] = (
-            f"identifications/{identification['identification_id']}/board.png"
-        )
+        if picture is None:
+            continue
+        ok, encoded = cv2.imencode(".png", picture)
+        if not ok:
+            continue
+        key = f"{folder_key}/{name}"
+        # Made by the backend: a failed upload is retried later.
+        if not store_file(key, encoded.tobytes(), required=False):
+            identification.setdefault("pending_files", []).append(key)
+        identification[field] = key
 
 
 @app.post("/identifications", status_code=201)
@@ -1769,7 +2001,10 @@ def create_identification():
         "error": None,
         "created_at": current_time(),
         "completed_at": None,
+        "pending_files": [],
     }
+
+    create_record("identification", identification)
 
     with STATE_LOCK:
         identifications[identification_id] = identification
@@ -1808,19 +2043,21 @@ async def upload_overview_frame(
 
     geometry = validate_overview_frame(identification, frame_no, camera_x_mm, contents)
 
-    folder = STORAGE_ROOT / "identifications" / identification_id
-    folder.mkdir(parents=True, exist_ok=True)
-
-    for old_file in folder.glob(f"frame_{frame_no}.*"):
-        old_file.unlink(missing_ok=True)
-
     image_name = f"frame_{frame_no}{extension}"
-    (folder / image_name).write_bytes(contents)
+    frame_key = f"identifications/{identification_id}/{image_name}"
+
+    folder = local_path(frame_key).parent
+    if folder.is_dir():
+        for old_file in folder.glob(f"frame_{frame_no}.*"):
+            old_file.unlink(missing_ok=True)
+
+    # In S3 before it is recorded (503 otherwise: send it again).
+    store_file(frame_key, contents)
 
     frame = {
         **geometry,
         "position_source": position_source,
-        "s3_key": f"identifications/{identification_id}/{image_name}",
+        "s3_key": frame_key,
         "uploaded_at": current_time(),
     }
 
@@ -1835,6 +2072,8 @@ async def upload_overview_frame(
         identification["frames"][frame_no] = frame
 
         received = len(identification["frames"])
+
+    save_record("identification", identification)
 
     return {
         "identification_id": identification_id,
@@ -1882,6 +2121,8 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
 
         identification["status"] = "processing"
 
+    save_record("identification", identification)
+
     started = time_module.perf_counter()
 
     images = [load_stored_image(frame["s3_key"]) for frame in frames]
@@ -1918,6 +2159,7 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
                 "error": f"Overview sweep {status}: {reason}",
                 "completed_at": current_time(),
             })
+        save_record("identification", identification)
         raise HTTPException(
             status_code=422,
             detail=(
@@ -1993,6 +2235,8 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
             identification["error"] = str(exc)
             identification["completed_at"] = current_time()
 
+    save_record("identification", identification)
+
     return identification_response(identification)
 
 
@@ -2054,6 +2298,8 @@ def resolve_identification(identification_id: str, request: IdentificationResolv
         identification["resolved_board_id"] = request.board_id
         identification["resolved_at"] = current_time()
         identification["matched_board"] = board_response(board)
+
+    save_record("identification", identification, strict=True)
 
     return identification_response(identification)
 
@@ -2170,10 +2416,12 @@ def create_inspection(request: InspectionCreate):
         "completed_at": None,
         "sorted_tray": None,
         "sorted_at": None,
-        # Outcome of the node CSV upload after sorting.
+        # Outcome of the node CSV upload (when the inspection completes).
         "machine_logs": None,
         # Outcome of the stitched input image upload (inspections/{id}/stitched.png).
-        "stitched_image": None
+        "stitched_image": None,
+        # Files whose S3 upload is still to be retried (annotated images).
+        "pending_files": []
     }
 
     with STATE_LOCK:
@@ -2187,9 +2435,22 @@ def create_inspection(request: InspectionCreate):
                     detail="Identification already used by another inspection"
                 )
 
+            # Reserved now; released again if the record is not stored.
             identification["inspection_id"] = inspection_id
 
+    try:
+        create_record("inspection", inspection_data)
+    except HTTPException:
+        if identification is not None:
+            with STATE_LOCK:
+                identification["inspection_id"] = None
+        raise
+
+    with STATE_LOCK:
         inspections[inspection_id] = inspection_data
+
+    if identification is not None:
+        save_record("identification", identification)
 
     record_machine_event(
         inspection_id=inspection_id,
@@ -2279,14 +2540,10 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
         uploaded=dict(inspection["regions"])
     )
 
-    image_name = save_region_file(
-        STORAGE_ROOT / "inspections" / inspection_id,
-        region_no,
-        extension,
-        contents
+    # In S3 before it is recorded (503 otherwise: send it again).
+    storage_key = save_region_file(
+        f"inspections/{inspection_id}/regions", region_no, extension, contents
     )
-
-    storage_key = f"inspections/{inspection_id}/{image_name}"
 
     upload_ms = int((time_module.perf_counter() - upload_start) * 1000)
 
@@ -2314,6 +2571,8 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
         inspection["regions_received"] = len(inspection["regions"])
 
         regions_received = inspection["regions_received"]
+
+    save_record("inspection", inspection)
 
     # Recorded only once the image is stored: a rejected upload is no capture.
     record_machine_event(
@@ -2469,10 +2728,8 @@ def save_annotated_images(
     aligned is saved unannotated, at canonical scale.
     """
 
-    folder = STORAGE_ROOT / "inspections" / inspection_id / "annotated"
-    folder.mkdir(parents=True, exist_ok=True)
-
     keys = []
+    pending = []
 
     for region in region_images:
 
@@ -2495,14 +2752,23 @@ def save_annotated_images(
                 CAMERA.min_px_per_mm
             )
 
-        filename = f"region_{region_no}.png"
+        key = f"inspections/{inspection_id}/annotated/region_{region_no}.png"
 
-        if not cv2.imwrite(str(folder / filename), annotated):
+        ok, encoded = cv2.imencode(".png", annotated)
+        if not ok:
             raise RuntimeError(
                 f"Failed to save annotated image for region {region_no}"
             )
 
-        keys.append(f"inspections/{inspection_id}/annotated/{filename}")
+        # A failed upload does not lose the result: the local copy is
+        # served and the upload retried (pending_files).
+        if not store_file(key, encoded.tobytes(), required=False):
+            pending.append(key)
+
+        keys.append(key)
+
+    with STATE_LOCK:
+        inspections[inspection_id]["pending_files"] = pending
 
     return keys
 
@@ -2727,6 +2993,8 @@ def process_inspection(inspection_id: str):
             inspection["status"] = "error"
             inspection["error"] = str(exc)
 
+        save_record("inspection", inspection)
+
         record_machine_event(
             inspection_id=inspection_id,
             node_id="camera",
@@ -2763,6 +3031,10 @@ def process_inspection(inspection_id: str):
         inspection["error"] = None
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
+
+    # The result goes to DynamoDB first; if that fails it is retried
+    # (persistence.flush_dirty), never dropped.
+    save_record("inspection", inspection)
 
     # After the result is stored: "completed" means the result exists.
     record_machine_event(
@@ -2869,6 +3141,8 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         inspection["status"] = "inspecting"
         inspection["error"] = None
 
+    save_record("inspection", inspection)
+
     record_machine_event(
         inspection_id=inspection_id,
         node_id="conveyor",
@@ -2959,10 +3233,17 @@ async def inspect_from_photo(
     )
 
     identification_id = f"IDN-{uuid4().hex[:12].upper()}"
-    folder = STORAGE_ROOT / "identifications" / identification_id
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / f"photo{extension}").write_bytes(contents)
-    save_png(folder / "board.png", analysis.board_image)
+    folder_key = f"identifications/{identification_id}"
+    ok, board_png = cv2.imencode(".png", analysis.board_image)
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not encode the board image")
+    pending_files = [
+        key for key, data in (
+            (f"{folder_key}/photo{extension}", contents),
+            (f"{folder_key}/board.png", board_png.tobytes()),
+        )
+        if not store_file(key, data, required=False)
+    ]
 
     identification = {
         "identification_id": identification_id,
@@ -2985,7 +3266,10 @@ async def inspect_from_photo(
         "error": None,
         "created_at": current_time(),
         "completed_at": current_time(),
+        "pending_files": pending_files,
     }
+
+    create_record("identification", identification)
 
     with STATE_LOCK:
         identifications[identification_id] = identification
@@ -3147,7 +3431,12 @@ def get_inspections(
     to_date: Optional[str] = Query(
         default=None,
         alias="to"
-    )
+    ),
+
+    # Optional paging of the (newest first) results; total counts all
+    # inspections that match the filters.
+    limit: Optional[int] = Query(default=None, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0)
 
 ):
 
@@ -3190,12 +3479,12 @@ def get_inspections(
             "model_version": item["model_version"],
             "created_at": item["created_at"]
         }
-        for item in results
+        for item in results[offset:offset + limit if limit else None]
     ]
 
     return {
         "inspections": history,
-        "total": len(history)
+        "total": len(results)
     }
 
 
@@ -3244,6 +3533,8 @@ def record_sorted(
 
         sorted_at = inspection["sorted_at"]
         decision = inspection["decision"]
+
+    save_record("inspection", inspection)
 
     record_machine_event(
         inspection_id=inspection_id,
@@ -3364,3 +3655,214 @@ def get_stats():
         "defects_by_region": defects_by_region,
         "average_inspection_time_ms": average_time
     }
+
+
+# ============================================================
+# 19. STARTUP RECOVERY AND BACKGROUND RETRIES
+# ============================================================
+
+INTERRUPTED = (
+    "Interrupted: the backend stopped while this {what} was being processed. "
+    "Nothing was concluded from it."
+)
+
+# How long a failed automatic log upload waits before the next try.
+LOG_RETRY_INTERVAL_S = 300
+MAINTENANCE_INTERVAL_S = 30
+
+_log_attempts: dict[str, float] = {}
+
+
+def recover_state() -> dict:
+    """
+    Rebuilds the record cache from DynamoDB (boards, inspections,
+    identifications; paginated scans) and settles what a crash or
+    restart left unfinished:
+
+    - inspections still "inspecting" become "error" with an explanation
+      and FAILED machine events; they are never declared done. Their
+      region images are in S3, so the operator (or machine) can run them
+      again with POST /inspections/{id}/run; nothing is rerun here.
+    - identifications still "processing" become "failed" the same way.
+    - completed inspections whose machine logs were never uploaded, or
+      failed, and records with files still to upload, are listed; the
+      background maintenance retries them.
+
+    Records already in the cache are kept as they are (they may hold
+    changes not yet saved). Raises RuntimeError if DynamoDB cannot be
+    read.
+    """
+
+    loaded = {kind: persistence.load_all(kind) for kind in ("board", "inspection", "identification")}
+
+    with STATE_LOCK:
+        for kind, cache in (("board", boards), ("inspection", inspections),
+                            ("identification", identifications)):
+            for record_id, record in loaded[kind].items():
+                cache.setdefault(record_id, record)
+
+    interrupted = []
+
+    for inspection in list(inspections.values()):
+
+        if inspection["status"] != "inspecting":
+            continue
+
+        inspection_id = inspection["inspection_id"]
+        error = INTERRUPTED.format(what="inspection") + (
+            f" Its region images are stored; run it again with POST /inspections/{inspection_id}/run."
+        )
+
+        with STATE_LOCK:
+            inspection["status"] = "error"
+            inspection["error"] = error
+
+        save_record("inspection", inspection)
+
+        for node_id, operation in (("camera", "inspection_processing_completed"),
+                                   ("conveyor", "conveyor_stopped")):
+            record_machine_event(
+                inspection_id=inspection_id, node_id=node_id, operation=operation,
+                status="FAILED", details={"error": error, "reason": "backend_restart"},
+            )
+
+        interrupted.append(inspection_id)
+
+    interrupted_identifications = []
+
+    for identification in list(identifications.values()):
+
+        if identification["status"] != "processing":
+            continue
+
+        with STATE_LOCK:
+            identification["status"] = "failed"
+            identification["error"] = INTERRUPTED.format(what="identification") + " Sweep the board again."
+            identification["completed_at"] = current_time()
+
+        save_record("identification", identification)
+        interrupted_identifications.append(identification["identification_id"])
+
+    summary = {
+        "boards": len(boards),
+        "inspections": len(inspections),
+        "identifications": len(identifications),
+        "interrupted_inspections": interrupted,
+        "interrupted_identifications": interrupted_identifications,
+        "memory_only": persistence.unavailable(),
+        "pending_machine_logs": pending_machine_logs(),
+        "records_with_pending_files": [
+            record.get("inspection_id") or record.get("identification_id") or record.get("board_id")
+            for record in records_with_pending_files()
+        ],
+        "recovered_at": current_time(),
+    }
+
+    STORAGE_STATUS.update({"loaded": True, "error": None, "recovery": summary})
+
+    logger.info("Recovered from DynamoDB: %s", summary)
+
+    return summary
+
+
+def pending_machine_logs() -> list:
+    """Completed inspections whose four CSVs are not (all) in S3."""
+
+    return sorted(
+        inspection["inspection_id"]
+        for inspection in list(inspections.values())
+        if inspection["status"] == "done"
+        and (inspection.get("machine_logs") is None
+             or inspection["machine_logs"]["status"] == "failed")
+    )
+
+
+def records_with_pending_files() -> list:
+    return [
+        record
+        for cache in (boards, inspections, identifications)
+        for record in list(cache.values())
+        if record.get("pending_files")
+    ]
+
+
+def retry_pending_work(force: bool = False) -> dict:
+    """
+    One round of retries: unsaved record changes, file uploads and
+    machine-log uploads (each inspection at most every
+    LOG_RETRY_INTERVAL_S unless force). Safe to repeat: uploads overwrite
+    the same S3 keys and records are written newest-version-wins.
+    """
+
+    unsaved = persistence.flush_dirty()
+
+    files = 0
+    for record in records_with_pending_files():
+        kind = (
+            "inspection" if "inspection_id" in record and "plan" in record and "regions" in record
+            else "identification" if "identification_id" in record
+            else "board"
+        )
+        files += upload_pending_files(kind, record)
+
+    retried = []
+    now = time_module.monotonic()
+
+    for inspection_id in pending_machine_logs():
+        if not force and now - _log_attempts.get(inspection_id, -1e9) < LOG_RETRY_INTERVAL_S:
+            continue
+        _log_attempts[inspection_id] = now
+        upload_machine_logs(inspections[inspection_id])
+        retried.append(inspection_id)
+
+    return {"unsaved_records": unsaved, "pending_files": files, "machine_logs_retried": retried}
+
+
+def maintenance_loop(stop: threading.Event) -> None:
+    """Loads the records if startup could not, then retries pending work."""
+
+    while not stop.wait(MAINTENANCE_INTERVAL_S):
+        try:
+            if not STORAGE_STATUS["loaded"]:
+                recover_state()
+            retry_pending_work()
+        except Exception as exc:  # noqa: BLE001 - keep retrying
+            STORAGE_STATUS["error"] = str(exc)
+            logger.warning("Background storage maintenance failed: %s", exc)
+
+
+_maintenance_stop = threading.Event()
+
+
+def on_startup() -> None:
+    """Recovery when the server starts (uvicorn; not in plain TestClient use)."""
+
+    try:
+        recover_state()
+    except Exception as exc:  # noqa: BLE001 - the API still starts
+        STORAGE_STATUS.update({"loaded": False, "error": str(exc)})
+        logger.error("Could not load records from DynamoDB (retrying): %s", exc)
+
+    # Previously pending uploads are retried at once, in the background.
+    def first_round():
+        try:
+            retry_pending_work(force=True)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Retry of pending work failed: %s", exc)
+
+    threading.Thread(target=first_round, name="inspectra-recovery", daemon=True).start()
+    threading.Thread(
+        target=maintenance_loop, args=(_maintenance_stop,),
+        name="inspectra-maintenance", daemon=True,
+    ).start()
+
+
+def on_shutdown() -> None:
+    _maintenance_stop.set()
+    remaining = persistence.flush_dirty()
+    if remaining:
+        logger.error("%d record change(s) could not be saved to DynamoDB before shutdown", remaining)
+
+
+app.router.on_startup.append(on_startup)
+app.router.on_shutdown.append(on_shutdown)

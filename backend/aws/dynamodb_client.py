@@ -1,8 +1,8 @@
 
 """
-DynamoDB helpers for Inspectra. main.py keeps boards and inspections in
-memory; it uses this module only for machine-node events
-(InspectraMachineEvents, via services/machine_event_recorder.py).
+DynamoDB helpers for Inspectra. DynamoDB is the source of truth for
+boards, inspections and identifications (services/persistence.py) and
+for machine-node events (services/machine_event_recorder.py).
 
 Names come from the environment so they can match the tables actually
 created (check the index name against the AWS console):
@@ -14,6 +14,11 @@ created (check the index name against the AWS console):
                                      default board_id-created_at-index
     INSPECTRA_MACHINE_EVENTS_TABLE   default InspectraMachineEvents
                                      (key: inspection_id + event_key)
+    INSPECTRA_IDENTIFICATIONS_TABLE  default InspectraIdentifications
+                                     (key: identification_id). Optional:
+                                     while it does not exist (or the
+                                     variable is set empty) identifications
+                                     are kept in memory only.
 """
 
 import math
@@ -40,6 +45,29 @@ MACHINE_EVENTS_TABLE = os.environ.get(
     "INSPECTRA_MACHINE_EVENTS_TABLE",
     "InspectraMachineEvents"
 )
+IDENTIFICATIONS_TABLE = os.environ.get(
+    "INSPECTRA_IDENTIFICATIONS_TABLE",
+    "InspectraIdentifications"
+)
+
+
+class AlreadyExists(Exception):
+    """A conditional put found an item with the same key."""
+
+
+class TableMissing(RuntimeError):
+    """The table does not exist (ResourceNotFoundException)."""
+
+
+def _failure(action: str, table_name: str, error) -> RuntimeError:
+    """The error to raise for a failed call: TableMissing for a table
+    that does not exist, RuntimeError otherwise."""
+
+    if isinstance(error, ClientError) and (
+        error.response.get("Error", {}).get("Code") == "ResourceNotFoundException"
+    ):
+        return TableMissing(f"DynamoDB table {table_name} does not exist: {error}")
+    return RuntimeError(f"DynamoDB {action} {table_name} failed: {error}")
 
 
 @lru_cache(maxsize=1)
@@ -118,6 +146,82 @@ def get_item(table_name: str, key: dict):
         raise RuntimeError(
             f"DynamoDB retrieval failed: {error}"
         ) from error
+
+
+def put_record(table_name: str, item: dict, key_name: str,
+               only_if_new: bool = False, newer_than_stored: bool = False) -> None:
+    """
+    Writes a whole record (already converted with to_dynamodb).
+    only_if_new: fails with AlreadyExists instead of replacing an item
+    with the same key. newer_than_stored: fails with AlreadyExists when
+    the stored item's record_version is not older than the item's (a
+    delayed retry never overwrites a later change). Other failures raise
+    RuntimeError.
+    """
+
+    request = {"Item": item}
+
+    if only_if_new:
+        request["ConditionExpression"] = f"attribute_not_exists({key_name})"
+    elif newer_than_stored:
+        request["ConditionExpression"] = (
+            f"attribute_not_exists({key_name}) OR "
+            "attribute_not_exists(record_version) OR record_version < :version"
+        )
+        request["ExpressionAttributeValues"] = {":version": item["record_version"]}
+
+    try:
+        table(table_name).put_item(**request)
+
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise AlreadyExists(item.get(key_name)) from error
+        raise _failure("save to", table_name, error) from error
+
+    except BotoCoreError as error:
+        raise _failure("save to", table_name, error) from error
+
+
+def scan_all(table_name: str) -> list:
+    """Every item of a table, all pages, Decimals converted back."""
+
+    request = {}
+    items = []
+
+    try:
+        while True:
+            response = table(table_name).scan(**request)
+            items.extend(response.get("Items", []))
+
+            if "LastEvaluatedKey" not in response:
+                return convert_decimals(items)
+
+            request["ExclusiveStartKey"] = response["LastEvaluatedKey"]
+
+    except (ClientError, BotoCoreError) as error:
+        raise _failure("scan of", table_name, error) from error
+
+
+def get_record(table_name: str, key: dict):
+    """One item by key, or None (RuntimeError when DynamoDB fails)."""
+
+    try:
+        item = table(table_name).get_item(Key=key).get("Item")
+        return convert_decimals(item) if item is not None else None
+
+    except (ClientError, BotoCoreError) as error:
+        raise _failure("read from", table_name, error) from error
+
+
+def delete_record(table_name: str, key: dict) -> None:
+    """Deletes one item by key: only used to undo a record this backend
+    created in the same, failed, request."""
+
+    try:
+        table(table_name).delete_item(Key=key)
+
+    except (ClientError, BotoCoreError) as error:
+        raise _failure("delete from", table_name, error) from error
 
 
 def save_board(board):
