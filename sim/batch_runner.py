@@ -12,10 +12,8 @@ design a board is. It sweeps, identifies and only then inspects (see
 InspectionRunner.inspect_board). The source design stays in the results
 as ground truth for scoring the identification.
 
-Decision metrics depend on the AI. While the backend uses its mock AI
-(model "stub-..."), set mock.decision: PASS in config/machine.yaml so
-decisions come from OpenCV alone; the CV metrics below are valid either
-way, since they only use the OpenCV differences.
+Decision metrics include the backend model and OpenCV. The CV metrics
+use only the OpenCV differences.
 """
 
 import argparse
@@ -132,9 +130,8 @@ def calculate_metrics(rows, elapsed, dataset):
     if mock_ai:
         limitations.insert(
             0,
-            "Backend used the mock AI: decision metrics reflect "
-            "mock.decision in machine.yaml (PASS = OpenCV decides "
-            "alone, null = random). The cv_* metrics are unaffected."
+            "The connected backend returned simulated AI results. "
+            "The cv_* metrics use the OpenCV differences."
         )
 
     return {

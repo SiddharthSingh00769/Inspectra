@@ -19,7 +19,6 @@ import base64
 import logging
 import math
 import os
-import random
 import struct
 import sys
 import threading
@@ -73,6 +72,7 @@ from inspection.overview_scanner import (  # noqa: E402
     build_overview,
     plan_overview,
 )
+from inspection.onnx_detector import detect_region, load_detector  # noqa: E402
 from inspection.inspection import inspect_regions  # noqa: E402
 from inspection.preprocess import apply_transform, resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
@@ -161,9 +161,6 @@ X_REPEATABILITY_MM = float(
     CONFIG.get("camera", {}).get("x_repeatability_mm", 0.1)
 )
 
-MOCK_SEED = CONFIG.get("mock", {}).get("seed")
-
-MOCK_DECISION = CONFIG.get("mock", {}).get("decision")
 
 # Canonical defect class names. All modules must use these.
 DEFECT_CLASSES = (
@@ -2245,13 +2242,8 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
 
 
 # ============================================================
-# 13. TEMPORARY MOCK INSPECTION LOGIC
+# 13. INSPECTION LOGIC
 # ============================================================
-
-# Separate RNG so a configured seed gives reproducible results.
-mock_rng = random.Random(MOCK_SEED)
-
-
 
 def cv_inspect(region_images: list[dict], board: dict) -> dict:
     """
@@ -2419,43 +2411,14 @@ def save_annotated_images(
     return keys
 
 
-def mock_ai_inspect(region_images: list) -> dict:
-    """
-    TEMPORARY MOCK. Replace with M2 YOLO inference.
-    Must return {"defects": [...], "model_version": str}, bbox in
-    pixels of the uploaded region image.
-    """
-
-    # mock.decision in machine.yaml forces an outcome; null means random
-    # (reproducible when mock.seed is set).
-    outcome = MOCK_DECISION or mock_rng.choice(["PASS", "FAIL", "REVIEW"])
-
+def ai_inspect(region_images: list[dict]) -> dict:
+    model_path = PROJECT_ROOT / "models" / "best.onnx"
+    session = load_detector(model_path)
     defects = []
-
-    if outcome == "FAIL":
-
-        defects.append({
-            "class": "open",
-            "bbox": [120, 240, 180, 300],
-            "confidence": 0.92,
-            "source": "AI",
-            "region_no": region_images[0]["region_no"]
-        })
-
-    elif outcome == "REVIEW":
-
-        defects.append({
-            "class": "short",
-            "bbox": [300, 420, 360, 480],
-            "confidence": 0.45,
-            "source": "AI",
-            "region_no": region_images[-1]["region_no"]
-        })
-
-    return {
-        "defects": defects,
-        "model_version": "stub-v1"
-    }
+    for region in region_images:
+        image = load_stored_image(region["s3_key"])
+        defects.extend(detect_region(session, image, region["region_no"]))
+    return {"defects": defects, "model_version": model_path.name}
 
 
 def unexplained_cv_candidates(cv_candidates: list, ai_defects: list) -> list:
@@ -2599,7 +2562,7 @@ def process_inspection(inspection_id: str):
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
         ai_start = time_module.perf_counter()
-        ai_result = mock_ai_inspect(region_images)
+        ai_result = ai_inspect(region_images)
         ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
 
         # Validate and locate AI-classified defects.

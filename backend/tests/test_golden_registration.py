@@ -25,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from synthetic import stub_ai
 from inspection.scan_plan import camera_targets, plan_scan
 from inspection.tests.overview_world import FixtureWorld
 from sim.design_generator import generate_design, similar_design
@@ -43,7 +44,7 @@ def reset_state(monkeypatch):
     main.boards.clear()
     main.inspections.clear()
     main.identifications.clear()
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    stub_ai(monkeypatch, main, "PASS")
     yield
 
 
