@@ -14,6 +14,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from main import ai_inspect as run_onnx_inspection
+from synthetic import stub_ai
 import synthetic
 from inspection.scan_plan import (
     CameraConfig,
@@ -56,7 +58,7 @@ BOARD_REGIONS = 5
 def reset_state(monkeypatch):
     main.boards.clear()
     main.inspections.clear()
-    monkeypatch.setattr(main, "MOCK_DECISION", "FAIL")
+    stub_ai(monkeypatch, main, "FAIL")
     yield
 
 
@@ -410,7 +412,7 @@ def test_full_flow(client):
 
 
 def test_clean_board_passes_despite_overshoot(client, monkeypatch):
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    stub_ai(monkeypatch, main, "PASS")
     detail = run_and_get(client, ready_inspection(client, overshoot_mm=2))
     assert detail["status"] == "done", detail["error"]
     assert detail["cv_candidates"] == []
@@ -421,7 +423,7 @@ def test_clean_board_passes_despite_overshoot(client, monkeypatch):
 def test_cv_difference_sends_board_to_review(client, monkeypatch, overshoot_mm):
     # The AI finds nothing, but the board differs from its reference in
     # the strip shared by regions 3 and 4: never PASS silently.
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    stub_ai(monkeypatch, main, "PASS")
     world = synthetic.add_defect(synthetic.make_board(53, 27), 30, 12, size_mm=1)
 
     detail = run_and_get(client, ready_inspection(client, world, overshoot_mm))
@@ -438,7 +440,7 @@ def test_cv_difference_sends_board_to_review(client, monkeypatch, overshoot_mm):
 
 
 def test_unalignable_region_sends_board_to_review(client, monkeypatch):
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    stub_ai(monkeypatch, main, "PASS")
     blank = synthetic.camera_frame(synthetic.make_board(53, 27), 0, 27) * 0 + 90
 
     detail = run_and_get(client, ready_inspection(client, replace={3: blank}))
@@ -490,14 +492,24 @@ def test_decision_thresholds_from_config(monkeypatch):
     assert main.decide([short], [], [])[0] == "FAIL"
 
 
-def test_mock_decision_is_random_when_not_configured(monkeypatch):
-    monkeypatch.setattr(main, "MOCK_DECISION", None)
-    monkeypatch.setattr(main, "mock_rng", __import__("random").Random(1))
-    regions = [{"region_no": 1}, {"region_no": 2}]
-    counts = {
-        len(main.mock_ai_inspect(regions)["defects"]) for _ in range(30)
-    }
-    assert counts == {0, 1}  # some PASS, some FAIL/REVIEW
+def test_bundled_onnx_detects_defects_in_region_coordinates(monkeypatch):
+    image_path = (
+        main.PROJECT_ROOT / "datasets" / "PCB_Type_1"
+        / "defective" / "multiple_defects_02.png"
+    )
+    image = main.cv2.imread(str(image_path))
+    monkeypatch.setattr(main, "load_stored_image", lambda key: image)
+    result = run_onnx_inspection([{"s3_key": "sample.png", "region_no": 2}])
+
+    assert result["model_version"] == "best.onnx"
+    assert result["defects"]
+    height, width = image.shape[:2]
+    for raw_defect in result["defects"]:
+        defect = main.Defect.model_validate(raw_defect)
+        x1, y1, x2, y2 = defect.bbox
+        assert 0 <= x1 < x2 <= width
+        assert 0 <= y1 < y2 <= height
+        assert defect.region_no == 2
 
 
 def test_failed_run_can_be_retried(client, monkeypatch):
@@ -506,16 +518,17 @@ def test_failed_run_can_be_retried(client, monkeypatch):
     def broken(region_images):
         raise RuntimeError("model crashed")
 
-    monkeypatch.setattr(main, "mock_ai_inspect", broken)
+    monkeypatch.setattr(main, "ai_inspect", broken)
     client.post(f"/inspections/{inspection_id}/run")
     detail = client.get(f"/inspections/{inspection_id}").json()
     assert detail["status"] == "error"
     assert detail["error"] == "model crashed"
 
-    monkeypatch.undo()
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    monkeypatch.setattr(main, "ai_inspect", run_onnx_inspection)
     assert client.post(f"/inspections/{inspection_id}/run").status_code == 202
-    assert client.get(f"/inspections/{inspection_id}").json()["status"] == "done"
+    detail = client.get(f"/inspections/{inspection_id}").json()
+    assert detail["status"] == "done", detail["error"]
+    assert detail["model_version"] == "best.onnx"
 
 
 def test_history_date_filters(client):

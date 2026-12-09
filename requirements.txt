@@ -14,6 +14,7 @@ opentelemetry-api==1.45.0
 # reference builder. The backend imports these to run the CV step.
 opencv-python==5.1.0.95
 numpy==2.4.6
+onnxruntime==1.32.0
 
 # AWS storage helpers (backend/aws/), not yet wired into main.py.
 boto3==1.44.19

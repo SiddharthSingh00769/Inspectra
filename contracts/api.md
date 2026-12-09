@@ -605,7 +605,7 @@ The simulator uploads one image per planned region for each PCB inspection. Uplo
 2. Retrieve the corresponding golden-reference images.
 3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). A camera frame may cover more than its reference (the field of view is taller than the board); only the part the reference covers is compared. If a region cannot be aligned, the run still completes and the board goes to `REVIEW` with a reason.
 4. Run OpenCV comparison on each region (`inspection/inspection.py`, M3): the difference from the reference above `max(Otsu, 30 grey levels)` gives `cv_candidates`.
-5. Run YOLO model inference on each region (M2), tiling the normalised region into 640 px tiles.
+5. Run the bundled YOLO11 ONNX model on each uploaded region. Resize the color capture with aspect ratio preserved, pad to 640 by 640, convert BGR to RGB, and scale pixels to [0, 1]. Keep detections above 0.25 confidence, apply class-aware non-maximum suppression at 0.45 IoU, and map boxes back to uploaded-region pixels.
 6. Convert every detection to board mm (`bbox_mm`) and merge duplicates from overlapping regions. CV boxes are located from the region's planned position (`planned_x_mm`), since alignment has removed the overshoot; AI boxes from `scan_x_mm`. The stitched board image (`inspection/stitch.py`) can be used for a whole-board view.
 7. Decide (placeholder until M2's final rule):
    - any AI defect with `confidence >= decision.fail_confidence` -> `FAIL`;
@@ -613,7 +613,7 @@ The simulator uploads one image per planned region for each PCB inspection. Uplo
    - otherwise `PASS`.
 8. Save the inspection result and one annotated image per region (`inspections/{id}/annotated/region_<n>.png`: CV candidates in yellow, AI defects in red, drawn on the aligned region at `processing.px_per_mm`).
 
-Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `machine.yaml` forces its outcome, `null` picks one at random). Steps 3, 4, 6 and 8 are implemented.
+The model runs on CPU via ONNX Runtime and reports `model_version: "best.onnx"`.
 
 **Errors:** `400` if not all of the board's planned region images have been uploaded, or if the board is missing the golden reference for any planned region (checked before the run starts). `409` if the inspection is already `inspecting` or `done`. An inspection in `error` status can be run again.
 

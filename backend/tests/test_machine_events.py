@@ -22,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from synthetic import stub_ai
 import test_api  # noqa: F401 - sets INSPECTRA_STORAGE_DIR before use
 from test_api import BOARD_REGIONS, ready_inspection
 from fake_aws import FakeS3Client
@@ -46,7 +47,7 @@ TIMESTAMP = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
 def reset_state(monkeypatch):
     main.boards.clear()
     main.inspections.clear()
-    monkeypatch.setattr(main, "MOCK_DECISION", "FAIL")
+    stub_ai(monkeypatch, main, "FAIL")
     yield
 
 
@@ -348,7 +349,7 @@ def test_e_sorting_stays_optional_and_refreshes_the_logs(client, events_table, s
     assert len(s3_client.list_files(f"inspections/{inspection_id}/")) == 4
 
 
-def test_e_several_inspections_each_get_their_own_logs(client, events_table, s3):
+def test_e_several_inspections_each_get_their_own_logs(client, events_table, s3, monkeypatch):
     test_api.register_board(client)
     test_api.upload_references(client)
 
@@ -359,7 +360,7 @@ def test_e_several_inspections_each_get_their_own_logs(client, events_table, s3)
         ids.append(inspection_id)
 
     # A PASS board as well: its tray event names the PASS tray.
-    main.MOCK_DECISION = "PASS"
+    stub_ai(monkeypatch, main, "PASS")
     inspection_id, detail = run_inspection(client)
     assert detail["decision"] == "PASS" and detail["machine_logs"]["status"] == "uploaded"
     assert '"tray": "PASS"' in s3_rows(s3, inspection_id, "tray")[0]["details"]

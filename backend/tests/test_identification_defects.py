@@ -24,6 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import main
+from synthetic import stub_ai
 import inspection.board_identifier as board_identifier
 from inspection.tests.overview_world import FixtureWorld
 from sim.design_generator import BODY, MASK, SILVER, TRACE, generate_design
@@ -43,7 +44,7 @@ def reset_state(monkeypatch):
     main.inspections.clear()
     main.identifications.clear()
     # The AI stub stays out of the way: OpenCV decides PASS / REVIEW.
-    monkeypatch.setattr(main, "MOCK_DECISION", "PASS")
+    stub_ai(monkeypatch, main, "PASS")
     yield
 
 

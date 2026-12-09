@@ -181,13 +181,3 @@ decision:
   class_fail_confidence: {}
   # Suggest both thresholds from labelled detections:
   #   python -m inspection.evaluate --calibrate
-
-mock:
-  # Stub inspection settings (used until M2/M3 are integrated).
-  # seed: integer for reproducible random results, or null.
-  seed: null
-  # decision: force PASS / FAIL / REVIEW, or null for random.
-  # PASS lets OpenCV decide alone (a difference from the golden board
-  # sends it to REVIEW), so simulator batch metrics mean something.
-  # null gives random decisions, for dashboard demos only.
-  decision: PASS

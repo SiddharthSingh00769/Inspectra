@@ -93,3 +93,22 @@ def encode(image, extension=".png"):
     ok, data = cv2.imencode(extension, image)
     assert ok
     return data.tobytes()
+
+
+def fake_ai_result(regions, decision):
+    defects = []
+    if decision == "FAIL":
+        defects.append({
+            "class": "open",
+            "bbox": [120, 240, 180, 300],
+            "confidence": 0.92,
+            "source": "AI",
+            "region_no": regions[0]["region_no"],
+        })
+    return {"defects": defects, "model_version": "test-detector"}
+
+
+def stub_ai(monkeypatch, backend, decision):
+    monkeypatch.setattr(
+        backend, "ai_inspect", lambda regions: fake_ai_result(regions, decision),
+    )
