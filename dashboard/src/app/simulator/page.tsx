@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -24,8 +24,6 @@ import {
   type SimLayout,
   type SimSnapshot,
 } from "@/lib/simulator";
-import { getInspections } from "@/lib/api";
-import { usePhotoPlayback, type PlaybackJob } from "@/lib/photo-playback";
 
 const FactoryScene = dynamic(
   () => import("@/components/simulator/FactoryScene").then((m) => m.FactoryScene),
@@ -58,7 +56,6 @@ const STAGE_LABELS: Record<SimBoard["state"], string> = {
 
 /** Where a board is in the line, including the identification stage. */
 function stageLabel(board: SimBoard): string {
-  if (board.note) return board.note;
   if (board.held) return "Held: not identified";
   if (board.inspecting) return "Inspecting…";
   if (board.state === "SCANNING" && board.camera?.stage === "overview") {
@@ -148,14 +145,12 @@ function NotRunning({ simUrl }: { simUrl: string }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>No simulator running: showing photo inspections</CardTitle>
+        <CardTitle>The simulator is not running</CardTitle>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
         <p className="text-muted-foreground">
-          Each photo inspected on the Inspect page plays here automatically:
-          its board, its design&apos;s scan regions and the backend&apos;s real
-          decision. To run the full simulated line instead, start the simulator
-          in 3D mode; this page switches to it automatically ({simUrl}).
+          Start the backend, then run the simulator in 3D mode from the project
+          folder. This page connects to it automatically at {simUrl}.
         </p>
         <pre className="overflow-x-auto rounded-md bg-muted p-3 font-mono text-xs">
           .\.venv\Scripts\python -m sim visual --view 3d --boards 6
@@ -182,110 +177,8 @@ export default function SimulatorPage() {
 }
 
 function SimulatorContent() {
-  const params = useSearchParams();
-  const simUrl = simulatorUrl(params.get("sim"));
-  const live = useSimulatorFeed(simUrl);
-  // Give the simulator a moment to answer before falling back.
-  const [waited, setWaited] = useState(false);
-  useEffect(() => {
-    const timer = setTimeout(() => setWaited(true), 1500);
-    return () => clearTimeout(timer);
-  }, []);
-
-  if (live.connected || live.snapshot) {
-    return <SimulatorFeedView feed={live} simUrl={simUrl} source="simulator" />;
-  }
-  if (!waited) {
-    return <p className="text-sm text-muted-foreground">Connecting…</p>;
-  }
-  return <PhotoPlaybackContent simUrl={simUrl} inspectionId={params.get("inspection")} />;
-}
-
-/**
- * Without a simulator: plays ?inspection=<id>, else the latest
- * inspection, then every inspection created while the page is open.
- */
-function PhotoPlaybackContent({ simUrl, inspectionId }: { simUrl: string; inspectionId: string | null }) {
-  const [jobs, setJobs] = useState<PlaybackJob[]>(
-    inspectionId ? [{ kind: "replay", key: inspectionId, inspectionId }] : []
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    const openedAt = Date.now();
-    let first = true;
-
-    async function poll() {
-      try {
-        const history = await getInspections();
-        if (cancelled) return;
-        const list = [...history.inspections].sort((a, b) => a.created_at.localeCompare(b.created_at));
-        const fresh = list.filter((item) => Date.parse(item.created_at) >= openedAt - 2000);
-        const latest = list[list.length - 1];
-        const picked = first && !inspectionId && fresh.length === 0 && latest ? [latest] : fresh;
-        first = false;
-        if (picked.length === 0) return;
-        setJobs((current) => {
-          const known = new Set(current.map((job) => job.key));
-          const added = picked
-            .filter((item) => !known.has(item.inspection_id))
-            .map((item): PlaybackJob => ({
-              kind: "replay",
-              key: item.inspection_id,
-              inspectionId: item.inspection_id,
-            }));
-          return added.length ? [...current, ...added] : current;
-        });
-      } catch {
-        // Backend not reachable: try again.
-      }
-    }
-
-    poll();
-    const timer = setInterval(poll, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [inspectionId]);
-
-  const playback = usePhotoPlayback(jobs);
-
-  if (jobs.length === 0 || !playback.snapshot) return <NotRunning simUrl={simUrl} />;
-  return (
-    <>
-      <p className="text-sm text-muted-foreground">
-        Replay: no simulator is running, so inspections that already ran are
-        shown again on the line, step by step (sweep, identification, golden
-        references, region scan, decision). Photos inspected on the Inspect
-        page go through these steps live there. The belt and camera motion is a
-        visualisation, not a hardware run.
-      </p>
-      <SimulatorFeedView
-        feed={playback}
-        simUrl={simUrl}
-        source="photo"
-        previewUrl={playback.previewUrl}
-        onAction={(action) => playback.control(action)}
-      />
-    </>
-  );
-}
-
-function SimulatorFeedView({
-  feed,
-  simUrl,
-  source,
-  previewUrl,
-  onAction,
-}: {
-  feed: ReturnType<typeof useSimulatorFeed>;
-  simUrl: string;
-  source: "simulator" | "photo";
-  previewUrl?: string | null;
-  onAction?: (action: "start" | "pause") => void;
-}) {
-  const { snapshot, liveRef, connected } = feed;
+  const simUrl = simulatorUrl(useSearchParams().get("sim"));
+  const { snapshot, liveRef, connected } = useSimulatorFeed(simUrl);
   const [preset, setPreset] = useState<ScenePreset>("overview");
   const [presetNonce, setPresetNonce] = useState(0);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -301,9 +194,7 @@ function SimulatorFeedView({
   async function toggleRun(current: SimSnapshot) {
     setActionError(null);
     try {
-      const action = current.paused ? "start" : "pause";
-      if (onAction) onAction(action);
-      else await sendSimulatorAction(action, simUrl);
+      await sendSimulatorAction(current.paused ? "start" : "pause", simUrl);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : "Simulator did not respond");
     }
@@ -336,8 +227,6 @@ function SimulatorFeedView({
           showLabels={showLabels}
           onToggleLabels={() => setShowLabels((value) => !value)}
           simUrl={simUrl}
-          source={source}
-          previewUrl={previewUrl ?? (snapshot.capture_count > 0 ? `${simUrl}/preview.png?c=${snapshot.capture_count}` : null)}
         />
       )}
     </>
@@ -357,12 +246,8 @@ function SimulatorView({
   showLabels,
   onToggleLabels,
   simUrl,
-  source,
-  previewUrl,
 }: {
   simUrl: string;
-  source: "simulator" | "photo";
-  previewUrl: string | null;
   snapshot: SimSnapshot;
   layout: SimLayout;
   liveRef: ReturnType<typeof useSimulatorFeed>["liveRef"];
@@ -416,7 +301,7 @@ function SimulatorView({
           <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-2">
               <StatusPill tone={connected ? "online" : "offline"}>
-                {source === "photo" ? "Replay" : connected ? "Live" : "Disconnected"}
+                {connected ? "Live" : "Disconnected"}
               </StatusPill>
               <Badge variant="outline">
                 Belt {snapshot.belt_running && !snapshot.paused ? "moving" : "stopped"}
@@ -501,13 +386,12 @@ function SimulatorView({
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="flex justify-center rounded-xl border border-foreground/7 bg-muted/70 p-2">
-                {previewUrl ? (
-                  // Latest frame: the simulator's (a changing query string
-                  // fetches the new one after each capture) or the region
-                  // image cut from the photo.
+                {snapshot.capture_count > 0 ? (
+                  // Latest frame from the simulator; a changing query string
+                  // fetches the new one after each capture.
                   // eslint-disable-next-line @next/next/no-img-element
                   <img
-                    src={previewUrl}
+                    src={`${simUrl}/preview.png?c=${snapshot.capture_count}`}
                     alt="Latest camera frame"
                     className="h-44 w-auto rounded"
                   />

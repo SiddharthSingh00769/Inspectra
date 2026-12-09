@@ -998,24 +998,7 @@ Inspects a board from one photo, the way the machine would. The board is found i
 | `file` | yes | JPG, PNG or WEBP, up to 15 MB; the whole board on a plain background |
 | `width_mm`, `height_mm` | no | The board's size: then checked in mm against the design's registration, otherwise only its proportions are. Never changes the registration |
 | `board_id` | no | The operator's choice when identification is not a `MATCH`; refused if the photo's proportions (or size) do not fit it |
-| `inspect` | no | Default `true`. `false`: identify only, as the machine's overview sweep does; no inspection is started (`inspection_id: null`, `board_id` the chosen design). The photo is kept until its inspection runs. See 3.13a |
 
 Response: the identification (as 3.12, with `source: "photo"` and `photo_url`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`.
 
 **Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.
-
-## 3.13a Inspect a Photo Step by Step (machine flow)
-
-The same inspection as 3.13, made in the machine's order (the dashboard's 3D line on the Inspect page does this, one call per step as the line reaches it):
-
-1. `POST /inspections/from-photo` with `inspect=false`: identification only.
-2. `GET /boards/{board_id}`: the identified design's golden references and scan plan.
-3. `POST /inspections` with `{"identification_id": ...}` (3.2): the inspection, status `receiving`.
-4. For each region of the scan plan, as the camera reaches it: `POST /inspections/{inspection_id}/photo-regions/{region_no}` (no body) → `200`. The region is cut from the photo at the design's scan plan and stored as an upload (3.3); the camera node logs `image_captured` with `image_source: "photo"`.
-
-   Response: `inspection_id`, `region_no`, `scan_x_mm`, `s3_key`, `image_url`, `status: "uploaded"`, `regions_received`, `total_regions`, `warnings` (the photo's detail at the design's size).
-
-   **Errors:** `404` unknown inspection, or `region_no` not in the scan plan; `409` the inspection was not created from a photo identified with `inspect=false`, has already run, or no longer accepts images; `422` the photo has too little detail for the design.
-5. `POST /inspections/{inspection_id}/run` (3.4). The photo is released.
-
-The photo stands in for the camera: identification and regions come from it, not from frames taken on a belt.

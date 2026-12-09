@@ -67,8 +67,6 @@ export interface Timings {
 export interface InspectionDetail {
   inspection_id: string;
   board_id: string;
-  /** The identification it was started from (photo or overview sweep). */
-  identification_id?: string | null;
   status: InspectionStatus;
   regions_received: number;
   total_regions: number;
@@ -187,27 +185,5 @@ export interface PhotoInspectionResponse {
   /** null: no design was chosen, nothing is inspected. */
   inspection_id: string | null;
   board_id?: string | null;
-  warnings: string[];
-  /** Where the overview sweep may move (identification's camera plan). */
-  overview_plan?: OverviewPlan;
-  /** The design chosen (MATCH or the operator's), with its size and scan plan. */
-  matched_board?: { board_id: string; width_mm: number; height_mm: number } | null;
-}
-
-/** The overview sweep's camera limits, mm. */
-export interface OverviewPlan {
-  start_x_mm: number;
-  step_mm: number;
-  fov_width_mm: number;
-  fov_height_mm: number;
-}
-
-/** POST /inspections/{id}/photo-regions/{region_no} */
-export interface PhotoRegionResponse {
-  inspection_id: string;
-  region_no: number;
-  image_url: string;
-  regions_received: number;
-  total_regions: number;
   warnings: string[];
 }

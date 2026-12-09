@@ -91,8 +91,6 @@ export interface SimBoard {
   identification: SimIdentification | null;
   image_url: string;
   camera: SimCamera | null;
-  /** What the station is doing, in words (photo line only). */
-  note?: string;
 }
 
 export interface SimSorted {
