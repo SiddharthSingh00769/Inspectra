@@ -14,6 +14,9 @@ export interface LiveStatus {
   status: InspectionStatus | null;
   regions_received: number;
   total_regions: number;
+  received_regions: number[];
+  sorted_tray: "PASS" | "FAIL" | null;
+  error: string | null;
   /** Decision of the most recent completed inspection. */
   last_decision: Decision | null;
 }

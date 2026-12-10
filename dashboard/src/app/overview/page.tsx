@@ -26,13 +26,11 @@ import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import {
   EmptyState,
   ErrorState,
-  Loading,
   PageHeader,
   formatLabel,
 } from "@/components/dashboard/QueryState";
 import { InspectionTable } from "@/components/inspections/InspectionTable";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   ChartContainer,
   ChartTooltip,
@@ -68,13 +66,13 @@ export default function OverviewPage() {
         description="Inspection performance, machine activity and the latest boards at a glance."
       />
 
+      {((stats.isError && stats.data) || (inspections.isError && inspections.data)) && (
+        <p role="status" className="text-sm text-decision-review">Could not refresh all data. Showing the last successful update; retrying automatically.</p>
+      )}
+
       {stats.isLoading ? (
-        <div className="grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-5">
-          {Array.from({ length: 5 }, (_, i) => (
-            <Skeleton key={i} className="h-36 rounded-2xl" />
-          ))}
-        </div>
-      ) : stats.isError ? (
+        <p role="status" className="text-sm text-muted-foreground">Loading overview…</p>
+      ) : stats.isError && !stats.data ? (
         <ErrorState error={stats.error} onRetry={() => stats.refetch()} />
       ) : stats.data ? (
         <KpiRow stats={stats.data} trend={trend} />
@@ -98,7 +96,7 @@ export default function OverviewPage() {
                 }}
               />
             ) : stats.isLoading ? (
-              <Skeleton className="mx-auto size-44 rounded-full" />
+              <p role="status" className="text-sm text-muted-foreground">Loading yield…</p>
             ) : (
               <EmptyState title="No inspections yet" description="Run the simulator to see the yield." />
             )}
@@ -114,7 +112,9 @@ export default function OverviewPage() {
           </CardHeader>
           <CardContent>
             {inspections.isLoading ? (
-              <Skeleton className="h-[240px]" />
+              <p role="status" className="text-sm text-muted-foreground">Loading throughput…</p>
+            ) : inspections.isError && !inspections.data ? (
+              <ErrorState error={inspections.error} onRetry={() => inspections.refetch()} />
             ) : hourly.length === 0 ? (
               <EmptyState title="Nothing to chart yet" description="Throughput appears after the first completed inspection." />
             ) : (
@@ -167,8 +167,8 @@ export default function OverviewPage() {
           </CardHeader>
           <CardContent>
             {inspections.isLoading ? (
-              <Loading label="Loading inspections..." rows={5} />
-            ) : inspections.isError ? (
+              <p role="status" className="text-sm text-muted-foreground">Loading inspections…</p>
+            ) : inspections.isError && !inspections.data ? (
               <ErrorState error={inspections.error} onRetry={() => inspections.refetch()} />
             ) : (
               <InspectionTable inspections={inspections.data?.inspections.slice(0, 6) ?? []} />
@@ -183,7 +183,7 @@ export default function OverviewPage() {
               <CardTitle className="text-base">Top defect classes</CardTitle>
             </CardHeader>
             <CardContent>
-              {stats.data ? <TopDefects stats={stats.data} /> : <Loading rows={4} />}
+              {stats.data ? <TopDefects stats={stats.data} /> : <p className="text-sm text-muted-foreground">{stats.isError ? "Defect data unavailable." : "Loading defects…"}</p>}
             </CardContent>
           </Card>
         </div>
@@ -259,19 +259,19 @@ function MachineCard() {
     <Card className="relative">
       <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-60" />
       <CardHeader className="relative flex flex-row items-center justify-between">
-        <CardTitle className="text-base">Machine</CardTitle>
+        <CardTitle className="text-base">Inspection activity</CardTitle>
         {data && (
           <StatusPill tone={data.machine_status === "OFFLINE" ? "offline" : busy ? "busy" : "online"}>
-            {data.machine_status === "OFFLINE" ? "Offline" : busy ? "Working" : "Ready"}
+            {data.machine_status === "OFFLINE" ? "Backend offline" : busy ? "In progress" : "Backend online"}
           </StatusPill>
         )}
       </CardHeader>
       <CardContent className="relative space-y-4">
         {isLoading || !data ? (
-          <Skeleton className="h-20" />
+          <p role="status" className="text-sm text-muted-foreground">Loading machine status…</p>
         ) : (
           <>
-            <PipelineSteps status={data.status} sorted={data.status === "done"} compact />
+            <PipelineSteps status={data.status} sorted={Boolean(data.sorted_tray)} compact />
             <div className="flex items-center justify-between gap-2 rounded-xl border border-foreground/7 bg-muted/50 px-3 py-2.5 text-xs">
               <div className="min-w-0">
                 <p className="text-muted-foreground">Latest board</p>

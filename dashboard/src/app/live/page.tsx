@@ -22,11 +22,11 @@ import type { InspectionStatus } from "@/types/inspection";
 const STAGE_TEXT: Record<InspectionStatus, { label: string; description: string }> = {
   receiving: {
     label: "Scanning regions",
-    description: "The camera is moving along the board and sending each region.",
+    description: "Waiting for region images to arrive from the inspection system.",
   },
   inspecting: {
     label: "Processing",
-    description: "OpenCV and the AI model are comparing the images with the golden board.",
+    description: "The received images are being compared with the golden reference.",
   },
   done: {
     label: "Completed",
@@ -107,10 +107,10 @@ export default function LivePage() {
       <PageHeader
         icon={Activity}
         title="Live Monitoring"
-        description="The board on the machine right now. Refreshes every 2 seconds."
+        description="Latest inspection activity, refreshed every 3 seconds."
         actions={
           <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
-            {busy ? "Inspection running" : "Waiting for a board"}
+            {data?.machine_status === "OFFLINE" ? "Backend offline" : busy ? "Inspection running" : data?.status === "error" ? "Needs attention" : "No active inspection"}
           </StatusPill>
         }
       />
@@ -121,10 +121,11 @@ export default function LivePage() {
             <Skeleton key={i} className="h-28 rounded-2xl" />
           ))}
         </div>
-      ) : isError ? (
+      ) : isError && !data ? (
         <ErrorState error={error} onRetry={() => refetch()} />
       ) : data ? (
         <>
+          {isError && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
           <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
             <Metric label="Latest PCB" icon={Cpu}>
               <p className="truncate font-mono text-xl font-semibold">{data.board_id ?? "—"}</p>
@@ -154,7 +155,7 @@ export default function LivePage() {
               )}
             </Metric>
 
-            <Metric label="Machine" icon={Radio}>
+            <Metric label="Backend connection" icon={Radio}>
               <MachineStatus status={data.machine_status} compact />
             </Metric>
           </div>
@@ -164,6 +165,7 @@ export default function LivePage() {
             <CardHeader className="relative flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0">
                 <CardTitle className="text-base">Inspection pipeline</CardTitle>
+                <p className="mt-1 text-xs text-muted-foreground">Progress reported by the backend; physical machine activity may happen between updates.</p>
                 {data.inspection_id && (
                   <p className="mt-1 font-mono text-xs break-all text-muted-foreground">
                     {data.inspection_id}
@@ -194,7 +196,7 @@ export default function LivePage() {
                 />
               ) : (
                 <>
-                  <PipelineSteps status={data.status} sorted={data.status === "done"} />
+                  <PipelineSteps status={data.status} sorted={Boolean(data.sorted_tray)} />
 
                   <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                     <ProgressRing value={Math.min(data.regions_received, data.total_regions)} total={data.total_regions} />
@@ -203,7 +205,7 @@ export default function LivePage() {
                         <>
                           <p className="text-sm font-semibold">{STAGE_TEXT[data.status].label}</p>
                           <p className="mt-1 text-sm text-muted-foreground">
-                            {STAGE_TEXT[data.status].description}
+                            {data.status === "error" && data.error ? data.error : data.status === "done" ? (data.sorted_tray ? `Sorting recorded: ${data.sorted_tray} tray.` : "Decision ready. Sorting has not been recorded.") : STAGE_TEXT[data.status].description}
                           </p>
                         </>
                       )}
@@ -213,6 +215,7 @@ export default function LivePage() {
                   <RegionGrid
                     status={data.status}
                     received={data.regions_received}
+                    receivedRegions={data.received_regions}
                     total={data.total_regions}
                   />
                 </>
@@ -228,10 +231,12 @@ export default function LivePage() {
 function RegionGrid({
   status,
   received,
+  receivedRegions,
   total,
 }: {
   status: InspectionStatus | null;
   received: number;
+  receivedRegions: number[];
   total: number;
 }) {
   if (total <= 0) {
@@ -242,17 +247,14 @@ function RegionGrid({
     );
   }
 
-  const done = Math.min(total, Math.max(0, received));
-
   return (
     <div>
       <p className="mb-3 text-xs font-medium tracking-wide text-muted-foreground uppercase">
-        Camera regions · left to right
+        Region images · {received} of {total} received
       </p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 sm:gap-3 lg:grid-cols-4 xl:grid-cols-6">
         {Array.from({ length: total }, (_, index) => index + 1).map((region) => {
-          const isReceived = region <= done;
-          const isScanning = status === "receiving" && region === done + 1;
+          const isReceived = receivedRegions.includes(region);
 
           return (
             <div
@@ -260,28 +262,19 @@ function RegionGrid({
               className={cn(
                 "relative min-w-0 overflow-hidden rounded-xl border p-3 transition-all duration-500 sm:p-4",
                 isReceived && "border-decision-pass/30 bg-decision-pass/10",
-                isScanning && "border-primary/50 bg-primary/10 shadow-[0_0_24px_-6px] shadow-primary/60",
-                !isReceived && !isScanning && "border-foreground/7 bg-foreground/2 text-muted-foreground"
+                !isReceived && "border-foreground/7 bg-foreground/2 text-muted-foreground"
               )}
             >
-              {isScanning && (
-                <span
-                  aria-hidden="true"
-                  className="animate-scan-sweep absolute inset-y-0 w-1/3 bg-gradient-to-r from-transparent via-primary/25 to-transparent"
-                />
-              )}
               <div className="relative flex items-center gap-2">
                 {isReceived ? (
                   <Check className="size-4 shrink-0 text-decision-pass" aria-hidden="true" />
-                ) : isScanning ? (
-                  <Activity className="size-4 shrink-0 animate-pulse text-primary" aria-hidden="true" />
                 ) : (
                   <span className="size-4 shrink-0 rounded-full border border-foreground/20" aria-hidden="true" />
                 )}
                 <p className="truncate text-sm font-semibold">Region {region}</p>
               </div>
               <p className="relative mt-2 pl-6 text-xs text-muted-foreground">
-                {isReceived ? "Received" : isScanning ? "Scanning…" : "Pending"}
+                {isReceived ? "Received" : status === "error" ? "Not received" : "Pending"}
               </p>
             </div>
           );

@@ -5,7 +5,7 @@ import { ClipboardList, Search, X } from "lucide-react";
 
 import { useDashboardStats, useInspections } from "@/hooks/use-inspection";
 import { InspectionTable } from "@/components/inspections/InspectionTable";
-import { ErrorState, Loading, PageHeader } from "@/components/dashboard/QueryState";
+import { ErrorState, PageHeader } from "@/components/dashboard/QueryState";
 import { SegmentedControl, type Segment } from "@/components/dashboard/SegmentedControl";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -51,6 +51,8 @@ export default function ResultsPage() {
         description="Every inspected board. Filter by decision, search by ID, click a row for details."
       />
 
+      {isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh results. Showing the last successful update; retrying automatically.</p>}
+
       <Card>
         <CardContent className="space-y-4">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -84,8 +86,8 @@ export default function ResultsPage() {
           </div>
 
           {isLoading ? (
-            <Loading label="Loading results..." rows={6} />
-          ) : isError ? (
+            <p role="status" className="text-sm text-muted-foreground">Loading results…</p>
+          ) : isError && !data ? (
             <ErrorState error={error} onRetry={() => refetch()} />
           ) : (
             <>

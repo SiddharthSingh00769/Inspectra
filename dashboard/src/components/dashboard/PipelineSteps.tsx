@@ -1,4 +1,4 @@
-import { Camera, Check, Cpu, Radar, Split, type LucideIcon } from "lucide-react";
+import { Camera, Check, Cpu, Split, type LucideIcon } from "lucide-react";
 import { cn } from "cn";
 
 import type { InspectionStatus } from "@/types/inspection";
@@ -10,21 +10,20 @@ interface Step {
 }
 
 const STEPS: Step[] = [
-  { label: "Detect", hint: "IR sensor sees the PCB", icon: Radar },
-  { label: "Scan", hint: "Camera captures each region", icon: Camera },
-  { label: "Inspect", hint: "OpenCV + AI compare to golden", icon: Cpu },
-  { label: "Sort", hint: "Servo sends it to a tray", icon: Split },
+  { label: "Receive", hint: "Region images arrive", icon: Camera },
+  { label: "Inspect", hint: "Compare with the reference", icon: Cpu },
+  { label: "Sort", hint: "Tray recorded after inspection", icon: Split },
 ];
 
 /** Index of the step in progress for an inspection status (4 = all done). */
 function activeIndex(status: InspectionStatus | null, sorted: boolean): number {
   switch (status) {
     case "receiving":
-      return 1;
+      return 0;
     case "inspecting":
-      return 2;
+      return 1;
     case "done":
-      return sorted ? 4 : 3;
+      return sorted ? 3 : 2;
     default:
       return -1;
   }
@@ -47,7 +46,7 @@ export function PipelineSteps({
   const failed = status === "error";
 
   return (
-    <ol className="grid grid-cols-4 gap-2">
+    <ol className="grid grid-cols-3 gap-2" aria-label="Inspection progress">
       {STEPS.map((step, index) => {
         const done = index < current;
         const active = index === current && !failed;
@@ -72,11 +71,11 @@ export function PipelineSteps({
                 done && "bg-decision-pass/15 text-decision-pass ring-decision-pass/30",
                 active && "bg-primary/20 text-primary shadow-[0_0_24px_-4px] shadow-primary/60 ring-primary/50",
                 !done && !active && "bg-foreground/4 text-muted-foreground ring-foreground/10",
-                failed && index === Math.max(current, 1) && "bg-decision-fail/15 text-decision-fail ring-decision-fail/40"
               )}
             >
               <Icon className={cn("size-4.5", active && "animate-pulse")} />
             </span>
+            {!compact && <span className="mt-1 text-[11px] text-muted-foreground">{done ? "Complete" : active ? (index === 2 ? "Awaiting confirmation" : "In progress") : failed ? "Unavailable" : "Pending"}</span>}
             <span
               className={cn(
                 "mt-2 text-xs font-medium",

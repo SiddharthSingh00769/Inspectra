@@ -21,6 +21,7 @@ import type { InspectionFilters } from "@/types/inspection";
  * Inspect Photos and PCB Registration do not poll on this schedule.
  */
 export const REFRESH_INTERVAL_MS = 3_000;
+const liveRefresh = { staleTime: 0, refetchInterval: REFRESH_INTERVAL_MS, refetchIntervalInBackground: true };
 
 export function useHealth() {
   return useQuery({
@@ -34,7 +35,7 @@ export function useDashboardStats() {
   return useQuery({
     queryKey: ["stats"],
     queryFn: getDashboardStats,
-    refetchInterval: REFRESH_INTERVAL_MS,
+    ...liveRefresh,
   });
 }
 
@@ -42,7 +43,7 @@ export function useInspections(filters: InspectionFilters = {}) {
   return useQuery({
     queryKey: ["inspections", filters],
     queryFn: () => getInspections(filters),
-    refetchInterval: REFRESH_INTERVAL_MS,
+    ...liveRefresh,
   });
 }
 
@@ -57,6 +58,8 @@ export function useInspection(id: string, { refreshAlways = false } = {}) {
     queryKey: ["inspection", id],
     queryFn: () => getInspectionById(id),
     enabled: Boolean(id),
+    staleTime: refreshAlways ? 0 : undefined,
+    refetchIntervalInBackground: refreshAlways,
     refetchInterval: (query) => {
       if (refreshAlways) return REFRESH_INTERVAL_MS;
       const data = query.state.data;
@@ -79,7 +82,7 @@ export function useLiveStatus() {
   return useQuery({
     queryKey: ["live-status"],
     queryFn: getLiveStatus,
-    refetchInterval: REFRESH_INTERVAL_MS,
+    ...liveRefresh,
   });
 }
 

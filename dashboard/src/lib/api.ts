@@ -333,6 +333,9 @@ export async function getLiveStatus(): Promise<LiveStatus> {
     status: null,
     regions_received: 0,
     total_regions: 0,
+    received_regions: [],
+    sorted_tray: null,
+    error: null,
     last_decision: null,
   };
 
@@ -342,7 +345,8 @@ export async function getLiveStatus(): Promise<LiveStatus> {
 
   if (inspections.length === 0) return empty;
 
-  const latest = await getInspectionById(inspections[0].inspection_id);
+  const selected = inspections.find((item) => item.status === "receiving" || item.status === "inspecting") ?? inspections[0];
+  const latest = await getInspectionById(selected.inspection_id);
 
   const lastDone = inspections.find((item) => item.status === "done");
 
@@ -353,6 +357,9 @@ export async function getLiveStatus(): Promise<LiveStatus> {
     status: latest.status,
     regions_received: latest.regions_received,
     total_regions: latest.total_regions,
+    received_regions: latest.regions.map((region) => region.region_no),
+    sorted_tray: latest.sorted_tray,
+    error: latest.error,
     last_decision: lastDone?.decision ?? null,
   };
 }

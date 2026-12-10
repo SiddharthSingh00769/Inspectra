@@ -22,7 +22,6 @@ import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
   EmptyState,
   ErrorState,
-  Loading,
   formatDate,
 } from "@/components/dashboard/QueryState";
 import { DefectTable } from "@/components/inspections/DefectTable";
@@ -131,9 +130,9 @@ export default function InspectionDetailPage() {
     { refreshAlways: true }
   );
 
-  if (isLoading) return <Loading label="Loading inspection details..." rows={6} />;
+  if (isLoading) return <p role="status" className="text-sm text-muted-foreground">Loading inspection details…</p>;
 
-  if (isError && error instanceof ApiError && error.status === 404) {
+  if (!data && isError && error instanceof ApiError && error.status === 404) {
     return (
       <div className="space-y-4">
         <BackLink />
@@ -142,7 +141,7 @@ export default function InspectionDetailPage() {
     );
   }
 
-  if (isError || !data) {
+  if (!data) {
     return (
       <div className="space-y-4">
         <ErrorState error={error} onRetry={() => refetch()} />
@@ -156,6 +155,8 @@ export default function InspectionDetailPage() {
   return (
     <div className="space-y-6">
       <BackLink />
+
+      {isError && <p role="status" className="text-sm text-decision-review">Could not refresh this inspection. Showing the last successful update; retrying automatically.</p>}
 
       <Card className="relative">
         <div
