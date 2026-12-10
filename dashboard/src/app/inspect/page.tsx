@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ExternalLink,
@@ -13,7 +13,19 @@ import {
   XCircle,
 } from "lucide-react";
 
-import { inspectFromPhoto } from "@/lib/api";
+import {
+  addPhotos,
+  clearIfSettled,
+  clearPhotos,
+  inspectAll,
+  isStored,
+  markFinished,
+  removePhoto,
+  retryPhoto,
+  updatePhoto,
+  usePhotoQueue,
+  type Photo,
+} from "@/lib/photo-queue";
 import { useBoards, useInspection } from "@/hooks/use-inspection";
 import {
   ACCEPTED_EXTENSIONS,
@@ -24,20 +36,6 @@ import { PageHeader } from "@/components/dashboard/QueryState";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Board } from "@/types/board";
-import type { PhotoInspectionResponse } from "@/types/inspection";
-
-type PhotoState = "queued" | "uploading" | "inspecting" | "not_identified" | "error";
-
-interface Photo {
-  key: string;
-  file: File;
-  url: string;
-  state: PhotoState;
-  /** Design to inspect it as; "" = identify automatically. */
-  boardId: string;
-  response?: PhotoInspectionResponse;
-  error?: string;
-}
 
 const selectClass =
   "h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
@@ -78,29 +76,22 @@ function DesignSelect({
  * registered designs, cut into that design's camera regions and compared
  * with its golden references (POST /inspections/from-photo), one photo at
  * a time. A photo that is not recognised can be sent again as a chosen
- * design.
+ * design. The photos are kept in lib/photo-queue, so switching tabs does
+ * not lose them while any is still being inspected.
  */
 export default function InspectPage() {
   const boards = useBoards();
   const ready = (boards.data?.boards ?? []).filter((board) => board.references_complete);
 
-  const [photos, setPhotos] = useState<Photo[]>([]);
+  const { photos, running } = usePhotoQueue();
   const [defaultBoard, setDefaultBoard] = useState("");
   const [rejected, setRejected] = useState<string[]>([]);
-  const [running, setRunning] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [inputKey, setInputKey] = useState(0);
 
-  // Preview URLs are released when a photo is removed or the page closes.
-  const urls = useRef(new Set<string>());
-  useEffect(() => {
-    const live = urls.current;
-    return () => live.forEach((url) => URL.revokeObjectURL(url));
-  }, []);
-
-  function update(key: string, change: Partial<Photo>) {
-    setPhotos((list) => list.map((photo) => (photo.key === key ? { ...photo, ...change } : photo)));
-  }
+  // Leaving the page keeps the photos while any is still being
+  // inspected; once all have finished, they are cleared.
+  useEffect(() => () => clearIfSettled(), []);
 
   function addFiles(files: FileList | File[]) {
     const added: Photo[] = [];
@@ -112,7 +103,6 @@ export default function InspectPage() {
         continue;
       }
       const url = URL.createObjectURL(file);
-      urls.current.add(url);
       added.push({
         key: `${file.name}:${file.size}:${file.lastModified}:${Math.random().toString(36).slice(2)}`,
         file,
@@ -122,50 +112,8 @@ export default function InspectPage() {
       });
     }
     setRejected(problems);
-    setPhotos((list) => [...list, ...added]);
+    addPhotos(added);
     setInputKey((k) => k + 1);
-  }
-
-  function remove(key: string) {
-    setPhotos((list) => {
-      const photo = list.find((item) => item.key === key);
-      if (photo) {
-        URL.revokeObjectURL(photo.url);
-        urls.current.delete(photo.url);
-      }
-      return list.filter((item) => item.key !== key);
-    });
-  }
-
-  async function inspectOne(photo: Photo) {
-    update(photo.key, { state: "uploading", error: undefined, response: undefined });
-    try {
-      const response = await inspectFromPhoto(photo.file, photo.boardId || undefined);
-      update(photo.key, {
-        response,
-        state: response.inspection_id ? "inspecting" : "not_identified",
-      });
-    } catch (error) {
-      update(photo.key, {
-        state: "error",
-        error: error instanceof Error ? error.message : "Upload failed.",
-      });
-    }
-  }
-
-  async function inspectAll() {
-    setRunning(true);
-    // One at a time: each photo is a full identification and inspection.
-    for (const photo of photos.filter((item) => item.state === "queued")) {
-      await inspectOne(photo);
-    }
-    setRunning(false);
-  }
-
-  async function retry(photo: Photo) {
-    setRunning(true);
-    await inspectOne(photo);
-    setRunning(false);
   }
 
   const queued = photos.filter((photo) => photo.state === "queued").length;
@@ -229,23 +177,33 @@ export default function InspectPage() {
 
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-2 text-sm">
-              <span className="text-muted-foreground">New photos:</span>
+              <span className="text-muted-foreground">PCB type:</span>
               <DesignSelect
-                label="Design for new photos"
+                label="PCB type for the photos"
                 boards={ready}
                 value={defaultBoard}
                 onChange={setDefaultBoard}
+                disabled={running}
               />
             </div>
             <div className="flex gap-2">
               <Button
                 variant="outline"
                 disabled={running || photos.length === 0}
-                onClick={() => photos.forEach((photo) => remove(photo.key))}
+                onClick={clearPhotos}
               >
                 Clear all
               </Button>
-              <Button disabled={running || queued === 0} onClick={inspectAll}>
+              <Button
+                disabled={running || queued === 0}
+                onClick={() => {
+                  // Every waiting photo is inspected as the selected PCB type.
+                  photos
+                    .filter((photo) => photo.state === "queued")
+                    .forEach((photo) => updatePhoto(photo.key, { boardId: defaultBoard }));
+                  inspectAll();
+                }}
+              >
                 {running ? (
                   <>
                     <Loader2 className="size-4 animate-spin" /> Inspecting...
@@ -275,11 +233,12 @@ export default function InspectPage() {
             <PhotoRow
               key={photo.key}
               photo={photo}
-              boards={ready}
               running={running}
-              onBoard={(boardId) => update(photo.key, { boardId })}
-              onRetry={() => retry(photo)}
-              onRemove={() => remove(photo.key)}
+              onRetry={() => {
+                updatePhoto(photo.key, { boardId: defaultBoard });
+                retryPhoto(photo.key);
+              }}
+              onRemove={() => removePhoto(photo.key)}
             />
           ))}
         </div>
@@ -290,16 +249,12 @@ export default function InspectPage() {
 
 function PhotoRow({
   photo,
-  boards,
   running,
-  onBoard,
   onRetry,
   onRemove,
 }: {
   photo: Photo;
-  boards: Board[];
   running: boolean;
-  onBoard: (boardId: string) => void;
   onRetry: () => void;
   onRemove: () => void;
 }) {
@@ -339,32 +294,42 @@ function PhotoRow({
 
           {busy && (
             <p className="flex items-center gap-2 text-xs text-muted-foreground">
-              <Loader2 className="size-3.5 animate-spin" /> Finding and identifying the board...
+              <Loader2 className="size-3.5 animate-spin" />{" "}
+              {photo.boardId ? "Finding the board..." : "Finding and identifying the board..."}
             </p>
           )}
 
           {response && (
             <p className="text-xs text-muted-foreground">
-              {response.result.result === "MATCH" ? "Identified as " : "Identification: "}
+              {response.result.result === "MATCH"
+                ? "Identified as "
+                : response.result.result === "SKIPPED"
+                  ? "PCB type selected: "
+                  : "Identification: "}
               <span className="font-medium text-foreground">
-                {response.result.result === "MATCH"
+                {response.result.result === "MATCH" || response.result.result === "SKIPPED"
                   ? response.result.board_id
                   : response.board_id
                     ? `${response.result.result}, inspected as ${response.board_id}`
                     : response.result.result}
               </span>
               {response.result.result === "MATCH" &&
+                response.result.confidence != null &&
                 ` (confidence ${response.result.confidence.toFixed(2)})`}
+              {response.result.result === "SKIPPED" && " (identification skipped)"}
             </p>
           )}
 
           {photo.state === "inspecting" && response?.inspection_id && (
-            <InspectionLine id={response.inspection_id} />
+            <InspectionLine id={response.inspection_id} photoKey={photo.key} />
           )}
 
           {photo.state === "not_identified" && response && (
             <div className="space-y-1 text-xs text-decision-review">
-              <p>Not inspected: the photo was not recognised as a registered design.</p>
+              <p>
+                Not inspected: the photo was not recognised as a registered design.
+                Select its PCB type above and press Inspect again.
+              </p>
               {response.result.reasons.map((reason) => (
                 <p key={reason} className="text-muted-foreground">
                   {reason}
@@ -393,13 +358,6 @@ function PhotoRow({
 
           {canResend && (
             <div className="flex flex-wrap items-center gap-2">
-              <DesignSelect
-                label={`Design for ${photo.file.name}`}
-                boards={boards}
-                value={photo.boardId}
-                onChange={onBoard}
-                disabled={running}
-              />
               {photo.state !== "queued" && (
                 <Button variant="outline" size="sm" disabled={running} onClick={onRetry}>
                   <RotateCcw className="size-3.5" /> Inspect again
@@ -414,8 +372,14 @@ function PhotoRow({
 }
 
 /** The inspection's progress and decision, polled until it is done. */
-function InspectionLine({ id }: { id: string }) {
+function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
   const { data, isError, error } = useInspection(id);
+  const stored = data ? isStored(data) : false;
+
+  // Tells the queue this photo is finished, so leaving the page may clear it.
+  useEffect(() => {
+    if (stored) markFinished(photoKey);
+  }, [stored, photoKey]);
 
   if (isError) {
     return (
@@ -432,6 +396,14 @@ function InspectionLine({ id }: { id: string }) {
         <span className="text-muted-foreground">{data.review_reasons[0]}</span>
       )}
       {data?.status === "error" && <span className="text-decision-fail">{data.error}</span>}
+      {data?.status === "done" && !stored && (
+        <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+          <Loader2 className="size-3 animate-spin" /> Saving to cloud...
+        </span>
+      )}
+      {data?.status === "done" && stored && (
+        <span className="text-muted-foreground">Saved to cloud</span>
+      )}
       <Link href={`/results/${id}`} className="inline-flex items-center gap-1 text-primary hover:underline">
         {id} <ExternalLink className="size-3" />
       </Link>

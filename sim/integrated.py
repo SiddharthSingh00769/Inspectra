@@ -4,8 +4,6 @@ Visual simulation of the inspection line, against the real backend.
     python -m sim visual --boards 5
     python -m sim visual --api http://<ec2-host>:8000
     python -m sim visual --headless       (no window; for checks)
-    python -m sim visual --view 3d        (3D view in the dashboard:
-                                           Simulator 3D page)
 
 Each board arrives unidentified (default; --no-identify gives the
 machine the design, as before). At the scan station the camera sweeps
@@ -38,7 +36,6 @@ import argparse
 import json
 import os
 import random
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,7 +63,6 @@ from sim.config import (
     BOARD_SPACING_MM,
     MAX_BOARDS_ON_BELT,
     MAX_POSITION_ERROR_MM,
-    FOV_HEIGHT_MM,
 )
 from sim.scanner import ScanController
 from sim.servo import ServoController
@@ -183,7 +179,7 @@ class SimBoard:
 
 class IntegratedSimulator:
 
-    def __init__(self, boards, runner, seed=None, surfaces=True, hub=None,
+    def __init__(self, boards, runner, seed=None, surfaces=True,
                  identify=False, run_info=None):
 
         self.boards = boards
@@ -196,9 +192,6 @@ class IntegratedSimulator:
         self.held_count = 0
         self.rng = random.Random(seed)
         self.make_surfaces = surfaces
-
-        # StateHub for the 3D view (sim/state_server.py), or None.
-        self.hub = hub
 
         # Inspections of consecutive boards may overlap.
         self.executor = ThreadPoolExecutor(max_workers=2)
@@ -238,8 +231,6 @@ class IntegratedSimulator:
         self.review_count = 0
         self.completed = 0
 
-        # Sorted boards, oldest first (for the 3D trays).
-        self.sorted_history = []
         self.capture_count = 0
 
         self.run_record = {
@@ -442,9 +433,6 @@ class IntegratedSimulator:
                 "belt_boards": len(self.on_belt),
             },
         )
-
-        if self.hub is not None:
-            self.hub.add_board(meta["sample_id"], meta["image_path"])
 
         self.max_on_belt = max(self.max_on_belt, len(self.on_belt))
 
@@ -1010,18 +998,6 @@ class IntegratedSimulator:
 
         self.last_tray = f"{board.meta['sample_id']}: {board.tray}"
 
-        self.sorted_history.append({
-            "sample_id": board.meta["sample_id"],
-            "tray": board.tray,
-            "decision": board.decision,
-            "held": board.held,
-            "identified_as": self.identified_as(board),
-            "inspection_id": None if board.held else board.inspection_id,
-            "image_url": f"/boards/{board.meta['sample_id']}.png",
-            "width_mm": board.width_mm,
-            "height_mm": board.meta["height_mm"]
-        })
-
         self.completed += 1
 
         self.on_belt.remove(board)
@@ -1113,9 +1089,6 @@ class IntegratedSimulator:
                         scanning.scanner.latest_image
                     )
 
-                if self.hub is not None:
-                    self.hub.set_preview(scanning.scanner.latest_image)
-
             if scanner.state == "SCAN_COMPLETE":
                 self.end_scan(scanning)
 
@@ -1188,7 +1161,7 @@ class IntegratedSimulator:
                 self.finish(board)
 
     # ======================================
-    # SNAPSHOT FOR THE 3D VIEW
+    # IDENTIFICATION SUMMARY (for the 2D view)
     # ======================================
 
     @staticmethod
@@ -1226,105 +1199,6 @@ class IntegratedSimulator:
             "height_mm": boundary.get("height_mm"),
             "reasons": result.get("reasons") or [],
             "identification_id": identification.get("identification_id"),
-        }
-
-    def snapshot(self):
-        """Everything the 3D view draws, in belt millimetres."""
-
-        boards = []
-
-        for board in self.on_belt:
-
-            item = {
-                "sample_id": board.meta["sample_id"],
-                "board_id": board.meta["board_id"],
-                "x_mm": round(board.x_mm, 3),
-                "width_mm": board.width_mm,
-                "height_mm": board.meta["height_mm"],
-                "state": board.state,
-                "decision": board.decision,
-                "tray": board.tray,
-                "inspecting": board.future is not None
-                and board.state in ("TO_SORTER", "AT_SORTER"),
-                "overshoot_mm": round(board.overshoot_mm, 3),
-                "inspection_id": (
-                    board.result["inspection_id"] if board.result
-                    else (board.inspection or {}).get("inspection_id")
-                ),
-                "held": board.held,
-                "identification": self.identification_summary(board),
-                "image_url": f"/boards/{board.meta['sample_id']}.png",
-                "camera": None
-            }
-
-            if board.state == "SCANNING":
-
-                scanner = board.scanner
-                overview = scanner.stage == "overview"
-
-                item["camera"] = {
-                    # Camera window's left edge, in board mm.
-                    "x_mm": round(scanner.camera_x_mm, 3),
-                    "fov_width_mm": (
-                        scanner.camera.camera.fov_width_mm if overview
-                        else scanner.camera.plan.regions[0].width_mm
-                    ),
-                    # "overview": identification sweep; "inspection":
-                    # region scan of the identified design.
-                    "stage": scanner.stage,
-                    "phase": scanner.state,
-                    "captured": scanner.captured_regions,
-                    "total": None if overview else scanner.total_regions,
-                    "overview_frames": scanner.overview_frames,
-                    "regions": [
-                        {
-                            "region_no": r["region_no"],
-                            "x_mm": r["scan_x_mm"],
-                            "width_mm": r["width_mm"]
-                        }
-                        for r in scanner.results
-                    ]
-                }
-
-            boards.append(item)
-
-        return {
-            "connected": True,
-            "ready": True,
-            "backend": self.runner.api.base_url,
-            "layout": {
-                "ir_mm": IR_MM,
-                "stop_mm": STOP_MM,
-                "sort_mm": SORT_MM,
-                "exit_mm": EXIT_MM,
-                "belt_speed_mm_s": BELT_SPEED_MM_S,
-                "fov_height_mm": FOV_HEIGHT_MM,
-                "max_position_error_mm": MAX_POSITION_ERROR_MM,
-                "max_boards_on_belt": MAX_BOARDS_ON_BELT
-            },
-            "clock_s": round(self.clock_s, 3),
-            "state": self.state,
-            "paused": self.paused,
-            "error": self.error,
-            "belt_running": self.belt_running,
-            "servo": {
-                "state": self.servo.state,
-                "extension": round(self.servo.extension, 4)
-            },
-            "total_boards": len(self.boards),
-            "fed": self.next_index,
-            "completed": self.completed,
-            "pass_count": self.pass_count,
-            "fail_count": self.fail_count,
-            "review_count": self.review_count,
-            "identify": self.identify,
-            "identified_count": self.identified_count,
-            "held_count": self.held_count,
-            "capture_count": self.capture_count,
-            "last_decision": self.last_decision,
-            "last_tray": self.last_tray,
-            "boards": boards,
-            "sorted": self.sorted_history[-40:]
         }
 
     def toggle_pause(self):
@@ -1622,33 +1496,9 @@ def main():
         help="Run without a window and start immediately"
     )
 
-    parser.add_argument(
-        "--view",
-        choices=("2d", "3d"),
-        default="2d",
-        help="2d: pygame window; 3d: serve live state to the dashboard's "
-             "Simulator 3D page"
-    )
-
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=8765,
-        help="Port of the live state server for --view 3d"
-    )
-
-    parser.add_argument(
-        "--autostart",
-        action="store_true",
-        help="With --view 3d: start without waiting for Start"
-    )
-
     args = parser.parse_args()
 
     validate_arguments(parser, args)
-
-    if args.view == "3d":
-        return run_3d(args)
 
     if args.headless:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
@@ -1728,103 +1578,6 @@ def main():
             runner.close()
 
         pygame.quit()
-
-
-def run_3d(args):
-    """
-    Runs the machine without a window and publishes its state for the
-    dashboard's 3D view (/simulator). Keeps serving after the last
-    board, until Ctrl+C.
-    """
-
-    from sim.batch_runner import build_boards
-    from sim.state_server import StateHub, start_server
-
-    run_dir = new_run_dir()
-
-    runner = InspectionRunner(
-        base_url=args.api,
-        output_dir=run_dir,
-        seed=args.seed
-    )
-
-    hub = StateHub()
-    server = None
-    sim = None
-
-    try:
-
-        runner.api.health()
-
-        server = start_server(hub, args.port)
-
-        manifest = build_boards(args, run_dir)
-
-        sim = IntegratedSimulator(
-            manifest["boards"],
-            runner,
-            seed=args.seed,
-            surfaces=False,
-            hub=hub,
-            identify=args.identify,
-            run_info=run_info(args, "3d", runner)
-        )
-
-        sim.paused = not args.autostart
-
-        hub.publish(sim.snapshot())
-
-        print("\nINSPECTRA 3D SIMULATION")
-        print(f"Live state: http://127.0.0.1:{args.port}/state")
-        print(
-            "Open the dashboard's Simulator 3D page "
-            "(http://localhost:3000/simulator)"
-            + ("" if args.autostart else " and press Start")
-        )
-        print("Ctrl+C to stop")
-
-        last = time.perf_counter()
-        announced = False
-
-        while True:
-
-            for action in hub.take_actions():
-
-                if action == "start":
-                    if sim.state not in ("COMPLETE", "ERROR"):
-                        sim.paused = False
-                elif action == "pause":
-                    sim.paused = True
-
-            now = time.perf_counter()
-            dt = min(now - last, 0.05)
-            last = now
-
-            sim.update(dt)
-
-            hub.publish(sim.snapshot())
-
-            if sim.state in ("COMPLETE", "ERROR") and not announced:
-                announced = True
-                print("\nRun finished; still serving the final state. Ctrl+C to stop.")
-
-            time.sleep(1 / 120)
-
-    except KeyboardInterrupt:
-
-        print("\nStopped")
-
-    finally:
-
-        if server is not None:
-            server.shutdown()
-
-        if sim is not None:
-            sim.close()
-        else:
-            runner.close()
-
-    return 1 if sim is not None and sim.state == "ERROR" else 0
 
 
 if __name__ == "__main__":

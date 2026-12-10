@@ -15,11 +15,10 @@ opentelemetry-api==1.45.0
 opencv-python==5.1.0.95
 numpy==2.4.6
 
-# AWS storage helpers (backend/aws/), not yet wired into main.py.
+# AWS storage (backend/aws/): DynamoDB records and S3 files.
 boto3==1.44.19
 
 # Simulator (M1) extras (pygame, requests) are in sim/requirements.txt.
 
-# Testing (httpx is also used by reference_builder --api)
-pytest
+# HTTP client for `python -m inspection.reference_builder --api`.
 httpx

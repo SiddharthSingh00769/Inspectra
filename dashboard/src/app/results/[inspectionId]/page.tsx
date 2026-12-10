@@ -127,7 +127,8 @@ function TimingBar({ timings }: { timings: Timings }) {
 export default function InspectionDetailPage() {
   const params = useParams<{ inspectionId: string }>();
   const { data, isLoading, isError, error, refetch } = useInspection(
-    params.inspectionId
+    params.inspectionId,
+    { refreshAlways: true }
   );
 
   if (isLoading) return <Loading label="Loading inspection details..." rows={6} />;

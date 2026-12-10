@@ -89,13 +89,15 @@ export interface InspectionDetail {
   sorted_at: string | null;
   /** Outcome of the node CSV upload, set once the board is sorted. */
   machine_logs?: MachineLogs | null;
-  /** The input region images stitched into one board PNG, uploaded to S3 on completion. */
+  /** The annotated regions stitched into one board PNG, uploaded to S3 on completion. */
   stitched_image?: StitchedImage | null;
 }
 
 /** inspections/{id}/stitched.png: the board as captured, one image. */
 export interface StitchedImage {
   status: "uploaded" | "failed";
+  /** "annotated": inspections/{id}/annotated_stitched.png; older records: the input. */
+  content?: "annotated";
   s3_key: string;
   s3_uri: string | null;
   /** Local copy ("/files/..."); null if stitching failed. */
@@ -134,7 +136,7 @@ export interface SortingResponse {
   sorted_tray: "PASS" | "FAIL";
   status: "sorting_recorded";
   sorted_at: string;
-  machine_logs: MachineLogs;
+  machine_logs: MachineLogs | null;
 }
 
 /** One row of GET /inspections */
@@ -184,9 +186,10 @@ export interface IdentificationCandidate {
 
 /** Which registered design a board is. */
 export interface IdentificationResult {
-  result: "MATCH" | "UNCERTAIN" | "UNKNOWN";
+  /** SKIPPED: the operator selected the PCB type (POST /inspections/from-photo). */
+  result: "MATCH" | "UNCERTAIN" | "UNKNOWN" | "SKIPPED";
   board_id: string | null;
-  confidence: number;
+  confidence: number | null;
   reasons: string[];
   candidates: IdentificationCandidate[];
 }

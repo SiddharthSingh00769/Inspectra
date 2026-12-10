@@ -3,9 +3,9 @@ import type {
   InspectionDetail,
   InspectionFilters,
   InspectionHistory,
-  MachineLogs,
   PhotoInspectionResponse,
   SortingResponse,
+  StitchedImage,
 } from "@/types/inspection";
 import type {
   BoardCreate,
@@ -160,9 +160,8 @@ export async function getInspectionById(
 
 /**
  * POST /inspections/{id}/sorted: records the tray the board went into
- * (REVIEW goes to FAIL). The backend then records the tray event and
- * uploads the four node CSVs; their outcome is in machine_logs. Sorting
- * is recorded even when the upload fails.
+ * (REVIEW goes to FAIL). Node CSVs are no longer generated
+ * (machine_logs is null).
  */
 export function recordSorting(
   id: string,
@@ -179,12 +178,12 @@ export function recordSorting(
   });
 }
 
-/** POST /inspections/{id}/machine-logs: retries a failed log upload. */
+/** POST /inspections/{id}/machine-logs: retries a failed upload of the annotated stitched image. */
 export function retryMachineLogs(
   id: string
-): Promise<{ inspection_id: string; machine_logs: MachineLogs }> {
+): Promise<{ inspection_id: string; machine_logs: null; stitched_image: StitchedImage }> {
   if (USE_MOCKS) {
-    return Promise.reject(new ApiError("Log upload needs the backend (mock mode is on).", 503));
+    return Promise.reject(new ApiError("Image upload needs the backend (mock mode is on).", 503));
   }
 
   return request(`/inspections/${encodeURIComponent(id)}/machine-logs`, {

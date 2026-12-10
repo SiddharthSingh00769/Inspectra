@@ -66,14 +66,6 @@ export default function OverviewPage() {
         icon={LayoutDashboard}
         title="Overview"
         description="Inspection performance, machine activity and the latest boards at a glance."
-        actions={
-          <Link
-            href="/simulator"
-            className="inline-flex h-9 items-center gap-2 rounded-xl bg-gradient-to-r from-primary to-chart-2 px-4 text-sm font-medium text-primary-foreground shadow-lg shadow-primary/20 transition hover:brightness-110"
-          >
-            Open 3D simulator <ArrowRight className="size-4" />
-          </Link>
-        }
       />
 
       {stats.isLoading ? (

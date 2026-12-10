@@ -15,6 +15,13 @@ import {
 import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
 
+/**
+ * How often the data pages (Overview, Live Monitoring, Inspection Results,
+ * History, Analytics and an inspection's detail page) fetch fresh data.
+ * Inspect Photos and PCB Registration do not poll on this schedule.
+ */
+export const REFRESH_INTERVAL_MS = 3_000;
+
 export function useHealth() {
   return useQuery({
     queryKey: ["health"],
@@ -27,7 +34,7 @@ export function useDashboardStats() {
   return useQuery({
     queryKey: ["stats"],
     queryFn: getDashboardStats,
-    refetchInterval: 10_000,
+    refetchInterval: REFRESH_INTERVAL_MS,
   });
 }
 
@@ -35,31 +42,36 @@ export function useInspections(filters: InspectionFilters = {}) {
   return useQuery({
     queryKey: ["inspections", filters],
     queryFn: () => getInspections(filters),
-    refetchInterval: 10_000,
+    refetchInterval: REFRESH_INTERVAL_MS,
   });
 }
 
 /**
- * Polls every 2 s while the inspection is still in progress, and after it
- * is done until its machine logs have been uploaded (machine_logs null).
+ * One inspection. With refreshAlways (the detail page) it is fetched
+ * every REFRESH_INTERVAL_MS. Otherwise (the Inspect Photos cards) it is
+ * polled every 2 s while still in progress, and after it is done until
+ * its annotated stitched image has been uploaded (stitched_image null).
  */
-export function useInspection(id: string) {
+export function useInspection(id: string, { refreshAlways = false } = {}) {
   return useQuery({
     queryKey: ["inspection", id],
     queryFn: () => getInspectionById(id),
     enabled: Boolean(id),
     refetchInterval: (query) => {
+      if (refreshAlways) return REFRESH_INTERVAL_MS;
       const data = query.state.data;
       if (data?.status === "receiving" || data?.status === "inspecting") return 2_000;
-      return data?.status === "done" && data.machine_logs === null ? 2_000 : false;
+      return data?.status === "done" && data.stitched_image == null ? 2_000 : false;
     },
   });
 }
 
-export function useBoards() {
+/** Registered boards; with refresh, fetched every REFRESH_INTERVAL_MS. */
+export function useBoards({ refresh = false } = {}) {
   return useQuery({
     queryKey: ["boards"],
     queryFn: getBoards,
+    refetchInterval: refresh ? REFRESH_INTERVAL_MS : false,
   });
 }
 
@@ -67,7 +79,7 @@ export function useLiveStatus() {
   return useQuery({
     queryKey: ["live-status"],
     queryFn: getLiveStatus,
-    refetchInterval: 2_000,
+    refetchInterval: REFRESH_INTERVAL_MS,
   });
 }
 

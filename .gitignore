@@ -23,3 +23,14 @@ inspection/references/
 sim/output/
 sim/input/
 inspectra_context.txt
+
+# Scratch files, generated documents and logs
+tmp/
+output/
+*.log
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

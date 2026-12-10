@@ -16,7 +16,6 @@ def main():
         print()
         print("Visual simulation (one board at a time on the belt):")
         print("  python -m sim visual --boards 3 --defect-rate 0.4")
-        print("  python -m sim visual --view 3d   (open /simulator in the dashboard)")
         print()
         print("Audit a run's node event CSVs:")
         print("  python -m sim audit sim/output/runs/<run_id> [--api URL] [--show PCB-001]")
@@ -26,7 +25,6 @@ def main():
         print("  --dataset deeppcb --deeppcb-dir DIR   real DeepPCB test pairs")
         print("  --seed N               reproducible boards and camera errors")
         print("  --headless             visual run without a window")
-        print("  --port N               3D state server port (default 8765)")
         print()
         print("Install: pip install -r requirements.txt -r sim/requirements.txt")
 

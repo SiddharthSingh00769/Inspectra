@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { CheckCircle2, FileSpreadsheet, Loader2, RotateCcw, XCircle } from "lucide-react";
+import { CheckCircle2, FileImage, Loader2, RotateCcw, XCircle } from "lucide-react";
 
 import { ApiError, retryMachineLogs } from "@/lib/api";
 import { formatDate } from "@/components/dashboard/QueryState";
@@ -14,10 +14,9 @@ function message(error: unknown): string {
 }
 
 /**
- * The upload of the inspection's node logs and stitched input image to
- * S3, which the backend does by itself as soon as the inspection
- * completes: uploading, then uploaded with its time. A failed upload can
- * be retried (both are retried together).
+ * The upload of the inspection's annotated stitched image to S3, which
+ * the backend does by itself as soon as the inspection completes:
+ * uploading, then uploaded with its time. A failed upload can be retried.
  */
 export function SortingCard({
   inspection,
@@ -31,9 +30,8 @@ export function SortingCard({
 
   if (inspection.status !== "done" || !inspection.decision) return null;
 
-  const logs = inspection.machine_logs ?? null;
   const stitched = inspection.stitched_image ?? null;
-  const uploaded = logs?.status === "uploaded" && stitched?.status !== "failed";
+  const uploaded = stitched?.status === "uploaded";
 
   async function retry() {
     setBusy(true);
@@ -52,11 +50,11 @@ export function SortingCard({
     <Card>
       <CardHeader>
         <CardTitle className="flex items-center gap-2 text-base">
-          <FileSpreadsheet className="size-4" /> Machine logs
+          <FileImage className="size-4" /> Annotated stitched image
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
-        {!logs ? (
+        {!stitched ? (
           <p className="flex items-center gap-2 text-muted-foreground">
             <Loader2 className="size-4 animate-spin" /> Uploading to S3…
           </p>
@@ -64,20 +62,16 @@ export function SortingCard({
           <p className="flex items-center gap-2">
             <CheckCircle2 className="size-4 text-decision-pass" />
             <span className="font-semibold text-decision-pass">Uploaded to S3</span>
-            <span className="text-muted-foreground">· {formatDate(logs.attempted_at)}</span>
+            <span className="text-muted-foreground">· {formatDate(stitched.attempted_at)}</span>
           </p>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="flex items-center gap-2">
               <XCircle className="size-4 text-decision-fail" />
               <span className="font-semibold text-decision-fail">
-                {logs.status === "incomplete"
-                  ? "Uploaded with missing events"
-                  : logs.status === "failed"
-                    ? "Upload to S3 failed"
-                    : "Stitched image upload to S3 failed"}
+                Upload to S3 failed
               </span>
-              <span className="text-muted-foreground">· {formatDate(logs.attempted_at)}</span>
+              <span className="text-muted-foreground">· {formatDate(stitched.attempted_at)}</span>
             </p>
             <Button variant="outline" size="sm" disabled={busy} onClick={retry}>
               <RotateCcw className="size-3.5" /> Retry upload

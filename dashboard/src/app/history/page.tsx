@@ -27,7 +27,7 @@ export default function HistoryPage() {
   const [boardFilter, setBoardFilter] = useState(ALL_BOARDS);
   const [page, setPage] = useState(1);
 
-  const boards = useBoards();
+  const boards = useBoards({ refresh: true });
   const { data, isLoading, isError, error, refetch } = useInspections({
     board_id: boardFilter === ALL_BOARDS ? undefined : boardFilter,
     from: from || undefined,

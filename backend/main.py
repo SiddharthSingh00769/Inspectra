@@ -31,10 +31,7 @@ import yaml
 from backend.aws import s3_client
 from backend.aws.dynamodb_client import AlreadyExists
 from backend.aws.s3_client import upload_file
-from backend.services import machine_event_recorder, persistence
-from backend.services.machine_event_storage import (
-    generate_and_upload_machine_logs
-)
+from backend.services import persistence
 
 
 logger = logging.getLogger("inspectra")
@@ -198,9 +195,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-from backend.routes.machine_events import router as machine_events_router
 
-app.include_router(machine_events_router)
 
 # Allow the Next.js frontend to communicate with FastAPI.
 # Local development origins, always allowed.
@@ -307,78 +302,27 @@ def record_machine_event(
     details: Optional[dict] = None
 ) -> bool:
     """
-    Records one backend workflow step as a machine-node event in DynamoDB
-    (not a hardware signal: details carry "source": "backend_workflow").
-    Never raises and never runs under STATE_LOCK: a logging failure must
-    not change an inspection. An unsaved event is kept and retried before
-    the logs are built (services/machine_event_recorder.py).
+    Machine-node events are no longer written (no DynamoDB events, no
+    node CSVs). Kept as a no-op so the workflow steps stay marked.
     """
 
-    return machine_event_recorder.record_event(
-        inspection_id, node_id, operation, status, details
-    )["saved"]
-
-
-# Local copies of the node CSVs; S3 holds the shared ones.
-MACHINE_LOG_DIR = STORAGE_ROOT / "machine_logs"
-
-
-def upload_machine_logs(inspection: dict) -> dict:
-    """
-    Builds and uploads the inspection's four node CSVs and keeps the
-    outcome on the inspection ("machine_logs"). Runs when an inspection
-    completes and again after sorting. Never raises: neither the result
-    nor the sort depends on S3 or DynamoDB. A failure can be retried
-    with POST /inspections/{id}/machine-logs.
-    """
-
-    inspection_id = inspection["inspection_id"]
-
-    try:
-        result = generate_and_upload_machine_logs(inspection_id, str(MACHINE_LOG_DIR))
-        error = (
-            "; ".join(f"{node}: {reason}" for node, reason in result["failed_files"].items())
-            or None
-        )
-    except Exception as exc:  # noqa: BLE001 - reported, never fatal
-        logger.exception("Machine logs of %s not uploaded", inspection_id)
-        result = {
-            "status": "failed", "total_files": 0, "uploaded_files": {},
-            "failed_files": {}, "event_counts": {}, "missing_events": [],
-        }
-        error = str(exc)
-
-    machine_logs = {
-        "status": result["status"],
-        "total_files": result["total_files"],
-        "uploaded_files": result["uploaded_files"],
-        "failed_files": result["failed_files"],
-        "event_counts": result["event_counts"],
-        "missing_events": result["missing_events"],
-        "error": error,
-        "attempted_at": current_time(),
-    }
-
-    with STATE_LOCK:
-        inspection["machine_logs"] = machine_logs
-
-    save_record("inspection", inspection)
-
-    return machine_logs
+    return False
 
 
 def stitched_image_key(inspection_id: str) -> str:
-    return f"inspections/{inspection_id}/stitched.png"
+    return f"inspections/{inspection_id}/annotated_stitched.png"
 
 
 def upload_stitched_image(inspection: dict) -> dict:
     """
-    Stitches the inspection's input region images (as uploaded, at the
-    camera positions they report) into one board image, saves it as
-    inspections/{id}/stitched.png and uploads it to S3 next to the node
-    CSVs. Runs when an inspection completes; a retry reuses the saved
-    image. Never raises: the result does not depend on it. The outcome
-    is kept on the inspection ("stitched_image").
+    Stitches the inspection's annotated region images (aligned to the
+    golden references, at canonical px/mm, placed at their planned
+    positions) into one board image, saves it as
+    inspections/{id}/annotated_stitched.png and uploads it to S3: the
+    only file of an inspection that goes to S3. Runs when an inspection
+    completes; a retry reuses the saved image. Never raises: the result
+    does not depend on it. The outcome is kept on the inspection
+    ("stitched_image").
     """
 
     inspection_id = inspection["inspection_id"]
@@ -388,6 +332,7 @@ def upload_stitched_image(inspection: dict) -> dict:
 
     record = {
         "status": "failed",
+        "content": "annotated",
         "s3_key": key,
         "s3_uri": None,
         "image_url": None,
@@ -402,17 +347,18 @@ def upload_stitched_image(inspection: dict) -> dict:
 
     try:
         if not path.is_file():
-            # Region images come from the local cache, or from S3 after a
-            # restart (load_stored_image).
+            # The annotated regions (local copies), in plan order.
             regions = [
                 inspection["regions"][region_no]
                 for region_no in inspection["plan"].region_numbers()
             ]
             result = stitch_regions(
-                images=[load_stored_image(region["s3_key"]) for region in regions],
-                scan_x_mm=[region["scan_x_mm"] for region in regions],
-                px_per_mm=[region["px_per_mm"] for region in regions],
+                images=[load_stored_image(key) for key in inspection["annotated_images"]],
+                scan_x_mm=[region["planned_x_mm"] for region in regions],
+                px_per_mm=[CAMERA.canonical_px_per_mm] * len(regions),
                 canonical_px_per_mm=CAMERA.canonical_px_per_mm,
+                # Already aligned to the references at the plan.
+                refine=False,
             )
             ok, encoded = cv2.imencode(".png", result.image)
             if not ok:
@@ -493,18 +439,30 @@ def local_path(storage_key: str) -> Path:
     return path
 
 
+def goes_to_s3(storage_key: str) -> bool:
+    """Only the golden references of registered boards and each
+    inspection's annotated stitched image are stored in S3; the rest
+    (photos, region images, per-region annotated images, overview
+    frames) is kept on this machine only."""
+
+    return storage_key.startswith("boards/") or storage_key.endswith("/annotated_stitched.png")
+
+
 def store_file(storage_key: str, data: bytes, required: bool = True) -> bool:
     """
-    Stores a file in S3 (and its local copy). required: a failed upload
-    answers 503, nothing is recorded and the caller may send it again.
-    Otherwise (files the backend makes itself, e.g. annotated images) a
-    failure returns False; the caller keeps the key in its record's
-    pending_files and upload_pending_files sends it later.
+    Stores a file locally and, if it goes to S3 (goes_to_s3), in S3.
+    required: a failed upload answers 503, nothing is recorded and the
+    caller may send it again. Otherwise a failure returns False; the
+    caller keeps the key in its record's pending_files and
+    upload_pending_files sends it later.
     """
 
     path = local_path(storage_key)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+    if not goes_to_s3(storage_key):
+        return True
 
     try:
         upload_file(str(path), storage_key)
@@ -548,6 +506,9 @@ def upload_pending_files(kind: str, record: dict) -> int:
     remaining = []
 
     for key in pending:
+        if not goes_to_s3(key):
+            # Kept locally only now.
+            continue
         try:
             upload_file(str(local_path(key)), key)
         except Exception as exc:  # noqa: BLE001
@@ -3073,11 +3034,9 @@ def process_inspection(inspection_id: str):
         }
     )
 
-    # Every completed inspection gets its stitched input image and its
-    # four node CSVs in S3, with no operator action. Neither raises: the
-    # result above stays as it is.
+    # Every completed inspection gets its annotated stitched image in S3,
+    # with no operator action. Never raises: the result stays as it is.
     upload_stitched_image(inspection)
-    upload_machine_logs(inspection)
 
 
 def tray_for(decision: str) -> str:
@@ -3205,7 +3164,7 @@ async def inspect_from_photo(
     # design's registered size, otherwise only its proportions are.
     width_mm: Optional[float] = Form(default=None),
     height_mm: Optional[float] = Form(default=None),
-    # The operator's choice when identification is not a MATCH.
+    # The PCB type the operator selected: identification is skipped.
     board_id: Optional[str] = Form(default=None),
 ):
     """
@@ -3223,14 +3182,28 @@ async def inspect_from_photo(
 
     analysis, contents, extension = await analyse_upload(file, width_mm, height_mm)
 
-    candidates = [board for board in list(boards.values()) if identifiable(board)]
-    result = identify(
-        image_boundary(analysis),
-        analysis.board_px[0] / analysis.provisional_size()[0],
-        [design_profile(board) for board in candidates],
-        ID_SETTINGS,
-        boundary_size_known=analysis.measured,
-    )
+    if board_id is not None:
+        # The operator chose the design: identification is skipped.
+        get_board_or_404(board_id)
+        result = None
+        result_dict = {
+            "result": "SKIPPED",
+            "board_id": board_id,
+            "confidence": None,
+            "method": "operator selection",
+            "reasons": [f"{board_id} selected by the operator; identification skipped"],
+            "candidates": [],
+        }
+    else:
+        candidates = [board for board in list(boards.values()) if identifiable(board)]
+        result = identify(
+            image_boundary(analysis),
+            analysis.board_px[0] / analysis.provisional_size()[0],
+            [design_profile(board) for board in candidates],
+            ID_SETTINGS,
+            boundary_size_known=analysis.measured,
+        )
+        result_dict = result.to_dict()
 
     identification_id = f"IDN-{uuid4().hex[:12].upper()}"
     folder_key = f"identifications/{identification_id}"
@@ -3254,10 +3227,10 @@ async def inspect_from_photo(
         "overview_key": None,
         "board_key": f"identifications/{identification_id}/board.png",
         "photo_key": f"identifications/{identification_id}/photo{extension}",
-        "result": result.to_dict(),
+        "result": result_dict,
         "matched_board": None,
-        "resolved_board_id": None,
-        "resolved_at": None,
+        "resolved_board_id": board_id,
+        "resolved_at": current_time() if board_id is not None else None,
         "skipped_boards": sorted(
             board["board_id"] for board in list(boards.values()) if not identifiable(board)
         ),
@@ -3274,36 +3247,23 @@ async def inspect_from_photo(
     with STATE_LOCK:
         identifications[identification_id] = identification
 
-    chosen = result.board_id if result.result == "MATCH" else None
+    chosen = board_id if board_id is not None else (
+        result.board_id if result.result == "MATCH" else None
+    )
 
+    selection_warnings = []
     if board_id is not None:
-
-        get_board_or_404(board_id)
-
-        if chosen is not None and chosen != board_id:
-            raise HTTPException(
-                status_code=409,
-                detail=f"The photo was identified as {chosen}, not {board_id}",
+        # Only a warning: the board's proportions in the photo against the
+        # chosen design's (either way round).
+        board = boards[board_id]
+        photo_aspect = analysis.board_px[0] / analysis.board_px[1]
+        design_aspect = board["width_mm"] / board["height_mm"]
+        difference = min(abs(photo_aspect / design_aspect - 1), abs(photo_aspect * design_aspect - 1))
+        if difference > 0.1:
+            selection_warnings.append(
+                f"The board's proportions in the photo differ from {board_id}'s by "
+                f"{100 * difference:.0f}%: check that the right PCB type is selected"
             )
-
-        if chosen is None:
-            candidate = next(
-                (item for item in result.candidates if item.board_id == board_id), None
-            )
-            if candidate is None or not candidate.dimensions_consistent:
-                what = "proportions" if not analysis.measured else "size"
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"The board's {what} in the photo do not match {board_id}: it "
-                        "is not that design, or the photo shows it the other way round"
-                    ),
-                )
-            with STATE_LOCK:
-                identification["resolved_board_id"] = board_id
-                identification["resolved_at"] = current_time()
-
-        chosen = board_id
 
     response = {
         "board_preview": board_preview(analysis.board_image),
@@ -3315,7 +3275,7 @@ async def inspect_from_photo(
             **identification_response(identification),
             **response,
             "inspection_id": None,
-            "warnings": list(analysis.warnings),
+            "warnings": list(analysis.warnings) + selection_warnings,
         }
 
     board = boards[chosen]
@@ -3350,7 +3310,7 @@ async def inspect_from_photo(
         **response,
         "inspection_id": created["inspection_id"],
         "board_id": chosen,
-        "warnings": list(analysis.warnings) + detail_warnings,
+        "warnings": list(analysis.warnings) + selection_warnings + detail_warnings,
     }
 
 
@@ -3547,29 +3507,22 @@ def record_sorted(
         }
     )
 
-    # The logs were uploaded when the inspection completed; upload them
-    # again so they include the sort. The sort is recorded whatever
-    # happens to the upload.
-    machine_logs = upload_machine_logs(inspection)
-
     return {
         "inspection_id": inspection_id,
         "decision": decision,
         "sorted_tray": request.tray,
         "status": "sorting_recorded",
         "sorted_at": sorted_at,
-        "machine_logs": machine_logs
+        # Node CSVs are no longer generated.
+        "machine_logs": None
     }
 
 
 @app.post("/inspections/{inspection_id}/machine-logs")
 def retry_machine_logs(inspection_id: str):
     """
-    Builds the four node CSVs again from DynamoDB and uploads them,
-    overwriting the same S3 keys, and uploads the stitched input image
-    again if it is not in S3: for a completed inspection whose automatic
-    upload failed or was incomplete. Saves any events still
-    pending first; never records new ones, so a retry duplicates nothing.
+    Uploads the annotated stitched image again if it is not in S3 (node
+    CSVs are no longer generated; the path is kept for the dashboard).
     """
 
     with STATE_LOCK:
@@ -3588,7 +3541,7 @@ def retry_machine_logs(inspection_id: str):
 
     return {
         "inspection_id": inspection_id,
-        "machine_logs": upload_machine_logs(inspection),
+        "machine_logs": None,
         "stitched_image": stitched,
     }
 
@@ -3750,7 +3703,7 @@ def recover_state() -> dict:
         "interrupted_inspections": interrupted,
         "interrupted_identifications": interrupted_identifications,
         "memory_only": persistence.unavailable(),
-        "pending_machine_logs": pending_machine_logs(),
+        "pending_stitched_images": pending_stitched_images(),
         "records_with_pending_files": [
             record.get("inspection_id") or record.get("identification_id") or record.get("board_id")
             for record in records_with_pending_files()
@@ -3765,15 +3718,15 @@ def recover_state() -> dict:
     return summary
 
 
-def pending_machine_logs() -> list:
-    """Completed inspections whose four CSVs are not (all) in S3."""
+def pending_stitched_images() -> list:
+    """Completed inspections whose annotated stitched image is not in S3."""
 
     return sorted(
         inspection["inspection_id"]
         for inspection in list(inspections.values())
         if inspection["status"] == "done"
-        and (inspection.get("machine_logs") is None
-             or inspection["machine_logs"]["status"] == "failed")
+        and (inspection.get("stitched_image") or {}).get("content") == "annotated"
+        and inspection["stitched_image"]["status"] == "failed"
     )
 
 
@@ -3789,7 +3742,7 @@ def records_with_pending_files() -> list:
 def retry_pending_work(force: bool = False) -> dict:
     """
     One round of retries: unsaved record changes, file uploads and
-    machine-log uploads (each inspection at most every
+    annotated stitched images (each inspection at most every
     LOG_RETRY_INTERVAL_S unless force). Safe to repeat: uploads overwrite
     the same S3 keys and records are written newest-version-wins.
     """
@@ -3808,14 +3761,14 @@ def retry_pending_work(force: bool = False) -> dict:
     retried = []
     now = time_module.monotonic()
 
-    for inspection_id in pending_machine_logs():
+    for inspection_id in pending_stitched_images():
         if not force and now - _log_attempts.get(inspection_id, -1e9) < LOG_RETRY_INTERVAL_S:
             continue
         _log_attempts[inspection_id] = now
-        upload_machine_logs(inspections[inspection_id])
+        upload_stitched_image(inspections[inspection_id])
         retried.append(inspection_id)
 
-    return {"unsaved_records": unsaved, "pending_files": files, "machine_logs_retried": retried}
+    return {"unsaved_records": unsaved, "pending_files": files, "stitched_images_retried": retried}
 
 
 def maintenance_loop(stop: threading.Event) -> None:

@@ -5,7 +5,6 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
-  Box,
   ClipboardList,
   History,
   LayoutDashboard,
@@ -29,7 +28,6 @@ export const navigationGroups: { title: string; items: NavItem[] }[] = [
     items: [
       { name: "Overview", href: "/overview", icon: LayoutDashboard },
       { name: "Live Monitoring", href: "/live", icon: Activity, live: true },
-      { name: "Simulator 3D", href: "/simulator", icon: Box },
     ],
   },
   {

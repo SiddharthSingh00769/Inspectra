@@ -1,0 +1,189 @@
+"use client";
+
+import { useSyncExternalStore } from "react";
+
+import { getInspectionById, inspectFromPhoto } from "@/lib/api";
+import type { InspectionDetail, PhotoInspectionResponse } from "@/types/inspection";
+
+/**
+ * The Inspect Photos queue. It lives outside the page, so the photos (and
+ * the inspection run working through them) survive switching to another
+ * tab and back. Once every photo has finished, leaving the page clears
+ * it (clearIfSettled). A full page reload starts empty.
+ *
+ * Photos are inspected strictly one at a time: the next photo is sent
+ * only once the previous inspection is complete and stored in the cloud
+ * (see isStored), or has failed.
+ */
+
+export type PhotoState = "queued" | "uploading" | "inspecting" | "not_identified" | "error";
+
+export interface Photo {
+  key: string;
+  file: File;
+  url: string;
+  state: PhotoState;
+  /** Design to inspect it as; "" = identify automatically. */
+  boardId: string;
+  response?: PhotoInspectionResponse;
+  error?: string;
+  /** "inspecting" only: the inspection is stored in the cloud (isStored) or failed. */
+  finished?: boolean;
+}
+
+interface QueueState {
+  photos: Photo[];
+  running: boolean;
+}
+
+const EMPTY: QueueState = { photos: [], running: false };
+
+let state: QueueState = EMPTY;
+const listeners = new Set<() => void>();
+
+function setState(change: Partial<QueueState>) {
+  state = { ...state, ...change };
+  listeners.forEach((listener) => listener());
+}
+
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function usePhotoQueue(): QueueState {
+  return useSyncExternalStore(subscribe, () => state, () => EMPTY);
+}
+
+export function addPhotos(added: Photo[]) {
+  setState({ photos: [...state.photos, ...added] });
+}
+
+export function updatePhoto(key: string, change: Partial<Photo>) {
+  setState({
+    photos: state.photos.map((photo) => (photo.key === key ? { ...photo, ...change } : photo)),
+  });
+}
+
+export function removePhoto(key: string) {
+  const photo = state.photos.find((item) => item.key === key);
+  if (photo) URL.revokeObjectURL(photo.url);
+  setState({ photos: state.photos.filter((item) => item.key !== key) });
+}
+
+export function clearPhotos() {
+  state.photos.forEach((photo) => URL.revokeObjectURL(photo.url));
+  setState({ photos: [] });
+}
+
+
+/**
+ * An inspection is complete and stored in the cloud once it is done and
+ * its annotated stitched image has been uploaded to S3 (stitched_image is
+ * set last; GET /inspections/{id}), or once it has failed. A failed upload
+ * also counts: the backend retries it in the background.
+ */
+export function isStored(inspection: Pick<InspectionDetail, "status" | "stitched_image">) {
+  return (
+    inspection.status === "error" ||
+    (inspection.status === "done" && inspection.stitched_image != null)
+  );
+}
+
+/** Called when a photo's inspection is stored in the cloud (isStored). */
+export function markFinished(key: string) {
+  const photo = state.photos.find((item) => item.key === key);
+  if (photo && !photo.finished) updatePhoto(key, { finished: true });
+}
+
+function settled(photo: Photo) {
+  return (
+    photo.state === "not_identified" ||
+    photo.state === "error" ||
+    (photo.state === "inspecting" && photo.finished === true)
+  );
+}
+
+/** Leaving the page: clear the cards only if nothing is left to finish. */
+export function clearIfSettled() {
+  if (!state.running && state.photos.every(settled)) clearPhotos();
+}
+
+const POLL_MS = 3_000;
+// Stop waiting for the cloud upload this long after the decision (the
+// backend retries failed uploads on its own), or after this long overall.
+const STORE_GRACE_MS = 120_000;
+const MAX_WAIT_MS = 15 * 60_000;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits until the photo's inspection is stored in the cloud (or failed). */
+async function waitUntilStored(key: string, inspectionId: string) {
+  const started = Date.now();
+  let doneAt: number | null = null;
+
+  while (Date.now() - started < MAX_WAIT_MS) {
+    if (!state.photos.some((photo) => photo.key === key)) return; // removed meanwhile
+    try {
+      const inspection = await getInspectionById(inspectionId);
+      if (isStored(inspection)) break;
+      if (inspection.status === "done") {
+        doneAt ??= Date.now();
+        if (Date.now() - doneAt > STORE_GRACE_MS) break;
+      }
+    } catch {
+      // Network hiccup: keep waiting.
+    }
+    await sleep(POLL_MS);
+  }
+
+  markFinished(key);
+}
+
+async function inspectOne(key: string) {
+  const photo = state.photos.find((item) => item.key === key);
+  if (!photo) return; // removed meanwhile
+  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false });
+  try {
+    const response = await inspectFromPhoto(photo.file, photo.boardId || undefined);
+    updatePhoto(key, {
+      response,
+      state: response.inspection_id ? "inspecting" : "not_identified",
+    });
+    if (response.inspection_id) await waitUntilStored(key, response.inspection_id);
+  } catch (error) {
+    updatePhoto(key, {
+      state: "error",
+      error: error instanceof Error ? error.message : "Upload failed.",
+    });
+  }
+}
+
+/**
+ * The photos queued now, one at a time: each is a full identification
+ * and inspection, and the next starts once it is stored in the cloud.
+ */
+export async function inspectAll() {
+  if (state.running) return;
+  setState({ running: true });
+  try {
+    const keys = state.photos.filter((photo) => photo.state === "queued").map((photo) => photo.key);
+    for (const key of keys) {
+      await inspectOne(key);
+    }
+  } finally {
+    setState({ running: false });
+  }
+}
+
+export async function retryPhoto(key: string) {
+  if (state.running) return;
+  setState({ running: true });
+  try {
+    await inspectOne(key);
+  } finally {
+    setState({ running: false });
+  }
+}

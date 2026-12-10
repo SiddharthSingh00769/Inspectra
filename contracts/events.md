@@ -12,7 +12,7 @@ setting only `simulation=False` and their own `device_id`.
 ## Run folder
 
 ```text
-sim/output/runs/<run_id>/       visual simulator (2D, headless, 3D)
+sim/output/runs/<run_id>/       visual simulator (2D, headless)
 sim/output/batches/<run_id>/    batch runner (no conveyor model)
   run.json                      settings and outcome (status RUNNING | COMPLETE |
                                 COMPLETE_WITH_ERRORS | ERROR | STOPPED)
