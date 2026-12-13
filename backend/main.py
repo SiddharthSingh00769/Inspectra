@@ -9,6 +9,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal, Optional
@@ -16,6 +17,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 import base64
+import asyncio
 import logging
 import math
 import os
@@ -32,6 +34,7 @@ from backend.aws import s3_client
 from backend.aws.dynamodb_client import AlreadyExists
 from backend.aws.s3_client import upload_file
 from backend.services import persistence
+from backend.services import iot_mqtt
 
 
 logger = logging.getLogger("inspectra")
@@ -1069,6 +1072,22 @@ def home():
     }
 
 
+@app.get("/iot/status")
+def iot_status():
+    """AWS IoT Core MQTT link: enabled, connected, counts, last error."""
+    return iot_mqtt.link.status()
+
+
+@app.get("/iot/messages")
+def iot_messages(inspection_id: Optional[str] = Query(default=None)):
+    """Messages received back from AWS IoT Core (newest last), for one
+    inspection when inspection_id is given."""
+    return {
+        "enabled": iot_mqtt.link.enabled,
+        "messages": iot_mqtt.link.messages(inspection_id),
+    }
+
+
 @app.get("/health")
 def health():
 
@@ -1259,9 +1278,19 @@ def get_boards(
     # Optional paging; total is always the number of all boards.
     limit: Optional[int] = Query(default=None, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    source: Literal["cache", "cloud"] = "cache",
 ):
 
-    every = sorted(list(boards.values()), key=lambda board: board["created_at"])
+    if source == "cloud":
+        try:
+            records = persistence.cloud_boards()
+        except RuntimeError as exc:
+            logger.exception("Could not read boards from cloud")
+            raise HTTPException(status_code=503, detail="Could not read boards from cloud") from exc
+    else:
+        records = boards
+
+    every = sorted(list(records.values()), key=lambda board: board["created_at"])
     page = every[offset:offset + limit if limit else None]
 
     return {
@@ -1465,6 +1494,34 @@ def image_boundary(analysis: GoldenAnalysis) -> BoundaryEstimate:
     )
 
 
+def current_designs() -> dict:
+    """Read current cloud designs without removing boards used by active work."""
+    try:
+        current = persistence.cloud_boards()
+    except RuntimeError as exc:
+        logger.exception("Could not read board designs from cloud")
+        raise HTTPException(status_code=503, detail="Could not read board designs from cloud") from exc
+
+    # Keep the expensive in-memory image profile only when its persisted
+    # design inputs still match the cloud snapshot. Never add cached-only
+    # boards to the snapshot or replace an active inspection's board.
+    with STATE_LOCK:
+        for board_id, board in current.items():
+            cached = boards.get(board_id)
+            if cached and cached.get("_profile") is not None and all(
+                cached.get(key) == board.get(key)
+                for key in ("record_version", "width_mm", "height_mm", "profile_source", "golden", "references")
+            ):
+                board["_profile"] = cached["_profile"]
+    return current
+
+
+def ensure_working_board(board: dict) -> None:
+    """Make a newly discovered cloud design available to the inspection worker."""
+    with STATE_LOCK:
+        boards.setdefault(board["board_id"], board)
+
+
 def similar_designs(analysis: GoldenAnalysis, exclude: Optional[str] = None) -> list:
     """Registered designs the golden board resembles, best first."""
 
@@ -1473,7 +1530,7 @@ def similar_designs(analysis: GoldenAnalysis, exclude: Optional[str] = None) -> 
 
     found = []
 
-    for board in list(boards.values()):
+    for board in current_designs().values():
 
         if board["board_id"] == exclude or not identifiable(board):
             continue
@@ -2059,6 +2116,7 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
     """
 
     identification = get_identification_or_404(identification_id)
+    cloud_designs = current_designs()
 
     with STATE_LOCK:
 
@@ -2150,9 +2208,9 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
 
         overview_ms = int((time_module.perf_counter() - started) * 1000)
 
-        candidates = [board for board in list(boards.values()) if identifiable(board)]
+        candidates = [board for board in cloud_designs.values() if identifiable(board)]
         skipped = sorted(
-            board["board_id"] for board in list(boards.values())
+            board["board_id"] for board in cloud_designs.values()
             if not identifiable(board)
         )
 
@@ -2169,7 +2227,9 @@ def run_identification(identification_id: str, request: Optional[IdentificationR
         if result.result == "MATCH":
             # The overview's measurement is checked against the design's
             # registered size (identify); it never changes it.
-            matched = board_response(boards[result.board_id])
+            matched_design = cloud_designs[result.board_id]
+            ensure_working_board(matched_design)
+            matched = board_response(matched_design)
 
         with STATE_LOCK:
             identification.update({
@@ -3034,6 +3094,10 @@ def process_inspection(inspection_id: str):
         }
     )
 
+    # The verdict goes to AWS IoT Core (only when INSPECTRA_IOT_ENABLED=1).
+    # Never raises and never waits: the result stays as it is.
+    iot_mqtt.link.publish_result(inspection)
+
     # Every completed inspection gets its annotated stitched image in S3,
     # with no operator action. Never raises: the result stays as it is.
     upload_stitched_image(inspection)
@@ -3156,16 +3220,66 @@ def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
     return region_references(mapped, board_plan(board), CAMERA), mapped.warnings
 
 
+_photo_progress = {}
+_photo_progress_lock = threading.Lock()
+
+
+def set_photo_progress(token: Optional[str], phase: str, **details):
+    if not token:
+        return
+    now = time_module.monotonic()
+    with _photo_progress_lock:
+        for key, value in list(_photo_progress.items()):
+            if now - value["updated"] > 3600:
+                del _photo_progress[key]
+        _photo_progress[token] = {"phase": phase, "updated": now, **details}
+
+
+@app.get("/photo-progress/{token}")
+def get_photo_progress(token: str):
+    with _photo_progress_lock:
+        progress = _photo_progress.get(token)
+        if progress is not None and time_module.monotonic() - progress["updated"] > 3600:
+            del _photo_progress[token]
+            progress = None
+        if progress is None:
+            raise HTTPException(status_code=404, detail="Photo preparation has not started")
+        return {key: value for key, value in progress.items() if key != "updated"}
+
+
 @app.post("/inspections/from-photo")
 async def inspect_from_photo(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    # The board's size, when known: then checked in mm against the
-    # design's registered size, otherwise only its proportions are.
     width_mm: Optional[float] = Form(default=None),
     height_mm: Optional[float] = Form(default=None),
-    # The PCB type the operator selected: identification is skipped.
     board_id: Optional[str] = Form(default=None),
+    progress_token: Optional[str] = Form(default=None, max_length=256),
+):
+    # Photo analysis and cloud calls are blocking. Run the existing work in
+    # a worker so progress and other requests can be served concurrently.
+    set_photo_progress(progress_token, "identifying")
+    try:
+        return await run_in_threadpool(
+            lambda: asyncio.run(_inspect_from_photo(
+                background_tasks, file, width_mm, height_mm, board_id, progress_token
+            ))
+        )
+    except Exception:
+        set_photo_progress(progress_token, "error")
+        raise
+
+
+async def _inspect_from_photo(
+    background_tasks: BackgroundTasks,
+    file: UploadFile,
+    # The board's size, when known: then checked in mm against the
+    # design's registered size, otherwise only its proportions are.
+    width_mm: Optional[float] = None,
+    height_mm: Optional[float] = None,
+    # The PCB type the operator selected: identification is skipped.
+    board_id: Optional[str] = None,
+    progress_token: Optional[str] = None,
 ):
     """
     Inspects a board from one photo, as the machine would. The board is
@@ -3181,10 +3295,12 @@ async def inspect_from_photo(
     started = time_module.perf_counter()
 
     analysis, contents, extension = await analyse_upload(file, width_mm, height_mm)
+    cloud_designs = current_designs()
 
     if board_id is not None:
         # The operator chose the design: identification is skipped.
-        get_board_or_404(board_id)
+        if board_id not in cloud_designs:
+            raise HTTPException(status_code=404, detail="Registered PCB not found")
         result = None
         result_dict = {
             "result": "SKIPPED",
@@ -3195,7 +3311,7 @@ async def inspect_from_photo(
             "candidates": [],
         }
     else:
-        candidates = [board for board in list(boards.values()) if identifiable(board)]
+        candidates = [board for board in cloud_designs.values() if identifiable(board)]
         result = identify(
             image_boundary(analysis),
             analysis.board_px[0] / analysis.provisional_size()[0],
@@ -3232,7 +3348,7 @@ async def inspect_from_photo(
         "resolved_board_id": board_id,
         "resolved_at": current_time() if board_id is not None else None,
         "skipped_boards": sorted(
-            board["board_id"] for board in list(boards.values()) if not identifiable(board)
+            board["board_id"] for board in cloud_designs.values() if not identifiable(board)
         ),
         "inspection_id": None,
         "timings": {"identification_ms": int((time_module.perf_counter() - started) * 1000)},
@@ -3255,7 +3371,7 @@ async def inspect_from_photo(
     if board_id is not None:
         # Only a warning: the board's proportions in the photo against the
         # chosen design's (either way round).
-        board = boards[board_id]
+        board = cloud_designs[board_id]
         photo_aspect = analysis.board_px[0] / analysis.board_px[1]
         design_aspect = board["width_mm"] / board["height_mm"]
         difference = min(abs(photo_aspect / design_aspect - 1), abs(photo_aspect * design_aspect - 1))
@@ -3271,6 +3387,7 @@ async def inspect_from_photo(
     }
 
     if chosen is None:
+        set_photo_progress(progress_token, "not_identified")
         return {
             **identification_response(identification),
             **response,
@@ -3278,7 +3395,8 @@ async def inspect_from_photo(
             "warnings": list(analysis.warnings) + selection_warnings,
         }
 
-    board = boards[chosen]
+    board = cloud_designs[chosen]
+    ensure_working_board(board)
 
     if not references_complete(board):
         raise HTTPException(
@@ -3286,7 +3404,9 @@ async def inspect_from_photo(
             detail=f"{chosen} has no complete set of golden references",
         )
 
+    set_photo_progress(progress_token, "preparing_regions", regions_received=0, total_regions=0)
     regions, detail_warnings = photo_regions(analysis, board)
+    set_photo_progress(progress_token, "preparing_regions", regions_received=0, total_regions=len(regions))
 
     with STATE_LOCK:
         identification["matched_board"] = board_response(board)
@@ -3294,7 +3414,7 @@ async def inspect_from_photo(
     created = create_inspection(InspectionCreate(identification_id=identification_id))
     inspection = inspections[created["inspection_id"]]
 
-    for region_no, scan_x_mm, image in regions:
+    for index, (region_no, scan_x_mm, image) in enumerate(regions, start=1):
         ok, encoded = cv2.imencode(".png", image)
         if not ok:
             raise HTTPException(status_code=500, detail=f"Could not encode region {region_no}")
@@ -3302,7 +3422,9 @@ async def inspect_from_photo(
             inspection, region_no, scan_x_mm, encoded.tobytes(), ".png",
             time_module.perf_counter(), image_source="photo",
         )
+        set_photo_progress(progress_token, "preparing_regions", regions_received=index, total_regions=len(regions))
 
+    set_photo_progress(progress_token, "starting_inspection", regions_received=len(regions), total_regions=len(regions), inspection_id=created["inspection_id"])
     run_inspection(created["inspection_id"], background_tasks)
 
     return {
@@ -3322,7 +3444,13 @@ async def inspect_from_photo(
 @app.get("/inspections/{inspection_id}")
 def get_inspection(inspection_id: str):
 
-    inspection = get_inspection_or_404(inspection_id)
+    try:
+        inspection = persistence.cloud_inspection(inspection_id)
+    except RuntimeError as exc:
+        logger.exception("Could not read inspection from cloud")
+        raise HTTPException(status_code=503, detail="Could not read inspection from cloud") from exc
+    if inspection is None:
+        raise HTTPException(status_code=404, detail="Inspection not found")
 
     regions = [
         {
@@ -3406,7 +3534,13 @@ def get_inspections(
 
     results = []
 
-    for item in list(inspections.values()):
+    try:
+        cloud_records = persistence.cloud_inspections()
+    except RuntimeError as exc:
+        logger.exception("Could not read inspections from cloud")
+        raise HTTPException(status_code=503, detail="Could not read inspections from cloud") from exc
+
+    for item in cloud_records.values():
 
         if board_id and item["board_id"] != board_id:
             continue
@@ -3554,8 +3688,14 @@ def retry_machine_logs(inspection_id: str):
 @app.get("/stats")
 def get_stats():
 
+    try:
+        cloud_records = persistence.cloud_inspections()
+    except RuntimeError as exc:
+        logger.exception("Could not read inspection statistics from cloud")
+        raise HTTPException(status_code=503, detail="Could not read inspection statistics from cloud") from exc
+
     completed = [
-        item for item in list(inspections.values())
+        item for item in cloud_records.values()
         if item["status"] == "done"
     ]
 
@@ -3809,9 +3949,14 @@ def on_startup() -> None:
         name="inspectra-maintenance", daemon=True,
     ).start()
 
+    # AWS IoT Core MQTT (off unless INSPECTRA_IOT_ENABLED=1); connects in
+    # the background, never blocks startup.
+    iot_mqtt.link.start()
+
 
 def on_shutdown() -> None:
     _maintenance_stop.set()
+    iot_mqtt.link.stop()
     remaining = persistence.flush_dirty()
     if remaining:
         logger.error("%d record change(s) could not be saved to DynamoDB before shutdown", remaining)

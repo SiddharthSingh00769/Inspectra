@@ -191,8 +191,8 @@ export function retryMachineLogs(
   });
 }
 
-export function getBoards(): Promise<BoardList> {
-  return USE_MOCKS ? mock("boards.json") : request("/boards");
+export function getBoards({ cloud = false } = {}): Promise<BoardList> {
+  return USE_MOCKS ? mock("boards.json") : request(cloud ? "/boards?source=cloud" : "/boards");
 }
 
 /**
@@ -277,7 +277,8 @@ function goldenForm(upload: GoldenUpload): FormData {
  */
 export async function inspectFromPhoto(
   file: File,
-  boardId?: string
+  boardId?: string,
+  progressToken?: string,
 ): Promise<PhotoInspectionResponse> {
   if (USE_MOCKS) {
     throw new ApiError("Inspecting a photo needs the backend (mock mode is on).", 503);
@@ -286,8 +287,20 @@ export async function inspectFromPhoto(
   const form = new FormData();
   form.set("file", file);
   if (boardId) form.set("board_id", boardId);
+  if (progressToken) form.set("progress_token", progressToken);
 
   return request("/inspections/from-photo", { method: "POST", body: form });
+}
+
+export interface PhotoProgress {
+  phase: "identifying" | "preparing_regions" | "starting_inspection" | "not_identified" | "error";
+  regions_received?: number;
+  total_regions?: number;
+  inspection_id?: string;
+}
+
+export function getPhotoProgress(token: string): Promise<PhotoProgress> {
+  return request(`/photo-progress/${encodeURIComponent(token)}`);
 }
 
 const GOLDEN_NEEDS_BACKEND =
@@ -323,7 +336,7 @@ export async function registerFromGolden(
  * The backend has no live endpoint, so the live view combines
  * /health with the most recent inspection.
  */
-export async function getLiveStatus(): Promise<LiveStatus> {
+export async function getLiveStatus(preferredId?: string): Promise<LiveStatus> {
   const online = await getHealth();
 
   const empty: LiveStatus = {
@@ -336,17 +349,33 @@ export async function getLiveStatus(): Promise<LiveStatus> {
     received_regions: [],
     sorted_tray: null,
     error: null,
+    decision: null,
+    stitched_status: null,
+    identification_method: "unknown",
     last_decision: null,
   };
 
   if (!online) return empty;
 
-  const { inspections } = await getInspections();
+  const { inspections } = preferredId ? { inspections: [] } : await getInspections();
 
-  if (inspections.length === 0) return empty;
+  if (!preferredId && inspections.length === 0) return empty;
 
-  const selected = inspections.find((item) => item.status === "receiving" || item.status === "inspecting") ?? inspections[0];
-  const latest = await getInspectionById(selected.inspection_id);
+  const selected = preferredId ?? inspections[0].inspection_id;
+  const latest = await getInspectionById(selected);
+
+  let identificationMethod: LiveStatus["identification_method"] = "unknown";
+  if (latest.identification_id && !USE_MOCKS) {
+    try {
+      const identification = await request<{ result: { result: string } | null }>(
+        `/identifications/${encodeURIComponent(latest.identification_id)}`
+      );
+      if (identification.result?.result === "SKIPPED") identificationMethod = "selected";
+      else if (identification.result?.result === "MATCH") identificationMethod = "automatic";
+    } catch {
+      // Identification records may be memory-only and lost after restart.
+    }
+  }
 
   const lastDone = inspections.find((item) => item.status === "done");
 
@@ -360,6 +389,25 @@ export async function getLiveStatus(): Promise<LiveStatus> {
     received_regions: latest.regions.map((region) => region.region_no),
     sorted_tray: latest.sorted_tray,
     error: latest.error,
+    decision: latest.decision,
+    stitched_status: latest.stitched_image?.status ?? null,
+    identification_method: identificationMethod,
     last_decision: lastDone?.decision ?? null,
   };
+}
+
+/** A message received back from AWS IoT Core by the backend's MQTT client. */
+export interface IotMessage {
+  topic: string;
+  payload: Record<string, unknown>;
+  received_at: string;
+  inspection_id_matches: boolean;
+  duplicates: number;
+}
+
+/** The IoT Core messages for one inspection (enabled false: IoT is off). */
+export function getIotMessages(
+  inspectionId: string
+): Promise<{ enabled: boolean; messages: IotMessage[] }> {
+  return request(`/iot/messages?inspection_id=${encodeURIComponent(inspectionId)}`);
 }

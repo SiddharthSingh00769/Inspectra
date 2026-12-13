@@ -94,7 +94,32 @@ All modules use the same implementation: [`inspection/scan_plan.py`](../inspecti
 
 ### 1.3 Persistence and restarts
 
-Every record is in DynamoDB and every file in S3; nothing depends on the backend process staying up.
+Dashboard-facing inspection reads (`GET /inspections`, `GET /inspections/{id}`
+and `GET /stats`) read DynamoDB directly, using strongly consistent reads.
+They do not substitute the backend's in-memory working state when the cloud
+is unavailable; they return `503` instead. A change that has not yet been
+persisted is not visible there until its write succeeds. List and statistics
+requests scan the table, which incurs read capacity on each request; scans are
+not transactionally consistent snapshots across concurrent writes.
+
+The registered PCB list uses `GET /boards?source=cloud`, which scans the
+Boards table with strongly consistent reads and returns `503` on read failure.
+The default `GET /boards` continues to read the machine's in-memory working
+cache; changing the registered list does not remove a cached design used by
+an active inspection. The dashboard refreshes the cloud-backed list every
+three seconds, consuming DynamoDB read capacity.
+
+Golden-image duplicate checks and automatic identification also select their
+candidate designs from the current `Boards` table. A board deleted from
+DynamoDB is not a candidate for new checks, even while an older in-memory copy
+is still held for active work. Manual photo selection also requires a current
+cloud record. If DynamoDB cannot be read, these operations return `503`
+instead of matching against stale designs.
+
+Board and inspection records are stored in DynamoDB. Golden-board files and
+the annotated stitched inspection image are stored in S3; individual inspection
+region images and per-region annotated images are kept on the backend's local
+storage. Identification records may be memory-only as described below.
 
 | Table | Key | Holds |
 |-------|-----|-------|
@@ -449,7 +474,7 @@ curl -F board_name="Arduino UNO" -F width_mm=68.6 -F height_mm=53.3 -F descripti
 Also available:
 
 - `GET /boards/{board_id}`: one board, same fields. `404` if unknown.
-- `GET /boards/{board_id}/scan-plan`: the board's scan plan only. The simulator reads this to know where to stop the camera.
+- `GET /boards/{board_id}/scan-plan`: the board's scan plan only. A camera client can use this to determine capture positions.
 
 ---
 
@@ -534,7 +559,7 @@ The board is then the identified design: a `MATCH`, or the operator's choice aft
 
 **Endpoint:** `POST /inspections/{id}/regions`
 
-**Purpose:** Receives one camera-region image captured by the simulator and stores it.
+**Purpose:** Receives and stores one camera-region image.
 
 **Path Parameter:**
 
@@ -568,7 +593,7 @@ The file's content must match its extension. A non-image file renamed to `.png` 
 }
 ```
 
-The simulator uploads one image per planned region for each PCB inspection. Uploading the same region again replaces the earlier image.
+The camera client uploads one image per planned region for each PCB inspection. Uploading the same region again replaces the earlier image.
 
 **Errors:** `404` if the inspection is unknown. `409` if the inspection is no longer `receiving`. `400` if the region is not in the plan, `scan_x_mm` is too far from the plan, or the file type or content is invalid. `422` if the image is smaller than the region's minimum, or if it overlaps an already uploaded neighbouring region by less than `min_overlap` (retake it closer to the planned position). `413` if the file is too large.
 
@@ -1059,7 +1084,10 @@ Inspects a board from one photo, the way the machine would. The board is found i
 | `file` | yes | JPG, PNG or WEBP, up to 15 MB; the whole board on a plain background |
 | `width_mm`, `height_mm` | no | The board's size: then checked in mm against the design's registration, otherwise only its proportions are. Never changes the registration |
 | `board_id` | no | The operator's choice when identification is not a `MATCH`; refused if the photo's proportions (or size) do not fit it |
+| `progress_token` | no | Unique client-generated token (up to 256 characters) for observing preparation while this request is running |
 
 Response: the identification (as 3.12, with `source: "photo"` and `photo_url`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`.
+
+With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_regions`, `starting_inspection`, `not_identified`, or `error`. Region preparation may include `regions_received` and `total_regions`; `starting_inspection` also includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
 
 **Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.

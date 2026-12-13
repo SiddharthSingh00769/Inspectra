@@ -452,6 +452,40 @@ def load_all(kind: str) -> dict:
     return records
 
 
+def cloud_records(kind: str) -> dict:
+    """Read board or inspection records independently of the working cache.
+
+    A strongly consistent read makes externally deleted or updated items
+    visible on subsequent reads. A scan is not a transactional snapshot.
+    Storage errors propagate to the caller instead of serving stale data.
+    """
+    if kind not in ("board", "inspection"):
+        raise ValueError("Unsupported cloud record kind")
+    items = dynamodb_client.scan_all(table_name(kind), consistent_read=True)
+    records = {}
+    for item in items:
+        record = from_item(kind, item)
+        if record is not None:
+            records[record[key_name(kind)]] = record
+    return records
+
+
+def cloud_inspections() -> dict:
+    return cloud_records("inspection")
+
+
+def cloud_boards() -> dict:
+    return cloud_records("board")
+
+
+def cloud_inspection(record_id: str):
+    """Read one inspection from DynamoDB; None means it does not exist."""
+    item = dynamodb_client.get_record(
+        table_name("inspection"), {"inspection_id": record_id}, consistent_read=True
+    )
+    return from_item("inspection", item) if item is not None else None
+
+
 def fetch(kind: str, record_id: str):
     """One stored record, or None (also when DynamoDB cannot be read)."""
 

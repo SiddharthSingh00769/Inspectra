@@ -98,7 +98,7 @@ export default function OverviewPage() {
             ) : stats.isLoading ? (
               <p role="status" className="text-sm text-muted-foreground">Loading yield…</p>
             ) : (
-              <EmptyState title="No inspections yet" description="Run the simulator to see the yield." />
+              <EmptyState title="No inspections yet" description="Inspect a PCB to see the yield." />
             )}
           </CardContent>
         </Card>
@@ -161,7 +161,7 @@ export default function OverviewPage() {
               <CardTitle className="text-base">Recent inspections</CardTitle>
               <p className="text-xs text-muted-foreground">The last six boards through the machine.</p>
             </div>
-            <Link href="/results" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+            <Link href="/history" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
               View all <ArrowRight className="size-3.5" />
             </Link>
           </CardHeader>

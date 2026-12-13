@@ -39,10 +39,10 @@ const HERO_GLOW: Record<Decision, string> = {
 function BackLink() {
   return (
     <Link
-      href="/results"
+      href="/history"
       className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-primary"
     >
-      <ArrowLeft className="size-4" /> Back to results
+      <ArrowLeft className="size-4" /> Back to history
     </Link>
   );
 }

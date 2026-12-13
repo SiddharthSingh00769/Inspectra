@@ -83,7 +83,7 @@ function boardState(board: Board): { label: string; ready: boolean } {
 }
 
 function RegisteredBoards() {
-  const { data, isLoading, isError, error, refetch } = useBoards();
+  const { data, isLoading, isError, error, refetch } = useBoards({ refresh: true, cloud: true });
 
   return (
     <Card className="w-full max-w-4xl">
@@ -93,11 +93,13 @@ function RegisteredBoards() {
       <CardContent>
         {isLoading ? (
           <Loading label="Loading boards..." />
-        ) : isError ? (
+        ) : isError && !data ? (
           <ErrorState error={error} onRetry={() => refetch()} />
         ) : !data || data.boards.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No PCBs registered yet.</p>
+          <p className="text-sm text-muted-foreground">{isError ? "Could not refresh boards; showing the last successful update." : "No PCBs registered yet."}</p>
         ) : (
+          <>
+          {isError && <p role="status" className="text-sm text-decision-review">Could not refresh boards; showing the last successful update.</p>}
           <ul className="divide-y">
             {data.boards.map((board) => {
               const state = boardState(board);
@@ -133,6 +135,7 @@ function RegisteredBoards() {
               );
             })}
           </ul>
+          </>
         )}
       </CardContent>
     </Card>

@@ -182,10 +182,10 @@ def put_record(table_name: str, item: dict, key_name: str,
         raise _failure("save to", table_name, error) from error
 
 
-def scan_all(table_name: str) -> list:
+def scan_all(table_name: str, *, consistent_read: bool = False) -> list:
     """Every item of a table, all pages, Decimals converted back."""
 
-    request = {}
+    request = {"ConsistentRead": True} if consistent_read else {}
     items = []
 
     try:
@@ -202,11 +202,14 @@ def scan_all(table_name: str) -> list:
         raise _failure("scan of", table_name, error) from error
 
 
-def get_record(table_name: str, key: dict):
+def get_record(table_name: str, key: dict, *, consistent_read: bool = False):
     """One item by key, or None (RuntimeError when DynamoDB fails)."""
 
     try:
-        item = table(table_name).get_item(Key=key).get("Item")
+        options = {"Key": key}
+        if consistent_read:
+            options["ConsistentRead"] = True
+        item = table(table_name).get_item(**options).get("Item")
         return convert_decimals(item) if item is not None else None
 
     except (ClientError, BotoCoreError) as error:

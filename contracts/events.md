@@ -1,15 +1,15 @@
 # Inspectra node events (schema 1.1)
 
-Every machine node records what it does as events in one common format.
-The simulator writes them today. Physical nodes (Arduino conveyor,
-Raspberry Pi camera, servo tray) are meant to write the same events,
-setting only `simulation=False` and their own `device_id`.
+This describes the historical simulator event format for reference when
+integrating physical nodes. The simulator application and audit CLI have
+been removed; the schema does not imply that physical nodes currently emit
+these events. Physical nodes would use `simulation=False` and their own
+`device_id`.
 
 - Code: `backend/event_logger/event_schema.py` (`create_event`) and
   `event_service.py` (`EventLogger`, `RunEvents`)
-- Audit: `python -m sim audit <run_dir> [--api URL] [--show PCB-001]`
 
-## Run folder
+## Historical run folder
 
 ```text
 sim/output/runs/<run_id>/       visual simulator (2D, headless)

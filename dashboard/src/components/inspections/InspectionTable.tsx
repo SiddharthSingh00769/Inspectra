@@ -48,7 +48,7 @@ export function InspectionTable({
       <EmptyState
         icon={SearchX}
         title="No inspections found"
-        description="Try other filters, or run the simulator to inspect some boards."
+        description="Try other filters, or inspect a PCB to see results."
       />
     );
   }

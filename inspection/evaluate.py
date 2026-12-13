@@ -15,8 +15,7 @@ recall, a confusion matrix and board-level rates.
 
 Settings start from the cv section of config/machine.yaml. Captures
 are generated once and reused for every settings variant, so a sweep
-compares like with like. Needs the simulator's requirements
-(sim/requirements.txt).
+compares like with like. Uses the shared root requirements.txt.
 """
 
 from __future__ import annotations

@@ -66,6 +66,7 @@ export interface Timings {
 /** GET /inspections/{id} */
 export interface InspectionDetail {
   inspection_id: string;
+  identification_id?: string | null;
   board_id: string;
   status: InspectionStatus;
   regions_received: number;

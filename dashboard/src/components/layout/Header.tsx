@@ -40,9 +40,10 @@ export function Header() {
   const { data: online, isLoading } = useHealth();
   const pathname = usePathname();
   const page = navigation.find(
-    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
+    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`) ||
+      (item.href === "/history" && (pathname === "/results" || pathname.startsWith("/results/")))
   );
-  const isDetail = page && pathname !== page.href;
+  const isDetail = page && pathname !== page.href && pathname !== "/results";
 
   return (
     <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-foreground/6 bg-background/70 px-4 backdrop-blur-xl md:px-8">

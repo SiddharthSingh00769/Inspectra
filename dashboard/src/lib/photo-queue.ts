@@ -26,6 +26,7 @@ export interface Photo {
   /** Design to inspect it as; "" = identify automatically. */
   boardId: string;
   response?: PhotoInspectionResponse;
+  progressToken?: string;
   error?: string;
   /** "inspecting" only: the inspection is stored in the cloud (isStored) or failed. */
   finished?: boolean;
@@ -145,9 +146,10 @@ async function waitUntilStored(key: string, inspectionId: string) {
 async function inspectOne(key: string) {
   const photo = state.photos.find((item) => item.key === key);
   if (!photo) return; // removed meanwhile
-  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false });
+  const progressToken = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false, progressToken });
   try {
-    const response = await inspectFromPhoto(photo.file, photo.boardId || undefined);
+    const response = await inspectFromPhoto(photo.file, photo.boardId || undefined, progressToken);
     updatePhoto(key, {
       response,
       state: response.inspection_id ? "inspecting" : "not_identified",

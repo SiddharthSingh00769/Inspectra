@@ -16,9 +16,10 @@ import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
 
 /**
- * How often the data pages (Overview, Live Monitoring, Inspection Results,
+ * How often the data pages (Overview, Live Monitoring,
  * History, Analytics and an inspection's detail page) fetch fresh data.
- * Inspect Photos and PCB Registration do not poll on this schedule.
+ * Inspect Photos does not poll on this schedule. PCB Registration polls its
+ * cloud-backed board list separately.
  */
 export const REFRESH_INTERVAL_MS = 3_000;
 const liveRefresh = { staleTime: 0, refetchInterval: REFRESH_INTERVAL_MS, refetchIntervalInBackground: true };
@@ -70,18 +71,20 @@ export function useInspection(id: string, { refreshAlways = false } = {}) {
 }
 
 /** Registered boards; with refresh, fetched every REFRESH_INTERVAL_MS. */
-export function useBoards({ refresh = false } = {}) {
+export function useBoards({ refresh = false, cloud = false } = {}) {
   return useQuery({
-    queryKey: ["boards"],
-    queryFn: getBoards,
+    queryKey: ["boards", { cloud }],
+    queryFn: () => getBoards({ cloud }),
     refetchInterval: refresh ? REFRESH_INTERVAL_MS : false,
+    refetchIntervalInBackground: refresh,
+    staleTime: refresh ? 0 : undefined,
   });
 }
 
-export function useLiveStatus() {
+export function useLiveStatus(preferredId?: string) {
   return useQuery({
-    queryKey: ["live-status"],
-    queryFn: getLiveStatus,
+    queryKey: ["live-status", preferredId],
+    queryFn: () => getLiveStatus(preferredId),
     ...liveRefresh,
   });
 }

@@ -17,6 +17,9 @@ export interface LiveStatus {
   received_regions: number[];
   sorted_tray: "PASS" | "FAIL" | null;
   error: string | null;
+  decision: Decision | null;
+  stitched_status: "uploaded" | "failed" | null;
+  identification_method: "automatic" | "selected" | "unknown";
   /** Decision of the most recent completed inspection. */
   last_decision: Decision | null;
 }

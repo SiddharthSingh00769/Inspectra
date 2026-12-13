@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ExternalLink,
@@ -27,6 +28,7 @@ import {
   type Photo,
 } from "@/lib/photo-queue";
 import { useBoards, useInspection } from "@/hooks/use-inspection";
+import { getIotMessages } from "@/lib/api";
 import {
   ACCEPTED_EXTENSIONS,
   validateImageFile,
@@ -80,7 +82,7 @@ function DesignSelect({
  * not lose them while any is still being inspected.
  */
 export default function InspectPage() {
-  const boards = useBoards();
+  const boards = useBoards({ refresh: true, cloud: true });
   const ready = (boards.data?.boards ?? []).filter((board) => board.references_complete);
 
   const { photos, running } = usePhotoQueue();
@@ -407,6 +409,50 @@ function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
       <Link href={`/results/${id}`} className="inline-flex items-center gap-1 text-primary hover:underline">
         {id} <ExternalLink className="size-3" />
       </Link>
+      {data?.status === "done" && <IotMessageLine id={id} />}
+    </div>
+  );
+}
+
+/**
+ * The MQTT message for this inspection as received back through AWS IoT
+ * Core (the same payload the AWS MQTT test client shows). Nothing is shown
+ * when IoT is off on the backend.
+ */
+function IotMessageLine({ id }: { id: string }) {
+  const { data } = useQuery({
+    queryKey: ["iot-messages", id],
+    queryFn: () => getIotMessages(id),
+    // Polls until the message has come back, then stops.
+    refetchInterval: (query) =>
+      query.state.data && (!query.state.data.enabled || query.state.data.messages.length > 0)
+        ? false
+        : 2_000,
+  });
+
+  if (!data?.enabled) return null;
+  const message = data.messages[data.messages.length - 1];
+
+  if (!message) {
+    return (
+      <span className="basis-full inline-flex items-center gap-1.5 text-muted-foreground">
+        <Loader2 className="size-3 animate-spin" /> Waiting for the AWS IoT Core message...
+      </span>
+    );
+  }
+
+  return (
+    <div className="basis-full space-y-1">
+      <p className="text-muted-foreground">
+        AWS IoT Core message received on <span className="font-mono">{message.topic}</span> at{" "}
+        {message.received_at}
+        {!message.inspection_id_matches && (
+          <span className="text-decision-fail"> (inspection ID in topic and payload differ)</span>
+        )}
+      </p>
+      <pre className="overflow-x-auto rounded bg-muted p-2 font-mono text-[11px]">
+        {JSON.stringify(message.payload, null, 2)}
+      </pre>
     </div>
   );
 }

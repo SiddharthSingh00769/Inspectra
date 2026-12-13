@@ -5,7 +5,6 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
-  ClipboardList,
   History,
   LayoutDashboard,
   PlusCircle,
@@ -34,7 +33,6 @@ export const navigationGroups: { title: string; items: NavItem[] }[] = [
     title: "Inspect",
     items: [
       { name: "Inspect Photos", href: "/inspect", icon: ScanSearch },
-      { name: "Inspection Results", href: "/results", icon: ClipboardList },
       { name: "History", href: "/history", icon: History },
       { name: "Analytics", href: "/analytics", icon: BarChart3 },
     ],
@@ -61,7 +59,8 @@ export function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
             {group.items.map((item) => {
               const Icon = item.icon;
               const active =
-                pathname === item.href || pathname.startsWith(`${item.href}/`);
+                pathname === item.href || pathname.startsWith(`${item.href}/`) ||
+                (item.href === "/history" && (pathname === "/results" || pathname.startsWith("/results/")));
 
               return (
                 <Link
