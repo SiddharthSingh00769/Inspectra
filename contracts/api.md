@@ -29,7 +29,7 @@ The backend communicates with:
 - **Image sizes are free.** Region and reference images may have any pixel size at or above the board's minimum (`processing.min_px_per_mm`). They are resampled to the canonical resolution (`processing.px_per_mm`) and aligned before comparison.
 - **Coordinates:** board millimetres have their origin at the board's top-left corner, X along the direction of camera travel.
 - **Storage keys** (`s3_key`, `reference_regions`, `annotated_images`) are S3 object keys in the bucket, laid out per board and per inspection:
-  - `boards/{board_id}/golden/`: the golden image (`golden.<ext>`) and the straightened board (`golden_board.png`);
+  - `boards/{board_id}/golden/`: the straightened board (`golden_board.png`); older registrations may also have the original image (`golden.<ext>`);
   - `boards/{board_id}/references/region_{n}.<ext>`: golden references;
   - `inspections/{id}/regions/region_{n}.<ext>`: the camera's region images;
   - `inspections/{id}/annotated/region_{n}.png`: annotated results;
@@ -126,12 +126,11 @@ storage. Identification records may be memory-only as described below.
 | `Boards` | `board_id` | registered designs: size, scan plan, golden-reference keys and metadata, golden-image analysis |
 | `Inspections` | `inspection_id` | the whole inspection: status, scan plan, region metadata, decision, defects, CV candidates, model version, timings, sorting, `machine_logs`, error |
 | `InspectraIdentifications` | `identification_id` | overview sweeps and photo identifications. **Optional, not yet created**: while it does not exist, identifications are kept in memory only (see below) |
-| `InspectraMachineEvents` | `inspection_id` + `event_key` | machine-node events (3.9a) |
 
 - **Creating** a board, inspection or identification answers `503` if DynamoDB did not store it, and `409` if a record with that ID already exists (also one this process has not seen): nothing is accepted that a restart would lose, and nothing is overwritten.
 - **Uploaded images** (golden image, references, region images, overview frames) are stored in S3 before they are recorded; if S3 refuses one the upload answers `503` and can be sent again.
 - **Changes** to existing records (status, results, sorting, log status) and **files the backend makes** (annotated images) are retried in the background when DynamoDB or S3 fails, from the latest state; a delayed retry never overwrites a newer change. The result of an inspection is never dropped because a write failed.
-- **On startup** the backend reloads every record from DynamoDB. Inspections that were `inspecting` when it stopped become `error` with an explanation and FAILED machine events; they are not rerun automatically, but their images are in S3, so `POST /inspections/{id}/run` runs them again. Identifications that were `processing` become `failed`. Machine-log and file uploads still pending are retried. `GET /health` reports this under `storage` (`records_loaded`, `unsaved_changes`, `recovery`).
+- **On startup** the backend reloads records from DynamoDB. Inspections that were `inspecting` become `error` and are not rerun automatically; retrying requires the input image to remain available on the backend. Identifications that were `processing` become `failed`. Pending image uploads are retried. `GET /health` reports recovery under `storage`.
 - **Identifications without their table.** `InspectraIdentifications` (partition key `identification_id`, String; no sort key, no index; on-demand capacity) does not exist yet. Until it is created, identification records are kept in memory only: identification and photo inspection work normally, nothing is reported as saved, no writes are retried, and `GET /health` lists `"memory_only": {"identification": "<reason>"}`. After a restart those identifications are gone (`404`); the boards and inspections they led to are not. Set `INSPECTRA_IDENTIFICATIONS_TABLE` to another table name, or to an empty value to run memory-only on purpose.
 - **Large records.** DynamoDB refuses items over 400 KB. A record above ~350 KB keeps its largest fields in S3 as JSON (`{boards|inspections|identifications}/{id}/record/{field}.json`) with `{"__s3_json__": "<key>"}` in their place; they are read back when the record is loaded. If S3 cannot be read the load is retried, never completed without them.
 - **A registration that fails** (from a golden image) removes its board record and the files it had stored, locally and in S3; only that request wrote under its freshly assigned ID. A design is never inspectable before all its golden references are stored.
@@ -141,7 +140,7 @@ storage. Identification records may be memory-only as described below.
 **S3 layout** (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`):
 
 ```text
-boards/{board_id}/golden/golden.{ext}            original golden image
+boards/{board_id}/golden/golden.{ext}            original image (older registrations only)
 boards/{board_id}/golden/golden_board.png        straightened, at camera.canonical_px_per_mm
 boards/{board_id}/references/region_{n}.{ext}    golden reference per camera region
 inspections/{id}/regions/region_{n}.{ext}        captured region images
@@ -426,7 +425,7 @@ Fields: `file` (image), `width_mm`, `height_mm` (all required). Registers nothin
 Fields: `board_name`, `file`, `width_mm`, `height_mm` (required) and `description` (optional, up to 500 characters). After the checks above, the backend:
 
 1. assigns the `board_id`;
-2. stores the original image (`boards/{id}/golden/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`boards/{id}/golden/golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px) in S3;
+2. stores the straightened board normalised to `canonical_px_per_mm` (`boards/{id}/golden/golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px) in S3; the original upload is not retained for new registrations;
 3. records a single-image plan for compatibility with existing records;
 4. keeps the identification profile. No region reference images are created.
 
@@ -728,9 +727,23 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
 - Alignment (`inspection/preprocess.py`): ORB features on colour-independent structure images, RANSAC, a similarity or a full affine (scale per axis, shear) whichever fits clearly better, within plausible limits; ECC on grey levels as the fallback. A region that cannot be aligned, or whose capture covers less than its reference, is a `review_reasons` entry.
 - A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `review_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
 - `review_reasons`: why the decision is `REVIEW` (empty otherwise), e.g. `"Region 3 could not be aligned: ..."` or `"2 visual difference(s) from the golden reference not classified by the AI (region 3)"`.
-- `annotated_images`: storage keys of the annotated region images, one per region, in region order; `annotated_image_urls` are the matching URLs.
+- `annotated_images`: for whole-board inspections, the final annotated image key; for older region inspections, the annotated region keys. `annotated_image_urls` are the matching URLs.
+- `annotated_preview_url`: for an active whole-board inspection, a temporary backend-local annotated image URL as soon as annotation is complete. It can be displayed while `stitched_image` is still being uploaded; it is not persisted in DynamoDB and may be unavailable after a restart or on a different backend instance. The final S3 image remains in `stitched_image`.
+- The backend retains final annotated S3 images locally for 24 hours after its last local serve. A periodic cleanup removes an idle copy only when DynamoDB reports a successful upload and S3 still has an object of the same size. Subsequent requests download it from S3 again. For new whole-board inspections, the temporary input is removed after the final image and its DynamoDB record are confirmed saved; failed or pending uploads keep the input for recovery. Older inspection files are not removed by this policy.
 
 ---
+
+## Inspection completion notifications
+
+`GET /events/inspections` is a Server-Sent Events stream. When this backend
+process successfully saves a completed inspection to DynamoDB it sends
+`event: inspection-completed` with `data: changed`. The event contains no
+inspection data: clients refresh their cloud-backed history and statistics.
+The stream sends keepalives and is best-effort; clients reconnect and refresh
+on reconnection, and poll every 60 seconds as a fallback. Notifications are
+local to the backend process, so multi-worker or multi-instance deployments
+may rely on the fallback unless a shared event transport is configured.
+Direct DynamoDB edits do not emit these events.
 
 ## 3.8 Get Inspection History
 
@@ -779,143 +792,11 @@ GET /inspections?board_id=PCB-001&decision=FAIL&from=2026-12-04&to=2026-12-04
 
 ## 3.9 Record PCB Segregation
 
-**Endpoint:** `POST /inspections/{id}/sorted`
+`POST /inspections/{id}/sorted` records the selected PASS or FAIL tray for a completed inspection. REVIEW results route to FAIL. This records a sorting confirmation; it does not operate physical hardware. The response includes the decision, tray, timestamp and `machine_logs: null`. The current backend does not write machine-event records or CSV logs.
 
-**Purpose:** Records the tray in which the simulated conveyor system placed the inspected PCB. Can be recorded only once per inspection.
+## 3.9b Retry Annotated Image Upload
 
-**Path Parameter:**
-
-- `id`: Inspection ID.
-
-**Request Body:**
-
-```json
-{
-  "tray": "FAIL"
-}
-```
-
-Possible tray values:
-
-- `PASS`
-- `FAIL`
-
-`REVIEW` decisions must be routed to the `FAIL` tray.
-
-**Success Response: `200 OK`**
-
-```json
-{
-  "inspection_id": "INS-001",
-  "decision": "FAIL",
-  "sorted_tray": "FAIL",
-  "status": "sorting_recorded",
-  "sorted_at": "2026-12-04T10:31:00Z",
-  "machine_logs": {
-    "status": "uploaded",
-    "total_files": 4,
-    "uploaded_files": {
-      "input": {
-        "local_path": "storage/machine_logs/INS-001/input_log.csv",
-        "s3_key": "inspections/INS-001/input_log.csv",
-        "s3_uri": "s3://inspectra-pcb-storage-2026/inspections/INS-001/input_log.csv",
-        "events": 1
-      }
-    },
-    "failed_files": {},
-    "event_counts": { "conveyor": 2, "camera": 7, "tray": 2, "input": 1 },
-    "missing_events": [],
-    "error": null,
-    "attempted_at": "2026-12-04T10:31:01Z"
-  }
-}
-```
-
-(`uploaded_files` lists all four nodes; one is shown.)
-
-**Sorting is not needed for the machine logs.** They are uploaded automatically when the inspection completes (see [3.9a](#39a-machine-node-event-logs)). Recording the tray adds the tray node's `pcb_sorted` event and uploads the four CSVs again, overwriting the same keys, so they include the sort. **The sort is recorded whatever happens to the logs**: an S3 or DynamoDB failure only shows in `machine_logs`:
-
-- `status`: `uploaded` (all four files in S3, every expected event present), `incomplete` (all four in S3, but expected events are missing, listed in `missing_events` as `node:operation`), or `failed` (at least one file not uploaded, listed in `failed_files` with the reason; or events still not saved to DynamoDB, in which case nothing is built or uploaded and `error` says so).
-- `uploaded_files` lists only files S3 accepted; `total_files` is their number.
-
-`GET /inspections/{id}` returns the same `machine_logs` object: `null` until the inspection is `done` and its automatic upload has run (a moment after `done`), and for inspections that ended in `error`.
-
-**Errors:** `409` if the inspection is not `done` or was already sorted (sorting happens once; retry a failed log upload with 3.9b). `400` if the tray does not match the decision.
-
----
-
-## 3.9a Machine-Node Event Logs
-
-The backend records one event per workflow step, per machine node, in the DynamoDB table `InspectraMachineEvents` (partition key `inspection_id`, sort key `event_key` = `timestamp#event_id`). **These are backend workflow events, not hardware signals**: no sensor, camera, motor or actuator confirms them. Events the backend records itself carry `"source": "backend_workflow"` in `details`.
-
-| Node | Operation | Status | When |
-|------|-----------|--------|------|
-| `input` | `inspection_created` | SUCCESS | `POST /inspections` (also via `/inspections/from-photo`) |
-| `camera` | `image_captured` | SUCCESS | each region image stored; `details.image_source` is `region_upload` or `photo` (cut from one photo). Rejected uploads are not logged. |
-| `conveyor` | `conveyor_started` | SUCCESS | `POST /inspections/{id}/run` accepted |
-| `camera` | `inspection_processing_started` | STARTED | background processing begins |
-| `camera` | `inspection_processing_completed` | SUCCESS / FAILED | result stored / processing failed (`details.error`) |
-| `conveyor` | `conveyor_stopped` | SUCCESS / FAILED | after processing ends |
-| `tray` | `tray_assigned` | SUCCESS | result stored: the tray the decision routes the board to (`details.tray`, REVIEW → FAIL, `physical_sorting_confirmed: false`) |
-| `tray` | `pcb_sorted` | SUCCESS | only if `POST /inspections/{id}/sorted` is called (optional) |
-
-A re-run after an error logs the run events again. Timestamps are UTC with microseconds (`2026-12-04T10:31:00.123456Z`) and strictly increasing, so events read back in the order they happened.
-
-**Logging never changes an inspection.** If DynamoDB cannot be reached, the request succeeds as usual; the event is kept in memory and retried (same `event_id`, conditional write, so never stored twice) before the next event of that inspection and before its logs are built. Pending events are kept in memory only: they are lost if the backend stops before DynamoDB is reachable again.
-
-**CSV logs.** Four files per inspection, `input_log.csv`, `camera_log.csv`, `conveyor_log.csv` and `tray_log.csv`, with columns `timestamp, event_id, inspection_id, node_id, operation, status, details` (`details` as JSON). Each file has its header even when its node has no events; an empty file means no events, never success. They are written to `{storage}/machine_logs/{inspection_id}/` and uploaded to `s3://{bucket}/inspections/{inspection_id}/{node}_log.csv` (bucket `INSPECTRA_S3_BUCKET`, default `inspectra-pcb-storage-2026`, region `ap-south-1`) **automatically, for every inspection that completes (`done`)**, in the background right after its result is stored; no operator action is needed. Each upload rebuilds them from DynamoDB and overwrites the same keys. Inspections that end in `error` get the FAILED events above but no upload.
-
-**Stitched input image.** With the CSVs, every completed inspection's input region images (as uploaded, at the camera positions they report) are stitched into one board image at `camera.canonical_px_per_mm` (`inspection/stitch.py`), saved as `{storage}/inspections/{inspection_id}/stitched.png` (served at `/files/inspections/{inspection_id}/stitched.png`) and uploaded to `s3://{bucket}/inspections/{inspection_id}/stitched.png`. `GET /inspections/{id}` reports it as `stitched_image`, `null` until the upload has run:
-
-```json
-"stitched_image": {
-  "status": "uploaded",
-  "s3_key": "inspections/INS-001/stitched.png",
-  "s3_uri": "s3://inspectra-pcb-storage-2026/inspections/INS-001/stitched.png",
-  "image_url": "/files/inspections/INS-001/stitched.png",
-  "stitching_status": "ok",
-  "width_px": 2120,
-  "height_px": 1080,
-  "error": null,
-  "attempted_at": "2026-12-10T10:00:00Z"
-}
-```
-
-`status` is `uploaded` or `failed` (with `error`). `stitching_status`: `ok`, `low_quality` (a joint placed from the camera positions alone) or `failed` (neighbouring frames overlap too little). A failure never changes the inspection's result.
-
----
-
-## 3.9b Retry the Log Upload
-
-**Endpoint:** `POST /inspections/{id}/machine-logs`
-
-Builds the four CSVs again and uploads them, for a completed (`done`) inspection whose `machine_logs.status` is `failed` or `incomplete`. Saves pending events first and records no new event, so retrying duplicates nothing. The stitched image is uploaded again too if it is not in S3 yet (the saved PNG is reused).
-
-**Success Response: `200 OK`:** `{"inspection_id": "INS-001", "machine_logs": { ... as in 3.9 }, "stitched_image": { ... }}`. A retry that fails again is still `200`, with `status: "failed"`.
-
-**Errors:** `404` unknown inspection; `409` if it is not `done`.
-
----
-
-## 3.9c Machine Events API
-
-For machine nodes or tools that report their own events. The backend records the workflow events in 3.9a itself; normal operation needs no call here.
-
-`POST /machine-events` (`201`):
-
-```json
-{
-  "inspection_id": "INS-001",
-  "node_id": "camera",
-  "operation": "image_captured",
-  "status": "SUCCESS",
-  "details": { "region_no": 1 }
-}
-```
-
-`node_id` is `input`, `camera`, `conveyor` or `tray`; `status` is `STARTED`, `SUCCESS` or `FAILED`; `operation` 1–100 characters. The backend sets `event_id` and `timestamp` and returns `{"message": ..., "event": {...}}`. Errors: `422` invalid fields, `503` DynamoDB unavailable (retry), `409` duplicate event.
-
-`GET /machine-events/{inspection_id}?node_id=camera` (`node_id` optional): `{"inspection_id", "node_id", "total_events", "events": [...]}`, oldest first. Errors: `422` invalid `node_id`, `503` DynamoDB unavailable.
+`POST /inspections/{id}/machine-logs` retains its existing URL for compatibility. For a completed inspection it retries the final annotated image upload when needed and returns `stitched_image` and `machine_logs: null`.
 
 ---
 
@@ -1085,7 +966,7 @@ Finds the board in one photo and identifies it among designs with a whole-board 
 | `board_id` | no | The operator's choice when identification is not a `MATCH`; refused if the photo's proportions (or size) do not fit it |
 | `progress_token` | no | Unique client-generated token (up to 256 characters) for observing preparation while this request is running |
 
-Response: the identification (as 3.12, with `source: "photo"` and `photo_url`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`.
+Response: the identification (as 3.12, with `source: "photo"`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`. New photo identifications do not retain the original upload or a separate straightened identification image, so their `photo_url` and `board_image_url` are null. The temporary inspection input is removed after the final annotated image is confirmed in S3.
 
 With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_image`, `starting_inspection`, `not_identified`, or `error`. `starting_inspection` includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
 

@@ -16,7 +16,6 @@ import {
 
 import {
   addPhotos,
-  clearIfSettled,
   clearPhotos,
   inspectAll,
   isStored,
@@ -90,10 +89,6 @@ export default function InspectPage() {
   const [rejected, setRejected] = useState<string[]>([]);
   const [dragging, setDragging] = useState(false);
   const [inputKey, setInputKey] = useState(0);
-
-  // Leaving the page keeps the photos while any is still being
-  // inspected; once all have finished, they are cleared.
-  useEffect(() => () => clearIfSettled(), []);
 
   function addFiles(files: FileList | File[]) {
     const added: Photo[] = [];
@@ -378,7 +373,7 @@ function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
   const { data, isError, error } = useInspection(id);
   const stored = data ? isStored(data) : false;
 
-  // Tells the queue this photo is finished, so leaving the page may clear it.
+  // Tells the queue this photo has finished its cloud upload attempt.
   useEffect(() => {
     if (stored) markFinished(photoKey);
   }, [stored, photoKey]);

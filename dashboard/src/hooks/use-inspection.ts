@@ -15,13 +15,12 @@ import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
 
 /**
- * How often the data pages (Overview, Live Monitoring,
- * History, Analytics and an inspection's detail page) fetch fresh data.
- * Inspect Photos does not poll on this schedule. PCB Registration polls its
- * cloud-backed board list separately.
+ * Live Monitoring and inspection details use a short refresh. Dashboard
+ * summaries use a slower fallback and refresh when the backend sends an event.
  */
 export const REFRESH_INTERVAL_MS = 3_000;
 const liveRefresh = { staleTime: 0, refetchInterval: REFRESH_INTERVAL_MS, refetchIntervalInBackground: true };
+const dashboardRefresh = { staleTime: 0, refetchInterval: 60_000, refetchIntervalInBackground: true };
 
 export function useHealth() {
   return useQuery({
@@ -35,7 +34,7 @@ export function useDashboardStats() {
   return useQuery({
     queryKey: ["stats"],
     queryFn: getDashboardStats,
-    ...liveRefresh,
+    ...dashboardRefresh,
   });
 }
 
@@ -43,7 +42,7 @@ export function useInspections(filters: InspectionFilters = {}) {
   return useQuery({
     queryKey: ["inspections", filters],
     queryFn: () => getInspections(filters),
-    ...liveRefresh,
+    ...dashboardRefresh,
   });
 }
 
@@ -61,8 +60,10 @@ export function useInspection(id: string, { refreshAlways = false } = {}) {
     staleTime: refreshAlways ? 0 : undefined,
     refetchIntervalInBackground: refreshAlways,
     refetchInterval: (query) => {
-      if (refreshAlways) return REFRESH_INTERVAL_MS;
       const data = query.state.data;
+      if (refreshAlways) {
+        return data?.status === "inspecting" || (data?.status === "done" && !data.stitched_image) ? 1_000 : REFRESH_INTERVAL_MS;
+      }
       if (data?.status === "receiving" || data?.status === "inspecting") return 2_000;
       return data?.status === "done" && data.stitched_image == null ? 2_000 : false;
     },

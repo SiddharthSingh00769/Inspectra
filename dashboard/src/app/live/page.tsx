@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, LoaderCircle, Radio } from "lucide-react";
+import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, Images, LoaderCircle, Radio } from "lucide-react";
 import { cn } from "cn";
 
 import { useBoards, useLiveStatus } from "@/hooks/use-inspection";
@@ -131,6 +131,7 @@ export default function LivePage() {
   const waiting = Boolean(preferredId && !currentData);
   const steps = pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined);
   const completedStages = steps.filter((step) => step.state === "done").length;
+  const completedPhotos = queue.photos.filter((item) => item.inspectionStatus === "done").length;
 
   return (
     <div className="space-y-6">
@@ -149,7 +150,11 @@ export default function LivePage() {
         <>
           {isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
           {isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
-          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4">
+          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
+            <Metric label="Photos inspected" icon={Images}>
+              <p className="text-lg font-semibold tabular-nums" aria-live="polite">{completedPhotos} / {queue.photos.length} completed</p>
+              <p className="mt-1 text-xs text-muted-foreground">Photos in this browser&apos;s queue</p>
+            </Metric>
             <Metric label="Inspection ID" icon={Fingerprint}>
               <p className="break-all font-mono text-lg font-semibold">{preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
             </Metric>

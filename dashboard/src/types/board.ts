@@ -167,7 +167,8 @@ export interface GoldenUpload {
 }
 
 export interface GoldenRecord {
-  image_url: string;
+  /** Older registrations may have an original upload; new ones do not. */
+  image_url: string | null;
   board_image_url: string;
   analysis: GoldenAnalysis;
   features: DesignFeatures;

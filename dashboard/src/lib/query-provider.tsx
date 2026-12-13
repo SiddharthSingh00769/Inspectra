@@ -1,7 +1,9 @@
 "use client";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
+
+import { API_URL, USE_MOCKS } from "@/lib/api";
 
 export function QueryProvider({
   children,
@@ -20,6 +22,21 @@ export function QueryProvider({
         },
       })
   );
+
+  useEffect(() => {
+    if (USE_MOCKS) return;
+
+    const source = new EventSource(`${API_URL}/events/inspections`);
+    const refresh = () => {
+      void queryClient.invalidateQueries({ queryKey: ["stats"] });
+      void queryClient.invalidateQueries({ queryKey: ["inspections"] });
+    };
+
+    // Refresh after reconnect as well, since events can be missed offline.
+    source.addEventListener("inspection-completed", refresh);
+    source.addEventListener("open", refresh);
+    return () => source.close();
+  }, [queryClient]);
 
   return (
     <QueryClientProvider client={queryClient}>

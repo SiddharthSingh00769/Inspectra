@@ -151,6 +151,7 @@ export default function InspectionDetailPage() {
   }
 
   const cvCount = (data.cv_candidates ?? []).length;
+  const annotatedImage = data.stitched_image?.image_url ?? data.annotated_preview_url;
 
   return (
     <div className="space-y-6">
@@ -227,11 +228,13 @@ export default function InspectionDetailPage() {
         </CardHeader>
         <CardContent>
           {data.comparison_mode === "whole_board" ? (
-            data.stitched_image?.image_url ? (
-              // This is the aligned and annotated whole-board image saved by the backend.
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={resolveImageUrl(data.stitched_image.image_url)} alt="Inspected PCB with detected differences marked" className="mx-auto h-auto max-h-[75vh] w-auto max-w-full rounded-lg border border-foreground/10" />
-            ) : <p className="text-sm text-muted-foreground">The annotated board image will appear after inspection.</p>
+            annotatedImage ? (
+              <div className="space-y-3">
+                {data.stitched_image?.status !== "uploaded" && <p role="status" className="text-xs text-muted-foreground">{data.stitched_image?.status === "failed" ? "Showing the local image; cloud upload failed and may be retried." : "Annotation complete. Saving the image to the cloud…"}</p>}
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img src={resolveImageUrl(annotatedImage)} alt="Inspected PCB with detected differences marked" className="mx-auto h-auto max-h-[75vh] w-auto max-w-full rounded-lg border border-foreground/10" />
+              </div>
+            ) : <p className="text-sm text-muted-foreground">The annotated board image will appear as soon as it is ready.</p>
           ) : <RegionViewer
             regions={data.regions}
             totalRegions={data.total_regions}

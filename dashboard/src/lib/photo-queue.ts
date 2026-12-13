@@ -8,8 +8,8 @@ import type { InspectionDetail, PhotoInspectionResponse } from "@/types/inspecti
 /**
  * The Inspect Photos queue. It lives outside the page, so the photos (and
  * the inspection run working through them) survive switching to another
- * tab and back. Once every photo has finished, leaving the page clears
- * it (clearIfSettled). A full page reload starts empty.
+ * tab and back, including after inspections finish. Clear all removes
+ * the queue; a full page reload also starts empty.
  *
  * Photos are inspected strictly one at a time: the next photo is sent
  * only once the previous inspection is complete and stored in the cloud
@@ -30,6 +30,8 @@ export interface Photo {
   error?: string;
   /** "inspecting" only: the inspection is stored in the cloud (isStored) or failed. */
   finished?: boolean;
+  /** Last terminal inspection status, independent of cloud image upload. */
+  inspectionStatus?: "done" | "error";
 }
 
 interface QueueState {
@@ -99,19 +101,6 @@ export function markFinished(key: string) {
   if (photo && !photo.finished) updatePhoto(key, { finished: true });
 }
 
-function settled(photo: Photo) {
-  return (
-    photo.state === "not_identified" ||
-    photo.state === "error" ||
-    (photo.state === "inspecting" && photo.finished === true)
-  );
-}
-
-/** Leaving the page: clear the cards only if nothing is left to finish. */
-export function clearIfSettled() {
-  if (!state.running && state.photos.every(settled)) clearPhotos();
-}
-
 const POLL_MS = 3_000;
 // Stop waiting for the cloud upload this long after the decision (the
 // backend retries failed uploads on its own), or after this long overall.
@@ -129,6 +118,12 @@ async function waitUntilStored(key: string, inspectionId: string) {
     if (!state.photos.some((photo) => photo.key === key)) return; // removed meanwhile
     try {
       const inspection = await getInspectionById(inspectionId);
+      if (inspection.status === "done" || inspection.status === "error") {
+        const photo = state.photos.find((item) => item.key === key);
+        if (photo && photo.inspectionStatus !== inspection.status) {
+          updatePhoto(key, { inspectionStatus: inspection.status });
+        }
+      }
       if (isStored(inspection)) break;
       if (inspection.status === "done") {
         doneAt ??= Date.now();
@@ -147,7 +142,7 @@ async function inspectOne(key: string) {
   const photo = state.photos.find((item) => item.key === key);
   if (!photo) return; // removed meanwhile
   const progressToken = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
-  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false, progressToken });
+  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false, inspectionStatus: undefined, progressToken });
   try {
     const response = await inspectFromPhoto(photo.file, photo.boardId || undefined, progressToken);
     updatePhoto(key, {

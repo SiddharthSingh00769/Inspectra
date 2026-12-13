@@ -51,7 +51,7 @@ export interface CVCandidate {
 
 export interface RegionImage extends RegionGeometry {
   s3_key: string;
-  image_url: string;
+  image_url: string | null;
   uploaded_at: string;
 }
 
@@ -82,6 +82,8 @@ export interface InspectionDetail {
   /** Storage keys, one annotated image per region. */
   annotated_images: string[];
   annotated_image_urls: string[];
+  /** Temporary local preview, available before the S3 image is uploaded. */
+  annotated_preview_url?: string | null;
   regions: RegionImage[];
   scan_plan: ScanPlan;
   error: string | null;

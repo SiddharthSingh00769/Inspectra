@@ -70,10 +70,9 @@ def test_photo_request_creates_one_whole_board_capture():
          patch.object(main, "current_designs", return_value={"PCB-test": board}), \
          patch.object(main, "analyse_upload", new_callable=AsyncMock, return_value=(analysis, b"image", ".png")), \
          patch.object(main, "whole_board_photo", return_value=(image, [])), \
-         patch.object(main, "store_file", return_value=True), \
+         patch.object(main, "store_file", return_value=True) as store, \
          patch.object(main, "save_region_file", return_value="whole-photo.png"), \
          patch.object(main, "create_record"), patch.object(main, "save_record"), \
-         patch.object(main, "record_machine_event"), \
          patch.object(main, "board_response", return_value={}), \
          patch.object(main, "identification_response", return_value={}), \
          patch.object(main, "board_preview", return_value="preview"), \
@@ -88,4 +87,8 @@ def test_photo_request_creates_one_whole_board_capture():
         assert inspection["total_regions"] == 1
         assert list(inspection["regions"]) == [1]
         assert inspection["regions"][1]["width_px"] == 400
+        identification = next(iter(main.identifications.values()))
+        assert identification["photo_key"] is None
+        assert identification["board_key"] is None
+        store.assert_not_called()
         run.assert_called_once()

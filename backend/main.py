@@ -5,10 +5,11 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     UploadFile
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
@@ -35,6 +36,7 @@ from backend.aws.dynamodb_client import AlreadyExists
 from backend.aws.s3_client import upload_file
 from backend.services import persistence
 from backend.services import iot_mqtt
+from backend.services.inspection_notifications import notifications
 
 
 logger = logging.getLogger("inspectra")
@@ -297,21 +299,6 @@ def current_time() -> str:
 
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def record_machine_event(
-    inspection_id: str,
-    node_id: str,
-    operation: str,
-    status: str = "SUCCESS",
-    details: Optional[dict] = None
-) -> bool:
-    """
-    Machine-node events are no longer written (no DynamoDB events, no
-    node CSVs). Kept as a no-op so the workflow steps stay marked.
-    """
-
-    return False
-
-
 def stitched_image_key(inspection_id: str) -> str:
     return f"inspections/{inspection_id}/annotated_stitched.png"
 
@@ -370,6 +357,11 @@ def upload_stitched_image(inspection: dict) -> dict:
             record["height_px"], record["width_px"] = result.image.shape[:2]
             stored = store_file(key, encoded.tobytes(), required=False)
         else:
+            if inspection.get("comparison_mode") == "whole_board":
+                dimensions = image_dimensions(path.read_bytes())
+                if dimensions:
+                    record["width_px"], record["height_px"] = dimensions
+                record["stitching_status"] = "ok"
             stored = False
 
         if not stored:
@@ -389,7 +381,10 @@ def upload_stitched_image(inspection: dict) -> dict:
     with STATE_LOCK:
         inspection["stitched_image"] = record
 
-    save_record("inspection", inspection)
+    saved = save_record("inspection", inspection)
+
+    if record["status"] == "uploaded" and saved:
+        cleanup_uploaded_inspection_input(inspection)
 
     return record
 
@@ -480,14 +475,25 @@ def store_file(storage_key: str, data: bytes, required: bool = True) -> bool:
         return False
 
 
+ANNOTATED_CACHE_TTL_S = 24 * 60 * 60
+ANNOTATED_CACHE_SWEEP_INTERVAL_S = 60 * 60
+_annotated_cache_lock = threading.Lock()
+
+
 def cached_file(storage_key: str) -> Path:
     """The local copy of a stored file, downloaded from S3 if missing.
     FileNotFoundError when it is in neither."""
 
     path = local_path(storage_key)
 
-    if path.is_file():
-        return path
+    with _annotated_cache_lock:
+        if path.is_file():
+            if storage_key.endswith("/annotated_stitched.png"):
+                try:
+                    os.utime(path, None)
+                except OSError as exc:
+                    logger.warning("Could not refresh image cache timestamp: %s", exc)
+            return path
 
     try:
         s3_client.download_file(storage_key, str(path))
@@ -495,6 +501,77 @@ def cached_file(storage_key: str) -> Path:
         raise FileNotFoundError(f"{storage_key} is not stored: {exc}") from exc
 
     return path
+
+
+def cleanup_uploaded_inspection_input(inspection: dict) -> bool:
+    """Remove this new whole-board input only after the final S3 image exists."""
+    if not inspection.get("discard_input_image") or inspection.get("comparison_mode") != "whole_board":
+        return False
+    inspection_id = inspection["inspection_id"]
+    expected_key = f"inspections/{inspection_id}/regions/region_1.png"
+    region = (inspection.get("regions") or {}).get(1) or {}
+    if region.get("s3_key") != expected_key:
+        return False
+    try:
+        path = local_path(expected_key)
+        if path.is_symlink() or not path.is_file():
+            return False
+        cloud = persistence.cloud_inspection(inspection_id)
+        image = (cloud or {}).get("stitched_image") or {}
+        key = stitched_image_key(inspection_id)
+        if image.get("status") != "uploaded" or image.get("s3_key") != key:
+            return False
+        head = s3_client.client().head_object(Bucket=s3_client.BUCKET_NAME, Key=key)
+        if head.get("ContentLength", 0) <= 0:
+            return False
+        path.unlink()
+        return True
+    except Exception as exc:  # noqa: BLE001 - keep inputs when storage cannot be verified
+        logger.warning("Could not safely remove temporary input for %s: %s", inspection_id, exc)
+        return False
+
+
+def cleanup_annotated_image_cache(now: Optional[float] = None) -> int:
+    """Expire idle final-image copies only after verifying the durable S3 copy."""
+    cutoff = (time_module.time() if now is None else now) - ANNOTATED_CACHE_TTL_S
+    root = STORAGE_ROOT / "inspections"
+    if not root.is_dir() or root.is_symlink():
+        return 0
+
+    removed = 0
+    for folder in root.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        path = folder / "annotated_stitched.png"
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            before = path.stat()
+            if before.st_mtime > cutoff:
+                continue
+            key = stitched_image_key(folder.name)
+            # A failure or pending DynamoDB write must never discard the
+            # only local image, even if an older object exists in S3.
+            record = persistence.cloud_inspection(folder.name)
+            image = (record or {}).get("stitched_image") or {}
+            if image.get("status") != "uploaded" or image.get("s3_key") != key:
+                continue
+            head = s3_client.client().head_object(Bucket=s3_client.BUCKET_NAME, Key=key)
+            if head.get("ContentLength") != before.st_size:
+                continue
+            with _annotated_cache_lock:
+                if path.is_symlink():
+                    continue
+                after = path.stat()
+                if (after.st_mtime_ns, after.st_size) != (before.st_mtime_ns, before.st_size):
+                    continue
+                path.unlink()
+                removed += 1
+        except FileNotFoundError:
+            continue
+        except Exception as exc:  # noqa: BLE001 - retain the copy if verification fails
+            logger.warning("Could not verify cached image %s; keeping it: %s", folder.name, exc)
+    return removed
 
 
 def upload_pending_files(kind: str, record: dict) -> int:
@@ -1120,6 +1197,28 @@ def health():
     }
 
 
+@app.get("/events/inspections")
+async def inspection_events(request: Request):
+    """Notify connected dashboards when a completed result is stored."""
+    async def stream():
+        subscription = notifications.subscribe()
+        try:
+            yield ": connected\n\n"
+            while not await request.is_disconnected():
+                try:
+                    await asyncio.wait_for(subscription[1].get(), timeout=20)
+                    yield "event: inspection-completed\ndata: changed\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            notifications.unsubscribe(subscription)
+
+    return StreamingResponse(
+        stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+    )
+
+
 @app.get(FILES_URL_PREFIX + "/{storage_key:path}")
 def get_stored_file(storage_key: str):
     """A stored file (image, CSV) by its storage key, from the local
@@ -1417,7 +1516,7 @@ def golden_response(golden: Optional[dict]) -> Optional[dict]:
         return None
 
     return {
-        "image_url": file_url(golden["image_key"]),
+        "image_url": file_url(golden["image_key"]) if golden.get("image_key") else None,
         "board_image_url": file_url(golden["board_key"]),
         "analysis": golden["analysis"],
         "features": golden["features"],
@@ -1670,7 +1769,7 @@ async def register_from_golden(
     if not board_name:
         raise HTTPException(status_code=422, detail="Enter a PCB name")
 
-    analysis, contents, extension = await analyse_upload(file, width_mm, height_mm)
+    analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
 
     report = golden_report(analysis)
 
@@ -1694,8 +1793,6 @@ async def register_from_golden(
     golden_folder = f"boards/{board_id}/golden"
 
     try:
-        store_file(f"{golden_folder}/golden{extension}", contents)
-
         # The straightened board, normalised to the canonical resolution
         # every comparison runs at (a 100 x 50 mm board: 4000 x 2000 px).
         ok, encoded = cv2.imencode(".png", board_at(analysis, CAMERA.canonical_px_per_mm))
@@ -1708,7 +1805,6 @@ async def register_from_golden(
 
         with STATE_LOCK:
             board["golden"] = {
-                "image_key": f"{golden_folder}/golden{extension}",
                 "board_key": f"{golden_folder}/golden_board.png",
                 "analysis": analysis.to_dict(),
                 "features": features,
@@ -2416,6 +2512,7 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False):
         "inspection_id": inspection_id,
         "board_id": board_id,
         "comparison_mode": "whole_board" if whole_board else "regions",
+        "discard_input_image": whole_board,
         "identification_id": request.identification_id,
         "board_offset_mm": board_offset_mm,
         "status": "receiving",
@@ -2437,7 +2534,7 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False):
         "completed_at": None,
         "sorted_tray": None,
         "sorted_at": None,
-        # Outcome of the node CSV upload (when the inspection completes).
+        # Retained for compatibility with older inspection records.
         "machine_logs": None,
         # Outcome of the stitched input image upload (inspections/{id}/stitched.png).
         "stitched_image": None,
@@ -2472,18 +2569,6 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False):
 
     if identification is not None:
         save_record("identification", identification)
-
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="input",
-        operation="inspection_created",
-        status="SUCCESS",
-        details={
-            "board_id": board_id,
-            "identification_id": request.identification_id,
-            "total_regions": plan.total_regions
-        }
-    )
 
     return {
         "inspection_id": inspection_id,
@@ -2547,12 +2632,9 @@ async def upload_region(
 
 
 def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float],
-                     contents: bytes, extension: str, upload_start: float,
-                     image_source: str = "region_upload") -> tuple[dict, int]:
+                     contents: bytes, extension: str, upload_start: float) -> tuple[dict, int]:
     """Validates and stores one region image of an inspection; returns
-    its record and how many regions have arrived. image_source says where
-    the image came from in the camera node's log: "region_upload" (POST
-    /regions) or "photo" (cut from one photo by /inspections/from-photo)."""
+    its record and how many regions have arrived."""
 
     inspection_id = inspection["inspection_id"]
 
@@ -2594,20 +2676,6 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
         regions_received = inspection["regions_received"]
 
     save_record("inspection", inspection)
-
-    # Recorded only once the image is stored: a rejected upload is no capture.
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="camera",
-        operation="image_captured",
-        status="SUCCESS",
-        details={
-            "region_no": region_no,
-            "scan_x_mm": region_data.get("scan_x_mm"),
-            "s3_key": storage_key,
-            "image_source": image_source
-        }
-    )
 
     return region_data, regions_received
 
@@ -2743,10 +2811,9 @@ def save_annotated_images(
     ai_defects: list[dict]
 ) -> list[str]:
     """
-    Saves one annotated image per region as
-    inspections/{id}/annotated/region_<n>.png and returns the storage
-    keys (the contract's annotated_images). A region that could not be
-    aligned is saved unannotated, at canonical scale.
+    Saves the whole-board annotation directly to the final local image;
+    legacy region inspections retain their per-region image layout. A
+    failed alignment is saved unannotated at canonical scale.
     """
 
     keys = []
@@ -2773,7 +2840,8 @@ def save_annotated_images(
                 CAMERA.min_px_per_mm
             )
 
-        key = f"inspections/{inspection_id}/annotated/region_{region_no}.png"
+        whole_board = inspections[inspection_id].get("comparison_mode") == "whole_board"
+        key = stitched_image_key(inspection_id) if whole_board else f"inspections/{inspection_id}/annotated/region_{region_no}.png"
 
         ok, encoded = cv2.imencode(".png", annotated)
         if not ok:
@@ -2783,7 +2851,13 @@ def save_annotated_images(
 
         # A failed upload does not lose the result: the local copy is
         # served and the upload retried (pending_files).
-        if not store_file(key, encoded.tobytes(), required=False):
+        if whole_board:
+            # This complete annotated image is both the early local preview
+            # and the final file uploaded to S3 after the decision is saved.
+            path = local_path(key)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(encoded.tobytes())
+        elif not store_file(key, encoded.tobytes(), required=False):
             pending.append(key)
 
         keys.append(key)
@@ -2957,14 +3031,6 @@ def process_inspection(inspection_id: str):
         for region_no in inspection["plan"].region_numbers()
     ]
 
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="camera",
-        operation="inspection_processing_started",
-        status="STARTED",
-        details={"regions": len(region_images)}
-    )
-
     try:
 
         total_start = time_module.perf_counter()
@@ -3008,6 +3074,13 @@ def process_inspection(inspection_id: str):
             ai_defects
         )
 
+        # The complete board image is available on this backend as soon as
+        # annotation finishes. Keep this transient until the durable S3
+        # image is ready; cloud records remain the source of truth.
+        if inspection.get("comparison_mode") == "whole_board" and annotated_images:
+            with STATE_LOCK:
+                inspection["_annotated_preview_key"] = annotated_images[0]
+
     except Exception as exc:
 
         logger.exception("Inspection %s failed", inspection_id)
@@ -3017,21 +3090,6 @@ def process_inspection(inspection_id: str):
             inspection["error"] = str(exc)
 
         save_record("inspection", inspection)
-
-        record_machine_event(
-            inspection_id=inspection_id,
-            node_id="camera",
-            operation="inspection_processing_completed",
-            status="FAILED",
-            details={"error": str(exc)}
-        )
-        record_machine_event(
-            inspection_id=inspection_id,
-            node_id="conveyor",
-            operation="conveyor_stopped",
-            status="FAILED",
-            details={"error": str(exc)}
-        )
 
         return
 
@@ -3055,46 +3113,13 @@ def process_inspection(inspection_id: str):
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
 
-    # The result goes to DynamoDB first; if that fails it is retried
-    # (persistence.flush_dirty), never dropped.
-    save_record("inspection", inspection)
-
-    # After the result is stored: "completed" means the result exists.
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="camera",
-        operation="inspection_processing_completed",
-        status="SUCCESS",
-        details={
-            "decision": decision,
-            "regions_processed": len(region_images),
-            "cv_candidates": len(cv_candidates),
-            "ai_defects": len(ai_defects)
-        }
-    )
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="conveyor",
-        operation="conveyor_stopped",
-        status="SUCCESS",
-        details={
-            "decision": decision
-        }
-    )
-
-    # The tray the decision routes the board to. Not a physical sort:
-    # that is pcb_sorted, recorded if POST /sorted is called.
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="tray",
-        operation="tray_assigned",
-        status="SUCCESS",
-        details={
-            "decision": decision,
-            "tray": tray_for(decision),
-            "physical_sorting_confirmed": False
-        }
-    )
+    # Notify dashboards only once the completed result is in DynamoDB.
+    # The periodic refresh remains the fallback if a write or event fails.
+    if save_record("inspection", inspection):
+        try:
+            notifications.publish()
+        except Exception:  # noqa: BLE001 - notifications never change inspection results
+            logger.exception("Could not notify dashboards of inspection completion")
 
     # The verdict goes to AWS IoT Core (only when INSPECTRA_IOT_ENABLED=1).
     # Never raises and never waits: the result stays as it is.
@@ -3165,18 +3190,9 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         # "receiving" or "error" (retry) -> "inspecting"
         inspection["status"] = "inspecting"
         inspection["error"] = None
+        inspection.pop("_annotated_preview_key", None)
 
     save_record("inspection", inspection)
-
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="conveyor",
-        operation="conveyor_started",
-        status="SUCCESS",
-        details={
-            "total_regions": total_regions
-        }
-    )
 
     background_tasks.add_task(process_inspection, inspection_id)
 
@@ -3287,7 +3303,7 @@ async def _inspect_from_photo(
 
     started = time_module.perf_counter()
 
-    analysis, contents, extension = await analyse_upload(file, width_mm, height_mm)
+    analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
     cloud_designs = current_designs()
 
     if board_id is not None:
@@ -3315,18 +3331,6 @@ async def _inspect_from_photo(
         result_dict = result.to_dict()
 
     identification_id = f"IDN-{uuid4().hex[:12].upper()}"
-    folder_key = f"identifications/{identification_id}"
-    ok, board_png = cv2.imencode(".png", analysis.board_image)
-    if not ok:
-        raise HTTPException(status_code=500, detail="Could not encode the board image")
-    pending_files = [
-        key for key, data in (
-            (f"{folder_key}/photo{extension}", contents),
-            (f"{folder_key}/board.png", board_png.tobytes()),
-        )
-        if not store_file(key, data, required=False)
-    ]
-
     identification = {
         "identification_id": identification_id,
         "source": "photo",
@@ -3334,8 +3338,8 @@ async def _inspect_from_photo(
         "frames": {},
         "overview": None,
         "overview_key": None,
-        "board_key": f"identifications/{identification_id}/board.png",
-        "photo_key": f"identifications/{identification_id}/photo{extension}",
+        "board_key": None,
+        "photo_key": None,
         "result": result_dict,
         "matched_board": None,
         "resolved_board_id": board_id,
@@ -3348,7 +3352,7 @@ async def _inspect_from_photo(
         "error": None,
         "created_at": current_time(),
         "completed_at": current_time(),
-        "pending_files": pending_files,
+        "pending_files": [],
     }
 
     create_record("identification", identification)
@@ -3411,7 +3415,7 @@ async def _inspect_from_photo(
         raise HTTPException(status_code=500, detail="Could not encode the board image")
     add_region_image(
         inspection, 1, 0, encoded.tobytes(), ".png",
-        time_module.perf_counter(), image_source="photo",
+        time_module.perf_counter(),
     )
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=created["inspection_id"])
@@ -3442,6 +3446,11 @@ def get_inspection(inspection_id: str):
     if inspection is None:
         raise HTTPException(status_code=404, detail="Inspection not found")
 
+    with STATE_LOCK:
+        active = inspections.get(inspection_id)
+        preview_key = active.get("_annotated_preview_key") if active else None
+    preview_url = file_url(preview_key) if preview_key and local_path(preview_key).is_file() else None
+
     regions = [
         {
             "region_no": region["region_no"],
@@ -3451,7 +3460,7 @@ def get_inspection(inspection_id: str):
             "height_px": region["height_px"],
             "px_per_mm": region["px_per_mm"],
             "s3_key": region["s3_key"],
-            "image_url": file_url(region["s3_key"]),
+            "image_url": None if inspection.get("discard_input_image") and (inspection.get("stitched_image") or {}).get("status") == "uploaded" else file_url(region["s3_key"]),
             "uploaded_at": region["uploaded_at"]
         }
         for _, region in sorted(inspection["regions"].items())
@@ -3476,6 +3485,7 @@ def get_inspection(inspection_id: str):
         "annotated_image_urls": [
             file_url(key) for key in inspection["annotated_images"]
         ],
+        "annotated_preview_url": preview_url,
         "regions": regions,
         "scan_plan": inspection["plan"].to_dict(),
         "error": inspection["error"],
@@ -3621,17 +3631,6 @@ def record_sorted(
 
     save_record("inspection", inspection)
 
-    record_machine_event(
-        inspection_id=inspection_id,
-        node_id="tray",
-        operation="pcb_sorted",
-        status="SUCCESS",
-        details={
-            "decision": decision,
-            "sorted_tray": request.tray
-        }
-    )
-
     return {
         "inspection_id": inspection_id,
         "decision": decision,
@@ -3763,14 +3762,12 @@ def recover_state() -> dict:
     identifications; paginated scans) and settles what a crash or
     restart left unfinished:
 
-    - inspections still "inspecting" become "error" with an explanation
-      and FAILED machine events; they are never declared done. Their
-      region images are in S3, so the operator (or machine) can run them
-      again with POST /inspections/{id}/run; nothing is rerun here.
+    - inspections still "inspecting" become "error" with an explanation;
+      they are not rerun automatically. A retry requires the input image
+      to still be available on the backend.
     - identifications still "processing" become "failed" the same way.
-    - completed inspections whose machine logs were never uploaded, or
-      failed, and records with files still to upload, are listed; the
-      background maintenance retries them.
+    - failed annotated-image uploads and other pending files are retried
+      by background maintenance.
 
     Records already in the cache are kept as they are (they may hold
     changes not yet saved). Raises RuntimeError if DynamoDB cannot be
@@ -3802,13 +3799,6 @@ def recover_state() -> dict:
             inspection["error"] = error
 
         save_record("inspection", inspection)
-
-        for node_id, operation in (("camera", "inspection_processing_completed"),
-                                   ("conveyor", "conveyor_stopped")):
-            record_machine_event(
-                inspection_id=inspection_id, node_id=node_id, operation=operation,
-                status="FAILED", details={"error": error, "reason": "backend_restart"},
-            )
 
         interrupted.append(inspection_id)
 
@@ -3880,6 +3870,11 @@ def retry_pending_work(force: bool = False) -> dict:
 
     unsaved = persistence.flush_dirty()
 
+    # Retry cleanup after a temporary DynamoDB/S3 failure or process restart.
+    for inspection in list(inspections.values()):
+        if inspection.get("discard_input_image") and (inspection.get("stitched_image") or {}).get("status") == "uploaded":
+            cleanup_uploaded_inspection_input(inspection)
+
     files = 0
     for record in records_with_pending_files():
         kind = (
@@ -3905,11 +3900,16 @@ def retry_pending_work(force: bool = False) -> dict:
 def maintenance_loop(stop: threading.Event) -> None:
     """Loads the records if startup could not, then retries pending work."""
 
+    last_cache_sweep = time_module.monotonic() - ANNOTATED_CACHE_SWEEP_INTERVAL_S
     while not stop.wait(MAINTENANCE_INTERVAL_S):
         try:
             if not STORAGE_STATUS["loaded"]:
                 recover_state()
             retry_pending_work()
+            now = time_module.monotonic()
+            if STORAGE_STATUS["loaded"] and now - last_cache_sweep >= ANNOTATED_CACHE_SWEEP_INTERVAL_S:
+                last_cache_sweep = now
+                cleanup_annotated_image_cache()
         except Exception as exc:  # noqa: BLE001 - keep retrying
             STORAGE_STATUS["error"] = str(exc)
             logger.warning("Background storage maintenance failed: %s", exc)
