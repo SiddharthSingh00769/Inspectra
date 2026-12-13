@@ -8,15 +8,10 @@ import type {
   StitchedImage,
 } from "@/types/inspection";
 import type {
-  BoardCreate,
   BoardList,
-  CreateBoardResponse,
   GoldenReport,
   GoldenUpload,
-  ReferenceUpload,
-  ReferenceUploadResponse,
   RegisterFromGoldenResponse,
-  ScanPlan,
 } from "@/types/board";
 import type { LiveStatus } from "@/types/dashboard";
 
@@ -195,70 +190,6 @@ export function getBoards({ cloud = false } = {}): Promise<BoardList> {
   return USE_MOCKS ? mock("boards.json") : request(cloud ? "/boards?source=cloud" : "/boards");
 }
 
-/**
- * GET /scan-plan: how many images a board of this size needs and where
- * the camera stops. Rejects (422) boards the camera cannot cover.
- */
-export async function getScanPlanPreview(
-  widthMm: number,
-  heightMm: number
-): Promise<ScanPlan> {
-  if (USE_MOCKS) {
-    // The mock is the plan for a 53 x 27 mm board.
-    return mock("scan_plan.json");
-  }
-
-  const params = new URLSearchParams({
-    width_mm: String(widthMm),
-    height_mm: String(heightMm),
-  });
-
-  return request(`/scan-plan?${params}`);
-}
-
-/** POST /boards */
-export async function createBoard(board: BoardCreate): Promise<CreateBoardResponse> {
-  if (USE_MOCKS) {
-    const scanPlan = await getScanPlanPreview(board.width_mm, board.height_mm);
-    return {
-      message: "Board registered successfully",
-      // The backend assigns the ID; the mock makes one up.
-      board_id: `PCB-${String(Date.now() % 10_000).padStart(4, "0")}`,
-      status: "registered",
-      total_regions: scanPlan.total_regions,
-      scan_plan: scanPlan,
-    };
-  }
-
-  return request("/boards", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(board),
-  });
-}
-
-/** POST /boards/{board_id}/references (multipart) */
-export async function uploadReference(
-  upload: ReferenceUpload
-): Promise<ReferenceUploadResponse> {
-  if (USE_MOCKS) {
-    const response = await mock<ReferenceUploadResponse>("upload_reference.json");
-    return { ...response, board_id: upload.board_id, region_no: upload.region_no };
-  }
-
-  const form = new FormData();
-  form.set("region_no", String(upload.region_no));
-  if (upload.scan_x_mm !== undefined) {
-    form.set("scan_x_mm", String(upload.scan_x_mm));
-  }
-  form.set("file", upload.file);
-
-  return request(`/boards/${encodeURIComponent(upload.board_id)}/references`, {
-    method: "POST",
-    body: form,
-  });
-}
-
 function goldenForm(upload: GoldenUpload): FormData {
   const form = new FormData();
   form.set("file", upload.file);
@@ -293,7 +224,7 @@ export async function inspectFromPhoto(
 }
 
 export interface PhotoProgress {
-  phase: "identifying" | "preparing_regions" | "starting_inspection" | "not_identified" | "error";
+  phase: "identifying" | "preparing_image" | "preparing_regions" | "starting_inspection" | "not_identified" | "error";
   regions_received?: number;
   total_regions?: number;
   inspection_id?: string;

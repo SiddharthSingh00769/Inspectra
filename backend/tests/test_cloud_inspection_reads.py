@@ -125,7 +125,7 @@ class CloudInspectionTests(unittest.TestCase):
         )
         result = SimpleNamespace(result="UNKNOWN", board_id=None, to_dict=lambda: {"result": "UNKNOWN"})
         stale = {"board_id": "deleted"}
-        saved = {"board_id": "saved"}
+        saved = {"board_id": "saved", "golden": {"board_key": "golden.png"}}
         with patch.dict(main.boards, {"deleted": stale}, clear=True), \
              patch.object(main.persistence, "cloud_boards", return_value={"saved": saved}), \
              patch.object(main, "analyse_upload", new_callable=AsyncMock, return_value=(analysis, b"image", ".png")), \

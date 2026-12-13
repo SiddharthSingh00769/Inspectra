@@ -16,7 +16,7 @@ import {
 import { cn } from "cn";
 
 import { useInspection } from "@/hooks/use-inspection";
-import { ApiError } from "@/lib/api";
+import { ApiError, resolveImageUrl } from "@/lib/api";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
@@ -185,7 +185,7 @@ export default function InspectionDetailPage() {
           </div>
 
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
-            <Stat icon={Images} label="Regions" value={`${data.regions_received} / ${data.total_regions}`} />
+            <Stat icon={Images} label={data.comparison_mode === "whole_board" ? "Board image" : "Regions"} value={data.comparison_mode === "whole_board" ? (data.regions_received ? "Received" : "Waiting") : `${data.regions_received} / ${data.total_regions}`} />
             <Stat icon={Bug} label="Defects" value={data.defects.length} />
             <Stat icon={ScanSearch} label="CV differences" value={cvCount} />
             <Stat icon={Split} label="Sorted tray" value={data.sorted_tray ?? "—"} />
@@ -220,18 +220,24 @@ export default function InspectionDetailPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Scanned regions</CardTitle>
+          <CardTitle className="text-base">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
           <p className="text-xs text-muted-foreground">
-            AI defects are drawn in their class colour, OpenCV differences in yellow.
+            {data.comparison_mode === "whole_board" ? "The complete board is compared with its golden reference. OpenCV differences are marked in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
           </p>
         </CardHeader>
         <CardContent>
-          <RegionViewer
+          {data.comparison_mode === "whole_board" ? (
+            data.stitched_image?.image_url ? (
+              // This is the aligned and annotated whole-board image saved by the backend.
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src={resolveImageUrl(data.stitched_image.image_url)} alt="Inspected PCB with detected differences marked" className="mx-auto h-auto max-h-[75vh] w-auto max-w-full rounded-lg border border-foreground/10" />
+            ) : <p className="text-sm text-muted-foreground">The annotated board image will appear after inspection.</p>
+          ) : <RegionViewer
             regions={data.regions}
             totalRegions={data.total_regions}
             defects={data.defects}
             cvCandidates={data.cv_candidates ?? []}
-          />
+          />}
         </CardContent>
       </Card>
 

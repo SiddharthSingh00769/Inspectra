@@ -90,6 +90,9 @@ cv:
   # comparison: 84 %, and 100+ false alarms per board under lighting).
   # Smallest difference (0-255) that can count as a defect.
   min_difference: 30
+  # Allow small alignment differences around edges at the canonical scale.
+  # Validate against the smallest defects the camera must detect.
+  edge_tolerance_px: 3
   # Smallest defect area in px at processing.px_per_mm (10 px = 0.006 mm2).
   min_blob_area: 10
   # Gaussian blur before comparing (odd; 1 = none) and the open/close

@@ -3,7 +3,7 @@ Registering a PCB design from one whole-board golden image, of any
 pixel size, and the operator's width and height in mm.
 
     analysis = analyse_golden(image, camera, width_mm=.., height_mm=..)
-    references = region_references(analysis, plan, camera)
+    board = board_at(analysis, canonical_px_per_mm)
 
 1. Find the board in the image (locate_board): its outline against the
    background (inspection/board_boundary.py); else, when the outline is
@@ -17,12 +17,8 @@ pixel size, and the operator's width and height in mm.
    ASPECT_TOLERANCE (the image is never stretched to fit a wrong size),
    and it must show at least camera.min_px_per_mm in both directions
    (check_resolution; below the camera's own detail it is a warning).
-3. Cut the per-region golden references the inspection compares with
-   (one per camera position of the scan plan: the region's slice of the
-   board, full board height), exactly what the machine's camera would
-   capture, at the image's own resolution capped to the camera's: no
-   upscaling, which adds no detail. Every comparison then resamples
-   both images to the canonical camera.canonical_px_per_mm.
+3. Prepare the complete board at the canonical comparison resolution.
+   Upscaling an image does not add detail to the original capture.
 
 A photo for inspection goes through the same steps, possibly without a
 size: it then has only proportions (analysis.measured is False) until
@@ -40,7 +36,7 @@ import cv2
 import numpy as np
 
 from inspection.board_boundary import estimate_boundary
-from inspection.scan_plan import CameraConfig, ScanPlan
+from inspection.scan_plan import CameraConfig
 
 # The typed width and height must match the board's proportions in the
 # image this well: |image_ratio - pcb_ratio| / pcb_ratio <= 3 %.
@@ -610,12 +606,6 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
 
 # ---------------------------------------------------------- references
 
-def reference_px_per_mm(analysis: GoldenAnalysis, camera: CameraConfig) -> float:
-    """The image's resolution, never above the camera's (no invented detail)."""
-
-    return min(analysis.px_per_mm, camera.native_px_per_mm)
-
-
 def board_at(analysis: GoldenAnalysis, px_per_mm: float) -> np.ndarray:
     """The board resampled to px_per_mm (square pixels)."""
 
@@ -624,26 +614,3 @@ def board_at(analysis: GoldenAnalysis, px_per_mm: float) -> np.ndarray:
     shrinking = size[0] * size[1] < analysis.board_px[0] * analysis.board_px[1]
     return cv2.resize(analysis.board_image, size,
                       interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC)
-
-
-def region_references(analysis: GoldenAnalysis, plan: ScanPlan,
-                      camera: CameraConfig) -> list[tuple[int, float, np.ndarray]]:
-    """
-    (region_no, scan_x_mm, image) per region of the plan: the region's
-    slice of the board at full board height, as the camera would take it
-    at the planned position.
-    """
-
-    if not analysis.measured:
-        raise GoldenImageError("needs_scale", "The board's size is not measured yet")
-
-    ppm = reference_px_per_mm(analysis, camera)
-    board = board_at(analysis, ppm)
-    references = []
-
-    for region in plan.regions:
-        x0 = int(round(region.x_mm * ppm))
-        x1 = min(board.shape[1], x0 + int(round(region.width_mm * ppm)))
-        references.append((region.region_no, region.x_mm, np.ascontiguousarray(board[:, x0:x1])))
-
-    return references

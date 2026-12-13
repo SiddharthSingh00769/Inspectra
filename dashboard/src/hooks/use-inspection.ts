@@ -10,7 +10,6 @@ import {
   getInspectionById,
   getInspections,
   getLiveStatus,
-  getScanPlanPreview,
 } from "@/lib/api";
 import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
@@ -86,21 +85,6 @@ export function useLiveStatus(preferredId?: string) {
     queryKey: ["live-status", preferredId],
     queryFn: () => getLiveStatus(preferredId),
     ...liveRefresh,
-  });
-}
-
-/**
- * Scan plan for a board size that is still being typed in. Only runs
- * for positive sizes; keeps the last plan on screen while refetching.
- */
-export function useScanPlanPreview(widthMm: number, heightMm: number) {
-  return useQuery({
-    queryKey: ["scan-plan", widthMm, heightMm],
-    queryFn: () => getScanPlanPreview(widthMm, heightMm),
-    enabled: widthMm > 0 && heightMm > 0,
-    placeholderData: keepPreviousData,
-    retry: false,
-    staleTime: Infinity,
   });
 }
 

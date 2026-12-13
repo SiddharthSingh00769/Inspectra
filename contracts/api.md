@@ -360,7 +360,7 @@ Possible decisions:
 
 **Endpoint:** `GET /scan-plan?width_mm=53&height_mm=27`
 
-**Purpose:** Returns the scan plan a board of this size would get, without registering it (used by the registration form). Response: a scan plan as in [1.2](#12-scan-plan). `422` if the board cannot be scanned.
+**Purpose:** Returns a legacy moving-camera scan plan for a board of this size. The whole-board registration form does not use this endpoint. Response: a scan plan as in [1.2](#12-scan-plan). `422` if the board cannot be scanned.
 
 **Endpoint:** `GET /camera`
 
@@ -380,7 +380,7 @@ Width is the board's horizontal side in the image. The board must lie on a plain
 2. **Boundary** (`locate_board`): the board's outline against the background; when the outline is broken (dark parts on a dark background, connectors overhanging the edge), the board's solder-mask colour; for an image cropped to the board, the whole image, with a warning to check the preview. A board running off the image, or no clear board, is refused (`422`).
 3. **Proportions** (`resolve_scale`): `image_ratio = board_px width / height` and `pcb_ratio = width_mm / height_mm` must agree within 3%: `abs(image_ratio - pcb_ratio) / pcb_ratio <= 0.03`. Otherwise `422`: check the dimensions, or upload the correct image. The image is never stretched to fit.
 4. **Detail** (`check_resolution`): `px_per_mm_x = board_px width / width_mm` and `px_per_mm_y = board_px height / height_mm` must both be at least `camera.min_px_per_mm` (20), else `422`. Below the camera's own detail (`min(native_px_per_mm, canonical_px_per_mm)`, 22.2 px/mm) there is a warning: fine features are softer than in the camera's images, so some good boards may go to `REVIEW`. An enlarged image passes the check but adds no detail.
-5. **Scan plan** (`inspection/scan_plan.py`): from the size; a board the camera cannot scan (taller than the field of view, wider than the X travel) is `422`.
+5. **Whole-board plan:** the complete board is compared as one image; camera travel and moving-camera field-of-view limits do not apply.
 
 ### Analyse: `POST /boards/golden/analyze` (multipart) → `200`
 
@@ -427,9 +427,8 @@ Fields: `board_name`, `file`, `width_mm`, `height_mm` (required) and `descriptio
 
 1. assigns the `board_id`;
 2. stores the original image (`boards/{id}/golden/golden.<ext>`) and the straightened board normalised to `canonical_px_per_mm` (`boards/{id}/golden/golden_board.png`; a 100 x 50 mm board is 4000 x 2000 px) in S3;
-3. makes the scan plan from the size;
-4. cuts one golden reference per region (`boards/{id}/references/region_{n}.png`) at the lower of the image's and the camera's resolution (no upscaling; every comparison resamples to `canonical_px_per_mm`), stores each locally and uploads it to S3 under the same key;
-5. keeps the identification profile.
+3. records a single-image plan for compatibility with existing records;
+4. keeps the identification profile. No region reference images are created.
 
 Nothing is kept if any step fails. Response: the Board (2.1, with `registered_from: "golden_image"`, `description` and `golden`) plus `similar_designs` and `warnings`.
 
@@ -438,7 +437,7 @@ curl -F board_name="Arduino UNO" -F width_mm=68.6 -F height_mm=53.3 -F descripti
      -F file=@uno.jpg http://127.0.0.1:8000/boards/golden
 ```
 
-**Errors:** `422` for missing or invalid dimensions, proportions more than 3% off, too little detail, a board not found or running off the image, or a board the machine cannot scan; `400`/`413` for bad uploads as in 3.5.
+**Errors:** `422` for missing or invalid dimensions, proportions more than 3% off, too little detail, or a board not found or running off the image; `400`/`413` for bad uploads as in 3.5.
 
 ---
 
@@ -505,7 +504,7 @@ Also available:
 
 A reference image covers exactly the board area of its region: the region's width by the board's full height, top row = the board's top edge (no belt above or below). Camera frames may be taller; the backend finds the reference inside them.
 
-The board's `reference_regions` list is updated automatically. `python -m inspection.reference_builder` cuts these crops from one golden-board image and can upload them (`--api`).
+The board's `reference_regions` list is updated automatically. This legacy endpoint is not used by the whole-board dashboard.
 
 **Errors:** as in [3.5](#35-upload-camera-region-images).
 
@@ -1077,7 +1076,7 @@ Sets `resolved_board_id` and `matched_board`, and the identification can then op
 
 **Endpoint:** `POST /inspections/from-photo` (multipart) → `200`
 
-Inspects a board from one photo, the way the machine would. The board is found in the photo as in 3.1b and identified among the registered designs (3.12). On a `MATCH`, or with the operator's `board_id`, the photo is mapped onto that design's registered size, cut into its camera regions, and inspected against its golden references in the background. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
+Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. OpenCV differences lead to review; this experimental path does not run the legacy mock AI. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
 
 | Field | Required | Notes |
 |---|---|---|
@@ -1088,6 +1087,6 @@ Inspects a board from one photo, the way the machine would. The board is found i
 
 Response: the identification (as 3.12, with `source: "photo"` and `photo_url`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`.
 
-With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_regions`, `starting_inspection`, `not_identified`, or `error`. Region preparation may include `regions_received` and `total_regions`; `starting_inspection` also includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
+With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_image`, `starting_inspection`, `not_identified`, or `error`. `starting_inspection` includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
 
 **Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.

@@ -10,7 +10,7 @@ interface Step {
 }
 
 const STEPS: Step[] = [
-  { label: "Receive", hint: "Region images arrive", icon: Camera },
+  { label: "Receive", hint: "Board image arrives", icon: Camera },
   { label: "Inspect", hint: "Compare with the reference", icon: Cpu },
   { label: "Sort", hint: "Tray recorded after inspection", icon: Split },
 ];

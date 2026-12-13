@@ -21,12 +21,12 @@ import type { LiveStatus } from "@/types/dashboard";
 
 const STAGE_TEXT: Record<InspectionStatus, { label: string; description: string }> = {
   receiving: {
-    label: "Scanning regions",
-    description: "Waiting for region images to arrive from the inspection system.",
+    label: "Preparing image",
+    description: "Waiting for the board image to arrive from the inspection system.",
   },
   inspecting: {
     label: "Processing",
-    description: "The received images are being compared with the golden reference.",
+    description: "The board image is being compared with the golden reference.",
   },
   done: {
     label: "Completed",
@@ -156,7 +156,7 @@ export default function LivePage() {
 
             <Metric label="Stage" icon={Activity}>
               {uploading ? (
-                <StatusPill tone="busy" pulse>{progress.data?.phase === "preparing_regions" ? "Preparing regions" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
+                <StatusPill tone="busy" pulse>{progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
               ) : waiting || isLoading ? (
                 <span className="text-sm text-muted-foreground">Loading inspection…</span>
               ) : view.status ? (
@@ -214,7 +214,7 @@ export default function LivePage() {
                 <div className="min-w-0 flex-1" role="status">
                   <p className="text-xs text-muted-foreground">Stage completion · each stage counts equally; sorting remains pending until confirmed.</p>
                   {uploading ? (
-                    <p className="mt-1 text-sm">{progress.data?.phase === "preparing_regions" ? "Preparing region images for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
+                    <p className="mt-1 text-sm">{progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
                   ) : waiting || (isLoading && !data) ? (
                     <p className="mt-1 text-sm text-muted-foreground">Waiting for the latest inspection status…</p>
                   ) : view.status ? (
@@ -242,13 +242,13 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
   const received = data?.regions_received ?? progress?.regions_received ?? 0;
   const total = data?.total_regions ?? progress?.total_regions ?? 0;
   const completed = status === "done";
-  const preparing = progress?.phase === "preparing_regions";
+  const preparing = progress?.phase === "preparing_image" || progress?.phase === "preparing_regions";
   const starting = progress?.phase === "starting_inspection";
   const identified = Boolean(data?.inspection_id) || preparing || starting;
   return [
     { name: "Photo & identification", detail: method === "selected" ? "PCB type selected; automatic identification skipped" : method === "automatic" ? (identified ? "PCB type identified automatically" : "Finding and identifying the PCB type") : "Identification method unavailable", state: identified ? "done" : uploading ? "active" : "pending" },
-    { name: "Prepare regions", detail: total ? `${received} of ${total} regions received` : preparing ? "Dividing the board into regions" : "Waiting for region images", state: status === "receiving" || (!data && preparing) ? "active" : (starting || (total > 0 && received >= total)) ? "done" : "pending" },
-    { name: "Compare images", detail: status === "error" ? (data?.error || "Inspection failed") : starting && !data ? "Starting comparison with the golden references" : "Compare regions with the golden references", state: status === "error" ? "error" : status === "inspecting" || (!data && starting) ? "active" : completed ? "done" : "pending" },
+    { name: "Prepare board image", detail: total && received >= total ? "Board image ready" : preparing ? "Straightening the complete board image" : "Waiting for the board image", state: status === "receiving" || (!data && preparing) ? "active" : (starting || (total > 0 && received >= total)) ? "done" : "pending" },
+    { name: "Compare images", detail: status === "error" ? (data?.error || "Inspection failed") : starting && !data ? "Starting comparison with the golden board" : "Compare the board with the golden reference", state: status === "error" ? "error" : status === "inspecting" || (!data && starting) ? "active" : completed ? "done" : "pending" },
     { name: "Inspection result", detail: completed ? `Decision: ${data?.decision ?? "unavailable"}` : "Waiting for a decision", state: completed ? "done" : "pending" },
     { name: "Save annotated image", detail: data?.stitched_status === "uploaded" ? "Uploaded to cloud" : data?.stitched_status === "failed" ? "Upload failed; retry may be needed" : "Waiting for cloud image", state: data?.stitched_status === "uploaded" ? "done" : data?.stitched_status === "failed" ? "error" : completed ? "active" : "pending" },
     { name: "Sorting confirmation", detail: data?.sorted_tray ? `Recorded in ${data.sorted_tray} tray` : "Not yet recorded; photo inspections may not be sorted", state: data?.sorted_tray ? "done" : "pending" },

@@ -65,7 +65,6 @@ from inspection.golden_reference import (  # noqa: E402
     analyse_golden,
     board_at,
     check_resolution,
-    region_references,
 )
 from inspection.defect_detection import DetectionSettings  # noqa: E402
 from inspection.overview_scanner import (  # noqa: E402
@@ -81,6 +80,7 @@ from inspection.preprocess import apply_transform, resize_to_px_per_mm  # noqa: 
 from inspection.scan_plan import (  # noqa: E402
     CameraConfig,
     ScanPlan,
+    ScanRegion,
     ScanPlanError,
     actual_overlap,
     bbox_iou,
@@ -762,6 +762,18 @@ def board_plan(board: dict) -> ScanPlan:
     registered with its width and height in mm, so it always has one."""
 
     return board["plan"]
+
+
+def whole_board_plan(width: float, height: float) -> ScanPlan:
+    """One virtual image spanning the complete board, independent of camera travel."""
+    region = ScanRegion(
+        region_no=1, x_mm=0, width_mm=width, overlap_with_previous=0,
+        min_width_px=math.ceil(width * CAMERA.min_px_per_mm),
+        min_height_px=math.ceil(height * CAMERA.min_px_per_mm),
+        canonical_width_px=round(width * CAMERA.canonical_px_per_mm),
+        canonical_height_px=round(height * CAMERA.canonical_px_per_mm),
+    )
+    return ScanPlan(width, height, 1, 0, 0, CAMERA, (region,))
 
 
 def check_neighbour_overlap(
@@ -1586,7 +1598,7 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
     }
 
     try:
-        plan = plan_scan(analysis.width_mm, analysis.height_mm, CAMERA)
+        plan = whole_board_plan(analysis.width_mm, analysis.height_mm)
         report["scan_plan"] = plan.to_dict()
     except ScanPlanError as exc:
         report["plan_error"] = str(exc)
@@ -1611,16 +1623,6 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
 
     report["ready"] = True
     return report
-
-
-def store_golden_references(board: dict, analysis: GoldenAnalysis, plan: ScanPlan) -> None:
-    """Cuts the per-region golden references from the golden board."""
-
-    for region_no, scan_x_mm, image in region_references(analysis, plan, CAMERA):
-        ok, encoded = cv2.imencode(".png", image)
-        if not ok:
-            raise ValueError(f"Could not encode region {region_no}")
-        store_reference(board, region_no, scan_x_mm, encoded.tobytes(), ".png")
 
 
 @app.post("/boards/golden/analyze")
@@ -1658,11 +1660,9 @@ async def register_from_golden(
     """
     Registers a PCB design from one whole-board golden image and its
     width and height in mm, after the same checks as
-    /boards/golden/analyze. The PCB ID is assigned here; the scan plan
-    is made from the size; the golden board is stored straightened and
-    normalised to the canonical resolution, and cut into one golden
-    reference per camera region; the identification profile is
-    extracted. Nothing is stored when any step fails.
+    /boards/golden/analyze. The golden board is stored straightened at
+    the canonical resolution, and the identification profile is extracted.
+    Nothing is stored when any step fails.
     """
 
     board_name = board_name.strip()
@@ -1683,7 +1683,7 @@ async def register_from_golden(
 
     description = (description or "").strip() or None
     width, height = round(analysis.width_mm, 2), round(analysis.height_mm, 2)
-    plan = plan_scan(width, height, CAMERA)
+    plan = whole_board_plan(width, height)
 
     board = add_board(
         None, board_name, width, height, plan,
@@ -1702,11 +1702,6 @@ async def register_from_golden(
         if not ok:
             raise ValueError("Could not encode golden_board.png")
         store_file(f"{golden_folder}/golden_board.png", encoded.tobytes())
-
-        # One golden reference per camera region, at the image's own
-        # detail capped to the camera's (resampled to the canonical
-        # resolution when compared), stored locally and in S3.
-        store_golden_references(board, analysis, plan)
 
         profile, features = design_features(analysis)
         profile.board_id = board_id
@@ -1772,7 +1767,7 @@ def remove_board_files(board_id: str) -> None:
 
 def references_complete(board: dict) -> bool:
     plan = board_plan(board)
-    return plan is not None and len(board["references"]) == plan.total_regions
+    return bool((board.get("golden") or {}).get("board_key")) or (plan is not None and len(board["references"]) == plan.total_regions)
 
 
 def identifiable(board: dict) -> bool:
@@ -2347,6 +2342,10 @@ def identified_board_id(identification: dict) -> Optional[str]:
 
 @app.post("/inspections", status_code=201)
 def create_inspection(request: InspectionCreate):
+    return _create_inspection(request)
+
+
+def _create_inspection(request: InspectionCreate, whole_board: bool = False):
 
     identification = None
     board_id = request.board_id
@@ -2401,7 +2400,7 @@ def create_inspection(request: InspectionCreate):
 
     board = get_board_or_404(board_id)
 
-    plan = board_plan(board)
+    plan = whole_board_plan(board["width_mm"], board["height_mm"]) if whole_board else board_plan(board)
 
     inspection_id = generate_inspection_id()
 
@@ -2416,6 +2415,7 @@ def create_inspection(request: InspectionCreate):
     inspection_data = {
         "inspection_id": inspection_id,
         "board_id": board_id,
+        "comparison_mode": "whole_board" if whole_board else "regions",
         "identification_id": request.identification_id,
         "board_offset_mm": board_offset_mm,
         "status": "receiving",
@@ -2621,7 +2621,7 @@ mock_rng = random.Random(MOCK_SEED)
 
 
 
-def cv_inspect(region_images: list[dict], board: dict) -> dict:
+def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False) -> dict:
     """
     Compare inspection regions with the board's golden references using
     the shared pipeline in inspection/inspection.py.
@@ -2641,7 +2641,7 @@ def cv_inspect(region_images: list[dict], board: dict) -> dict:
                 "scan_x_mm": region["planned_x_mm"],
                 "actual_scan_x_mm": region["scan_x_mm"],
                 "image": load_stored_image(region["s3_key"]),
-                "reference": load_reference_image(board, region["region_no"]),
+                "reference": load_stored_image(board["golden"]["board_key"]) if whole_board else load_reference_image(board, region["region_no"]),
                 "image_px_per_mm": region["px_per_mm"],
             }
             for region in region_images
@@ -2970,11 +2970,13 @@ def process_inspection(inspection_id: str):
         total_start = time_module.perf_counter()
 
         cv_start = time_module.perf_counter()
-        cv_result = cv_inspect(region_images, board)
+        cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
         ai_start = time_module.perf_counter()
-        ai_result = mock_ai_inspect(region_images)
+        # The whole-board experiment reports actual CV differences only.
+        # The old mock AI produced fabricated defects and decisions.
+        ai_result = {"defects": [], "model_version": None} if inspection.get("comparison_mode") == "whole_board" else mock_ai_inspect(region_images)
         ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
 
         # Validate and locate AI-classified defects.
@@ -3143,7 +3145,7 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         # references must be there before the run starts.
         board = boards[inspection["board_id"]]
 
-        missing = [
+        missing = [] if inspection.get("comparison_mode") == "whole_board" else [
             region_no
             for region_no in inspection["plan"].region_numbers()
             if region_no not in board["references"]
@@ -3193,14 +3195,8 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 # POST /inspections/from-photo
 # ============================================================
 
-def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
-    """
-    The board in the photo mapped onto the design's registered size and
-    cut into the design's camera regions, as the machine's camera would
-    take them; and any warning about the photo's detail. The photo's own
-    proportions follow the design's, so a slightly angled photo still
-    lines up with the golden references.
-    """
+def whole_board_photo(photo: GoldenAnalysis, board: dict) -> tuple[np.ndarray, list]:
+    """Map the complete photographed board to the registered physical size."""
 
     width, height = board["width_mm"], board["height_mm"]
     mapped = replace(
@@ -3217,7 +3213,7 @@ def photo_regions(photo: GoldenAnalysis, board: dict) -> tuple[list, list]:
             detail=f"The photo has too little detail to inspect {board['board_id']}: {exc}",
         )
 
-    return region_references(mapped, board_plan(board), CAMERA), mapped.warnings
+    return board_at(mapped, CAMERA.canonical_px_per_mm), mapped.warnings
 
 
 _photo_progress = {}
@@ -3282,12 +3278,9 @@ async def _inspect_from_photo(
     progress_token: Optional[str] = None,
 ):
     """
-    Inspects a board from one photo, as the machine would. The board is
-    found in the photo and identified among the registered designs
-    (appearance, layout and proportions; size in mm when given). On a
-    MATCH, or with board_id (the operator's choice), the photo is mapped
-    onto that design's size, cut into its camera regions and inspected
-    against its golden references in the background: poll
+    Finds and identifies the board in one photo. On a MATCH or with a
+    selected board_id, the complete board is mapped to the design's size
+    and compared with its whole golden image in the background: poll
     GET /inspections/{inspection_id}. UNCERTAIN / UNKNOWN start nothing
     (inspection_id null): resend with board_id, or register the design.
     """
@@ -3311,7 +3304,7 @@ async def _inspect_from_photo(
             "candidates": [],
         }
     else:
-        candidates = [board for board in cloud_designs.values() if identifiable(board)]
+        candidates = [board for board in cloud_designs.values() if (board.get("golden") or {}).get("board_key")]
         result = identify(
             image_boundary(analysis),
             analysis.board_px[0] / analysis.provisional_size()[0],
@@ -3398,33 +3391,30 @@ async def _inspect_from_photo(
     board = cloud_designs[chosen]
     ensure_working_board(board)
 
-    if not references_complete(board):
+    if not (board.get("golden") or {}).get("board_key"):
         raise HTTPException(
             status_code=409,
-            detail=f"{chosen} has no complete set of golden references",
+            detail=f"{chosen} has no whole-board golden image; register it from a golden photo",
         )
 
-    set_photo_progress(progress_token, "preparing_regions", regions_received=0, total_regions=0)
-    regions, detail_warnings = photo_regions(analysis, board)
-    set_photo_progress(progress_token, "preparing_regions", regions_received=0, total_regions=len(regions))
+    set_photo_progress(progress_token, "preparing_image")
+    image, detail_warnings = whole_board_photo(analysis, board)
 
     with STATE_LOCK:
         identification["matched_board"] = board_response(board)
 
-    created = create_inspection(InspectionCreate(identification_id=identification_id))
+    created = _create_inspection(InspectionCreate(identification_id=identification_id), whole_board=True)
     inspection = inspections[created["inspection_id"]]
 
-    for index, (region_no, scan_x_mm, image) in enumerate(regions, start=1):
-        ok, encoded = cv2.imencode(".png", image)
-        if not ok:
-            raise HTTPException(status_code=500, detail=f"Could not encode region {region_no}")
-        add_region_image(
-            inspection, region_no, scan_x_mm, encoded.tobytes(), ".png",
-            time_module.perf_counter(), image_source="photo",
-        )
-        set_photo_progress(progress_token, "preparing_regions", regions_received=index, total_regions=len(regions))
+    ok, encoded = cv2.imencode(".png", image)
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not encode the board image")
+    add_region_image(
+        inspection, 1, 0, encoded.tobytes(), ".png",
+        time_module.perf_counter(), image_source="photo",
+    )
 
-    set_photo_progress(progress_token, "starting_inspection", regions_received=len(regions), total_regions=len(regions), inspection_id=created["inspection_id"])
+    set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=created["inspection_id"])
     run_inspection(created["inspection_id"], background_tasks)
 
     return {
@@ -3469,6 +3459,7 @@ def get_inspection(inspection_id: str):
 
     return {
         "inspection_id": inspection["inspection_id"],
+        "comparison_mode": inspection.get("comparison_mode", "regions"),
         "board_id": inspection["board_id"],
         "identification_id": inspection.get("identification_id"),
         "board_offset_mm": inspection.get("board_offset_mm"),

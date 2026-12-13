@@ -12,8 +12,7 @@ import type { GoldenAnalysis, GoldenReport, GoldenUpload } from "@/types/board";
 import {
   ACCEPTED_EXTENSIONS,
   validateImageFile,
-} from "@/components/registration/ReferenceUpload";
-import { ScanPlanPreview } from "@/components/registration/ScanPlanPreview";
+} from "@/lib/image-validation";
 import { ErrorState, Loading } from "@/components/dashboard/QueryState";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -463,14 +462,7 @@ function AnalysisPanel({
 
       {report.plan_error && <ErrorState error={new Error(report.plan_error)} />}
 
-      {report.scan_plan && (
-        <div className="space-y-2">
-          <p className="text-xs text-muted-foreground">
-            A golden reference is cut from the image for each camera position:
-          </p>
-          <ScanPlanPreview plan={report.scan_plan} />
-        </div>
-      )}
+      {report.scan_plan && <p className="text-xs text-muted-foreground">The complete board image will be used as the golden reference.</p>}
 
       {report.ready && (
         <div className="flex flex-col gap-3 border-t border-foreground/7 pt-3 sm:flex-row sm:items-center sm:justify-between">

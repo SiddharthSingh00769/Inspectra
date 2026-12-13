@@ -32,7 +32,7 @@ import { getIotMessages } from "@/lib/api";
 import {
   ACCEPTED_EXTENSIONS,
   validateImageFile,
-} from "@/components/registration/ReferenceUpload";
+} from "@/lib/image-validation";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PageHeader } from "@/components/dashboard/QueryState";
 import { Button } from "@/components/ui/button";
@@ -75,15 +75,15 @@ function DesignSelect({
 
 /**
  * Inspect boards from photos: each photo is identified among the
- * registered designs, cut into that design's camera regions and compared
- * with its golden references (POST /inspections/from-photo), one photo at
+ * registered designs and compared as a whole with the golden board
+ * (POST /inspections/from-photo), one photo at
  * a time. A photo that is not recognised can be sent again as a chosen
  * design. The photos are kept in lib/photo-queue, so switching tabs does
  * not lose them while any is still being inspected.
  */
 export default function InspectPage() {
   const boards = useBoards({ refresh: true, cloud: true });
-  const ready = (boards.data?.boards ?? []).filter((board) => board.references_complete);
+  const ready = (boards.data?.boards ?? []).filter((board) => board.golden != null);
 
   const { photos, running } = usePhotoQueue();
   const [defaultBoard, setDefaultBoard] = useState("");
@@ -222,8 +222,8 @@ export default function InspectPage() {
           {boards.isSuccess && ready.length === 0 && (
             <p className="flex items-start gap-2 text-xs text-decision-review">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-              No design is ready to inspect against. Register one on the PCB
-              Registration page first (after a backend restart, register it again).
+              No whole-board golden reference is ready. Register one on the PCB
+              Registration page first.
             </p>
           )}
         </CardContent>

@@ -35,7 +35,7 @@ export default function RegistrationPage() {
             <span>
               {registered.boardName} registered as{" "}
               <span className="font-semibold">{registered.boardId}</span>
-              {` (${registered.widthMm} × ${registered.heightMm} mm), with golden references for its ${registered.totalRegions} camera position${registered.totalRegions === 1 ? "" : "s"}. It is ready to inspect.`}
+              {` (${registered.widthMm} × ${registered.heightMm} mm), with a whole-board golden reference. It is ready to inspect.`}
             </span>
           </p>
           {registered.warnings.map((warning) => (
@@ -54,8 +54,8 @@ export default function RegistrationPage() {
             Enter the board&apos;s width and height and upload one image of the whole
             defect-free board. The machine finds the board in the image, checks it
             against the size you entered, and shows you the outline to confirm.
-            It then cuts the reference for each camera position and extracts the
-            features used to recognise this design.
+            It then saves the whole-board reference and extracts the features
+            used to recognise this design.
           </p>
         </CardHeader>
 
@@ -70,14 +70,13 @@ export default function RegistrationPage() {
 }
 
 function boardSummary(board: Board): string {
-  const positions = `${board.total_regions} camera position${board.total_regions === 1 ? "" : "s"}`;
-  return `${board.width_mm} × ${board.height_mm} mm · ${positions}`;
+  return `${board.width_mm} × ${board.height_mm} mm`;
 }
 
 function boardState(board: Board): { label: string; ready: boolean } {
-  const complete = board.reference_regions.length >= board.total_regions;
+  const complete = board.golden != null;
   return {
-    label: `${board.reference_regions.length}/${board.total_regions} references`,
+    label: complete ? "Whole-board reference ready" : "Whole-board reference needed",
     ready: complete,
   };
 }

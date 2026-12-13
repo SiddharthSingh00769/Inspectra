@@ -72,30 +72,6 @@ export interface BoardList {
   total: number;
 }
 
-/** POST /boards request body (the PCB ID is assigned by the backend). */
-export interface BoardCreate {
-  board_name: string;
-  width_mm: number;
-  height_mm: number;
-}
-
-export interface CreateBoardResponse {
-  message: string;
-  board_id: string;
-  status: "registered";
-  total_regions: number;
-  scan_plan: ScanPlan;
-}
-
-/** POST /boards/{board_id}/references form fields. */
-export interface ReferenceUpload {
-  board_id: string;
-  region_no: number;
-  /** Defaults to the planned position when left out. */
-  scan_x_mm?: number;
-  file: File;
-}
-
 /** Geometry the backend reads from an uploaded region image. */
 export interface RegionGeometry {
   region_no: number;
@@ -104,13 +80,6 @@ export interface RegionGeometry {
   width_px: number;
   height_px: number;
   px_per_mm: number;
-}
-
-export interface ReferenceUploadResponse extends RegionGeometry {
-  board_id: string;
-  s3_key: string;
-  image_url: string;
-  status: "uploaded";
 }
 
 /**
