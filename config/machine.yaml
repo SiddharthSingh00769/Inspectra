@@ -173,24 +173,20 @@ identification:
   # Bigger differences send the board to the operator.
   dimension_tolerance_mm: 1.0
 
+ai:
+  # Model outputs below this score are excluded before the decision rules.
+  min_confidence: 0.65
+  # Suppress overlapping predictions of the same defect class.
+  nms_iou: 0.45
+
 decision:
   # AI detections at or above this confidence FAIL the board.
-  fail_confidence: 0.5
-  # AI detections below this are ignored as noise. Between the two the
-  # board goes to REVIEW. 0 = never ignore.
+  fail_confidence: 0.65
+  # Detections passing ai.min_confidence but below this are ignored.
+  # Remaining detections below fail_confidence send the board to REVIEW.
   min_confidence: 0.0
   # Per-class fail_confidence, e.g. {short: 0.4, spur: 0.6}; classes
   # not listed use fail_confidence.
   class_fail_confidence: {}
   # Suggest both thresholds from labelled detections:
   #   python -m inspection.evaluate --calibrate
-
-mock:
-  # Stub inspection settings (used until M2/M3 are integrated).
-  # seed: integer for reproducible random results, or null.
-  seed: null
-  # decision: force PASS / FAIL / REVIEW, or null for random.
-  # PASS lets OpenCV decide alone (a difference from the golden board
-  # sends it to REVIEW), so simulator batch metrics mean something.
-  # null gives random decisions, for dashboard demos only.
-  decision: PASS

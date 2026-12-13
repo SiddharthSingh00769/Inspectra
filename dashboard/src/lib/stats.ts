@@ -11,6 +11,7 @@ export const DEFECT_COLORS: Record<DefectClass, string> = {
   mousebite: "#facc15",
   spur: "#4ade80",
   spurious_copper: "#22d3ee",
+  missing_hole: "#f472b6",
   pin_hole: "#a78bfa",
 };
 

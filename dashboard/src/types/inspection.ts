@@ -12,6 +12,7 @@ export type DefectClass =
   | "mousebite"
   | "spur"
   | "spurious_copper"
+  | "missing_hole"
   | "pin_hole";
 
 export const DEFECT_CLASSES: DefectClass[] = [
@@ -20,6 +21,7 @@ export const DEFECT_CLASSES: DefectClass[] = [
   "mousebite",
   "spur",
   "spurious_copper",
+  "missing_hole",
   "pin_hole",
 ];
 

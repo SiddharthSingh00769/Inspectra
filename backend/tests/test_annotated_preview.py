@@ -35,6 +35,7 @@ def test_preview_visible_while_result_is_being_saved(tmp_path):
     with patch.dict(main.inspections, {"INS-test": record}, clear=True), \
          patch.dict(main.boards, {"PCB-test": {}}, clear=True), \
          patch.object(main, "cv_inspect", return_value={"defects": [], "regions": [], "alignment_failures": []}), \
+         patch.object(main, "ai_inspect", return_value={"defects": [], "model_version": "test"}), \
          patch.object(main, "save_annotated_images", return_value=[key]), \
          patch.object(main, "save_record", side_effect=blocked_save), \
          patch.object(main, "upload_stitched_image"), \

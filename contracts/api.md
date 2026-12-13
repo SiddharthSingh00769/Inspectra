@@ -267,7 +267,8 @@ Supported defect classes. All modules must use these exact identifiers:
 | `mousebite` | Mousebite |
 | `spur` | Spur |
 | `spurious_copper` | Spurious copper |
-| `pin_hole` | Pin-hole / missing hole |
+| `missing_hole` | Missing drilled hole |
+| `pin_hole` | Pin-hole (legacy records) |
 
 ### 2.6 Timings
 
@@ -628,15 +629,15 @@ The camera client uploads one image per planned region for each PCB inspection. 
 2. Retrieve the corresponding golden-reference images.
 3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). A camera frame may cover more than its reference (the field of view is taller than the board); only the part the reference covers is compared. If a region cannot be aligned, the run still completes and the board goes to `REVIEW` with a reason.
 4. Run OpenCV comparison on each region (`inspection/inspection.py`, M3): the difference from the reference above `max(Otsu, 30 grey levels)` gives `cv_candidates`.
-5. Run YOLO model inference on each region (M2), tiling the normalised region into 640 px tiles.
-6. Convert every detection to board mm (`bbox_mm`) and merge duplicates from overlapping regions. CV boxes are located from the region's planned position (`planned_x_mm`), since alignment has removed the overshoot; AI boxes from `scan_x_mm`. The stitched board image (`inspection/stitch.py`) can be used for a whole-board view.
-7. Decide (placeholder until M2's final rule):
-   - any AI defect with `confidence >= decision.fail_confidence` -> `FAIL`;
-   - otherwise any lower-confidence AI defect, any CV candidate that no AI defect overlaps, or any region that could not be aligned -> `REVIEW`, each listed in `review_reasons`;
+5. If OpenCV found differences, run the supplied YOLO11 ONNX model on the input image, resized with padding to 640 × 640. Map detections back to the input and apply class-aware non-maximum suppression. If there are no differences, skip AI.
+6. Transform AI boxes to the aligned reference frame and keep only detections that overlap or are within 0.25 mm of a CV difference. The reported AI box remains in the original image coordinates; CV boxes use the aligned reference coordinates. Detections below the configured 0.65 confidence are ignored.
+7. Decide:
+   - any AI defect with `confidence >= decision.fail_confidence` or any CV difference that AI does not identify -> `FAIL`;
+   - otherwise any lower-confidence AI defect or region that could not be aligned -> `REVIEW`;
    - otherwise `PASS`.
 8. Save the inspection result and one annotated image per region (`inspections/{id}/annotated/region_<n>.png`: CV candidates in yellow, AI defects in red, drawn on the aligned region at `processing.px_per_mm`).
 
-Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `machine.yaml` forces its outcome, `null` picks one at random). Steps 3, 4, 6 and 8 are implemented.
+The ONNX Runtime CPU model defaults to `models/best.onnx`; `INSPECTRA_ONNX_MODEL_PATH` can override the path. The `ai` section sets the detection score and non-maximum suppression thresholds. `model_version` includes a short SHA-256 digest when AI runs, and is null when skipped. Model loading or inference failures mark the inspection as `error` rather than generating a decision.
 
 **Errors:** `400` if not all of the board's planned region images have been uploaded, or if the board is missing the golden reference for any planned region (checked before the run starts). `409` if the inspection is already `inspecting` or `done`. An inspection in `error` status can be run again.
 
@@ -726,7 +727,7 @@ Step 5 is currently a stub (`model_version: "stub-v1"`; `mock.decision` in `mach
 - `cv_candidates`: unclassified differences from the golden reference found by OpenCV, duplicates from overlapping regions merged. `bbox_px` is in pixels of the region **aligned to its reference at `processing.px_per_mm`** (not of the uploaded image); `bbox_mm` is on the board. `confidence` is `mean_difference / 255`, a difference strength, not a model confidence. `fragments` (default 1) is how many difference regions, closer than `cv.group_distance_mm` (0.25 mm), were joined into the candidate: the pieces of one scratch or burn. Regions farther apart stay separate candidates.
 - Alignment (`inspection/preprocess.py`): ORB features on colour-independent structure images, RANSAC, a similarity or a full affine (scale per axis, shear) whichever fits clearly better, within plausible limits; ECC on grey levels as the fallback. A region that cannot be aligned, or whose capture covers less than its reference, is a `review_reasons` entry.
 - A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `review_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
-- `review_reasons`: why the decision is `REVIEW` (empty otherwise), e.g. `"Region 3 could not be aligned: ..."` or `"2 visual difference(s) from the golden reference not classified by the AI (region 3)"`.
+- `review_reasons`: explanations for checks requiring attention, including alignment issues and visual differences not classified by AI; these can also accompany a `FAIL` decision.
 - `annotated_images`: for whole-board inspections, the final annotated image key; for older region inspections, the annotated region keys. `annotated_image_urls` are the matching URLs.
 - `annotated_preview_url`: for an active whole-board inspection, a temporary backend-local annotated image URL as soon as annotation is complete. It can be displayed while `stitched_image` is still being uploaded; it is not persisted in DynamoDB and may be unavailable after a restart or on a different backend instance. The final S3 image remains in `stitched_image`.
 - The backend retains final annotated S3 images locally for 24 hours after its last local serve. A periodic cleanup removes an idle copy only when DynamoDB reports a successful upload and S3 still has an object of the same size. Subsequent requests download it from S3 again. For new whole-board inspections, the temporary input is removed after the final image and its DynamoDB record are confirmed saved; failed or pending uploads keep the input for recovery. Older inspection files are not removed by this policy.
@@ -957,7 +958,7 @@ Sets `resolved_board_id` and `matched_board`, and the identification can then op
 
 **Endpoint:** `POST /inspections/from-photo` (multipart) → `200`
 
-Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. OpenCV differences lead to review; this experimental path does not run the legacy mock AI. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
+Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. The ONNX detector also inspects that complete image. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
 
 | Field | Required | Notes |
 |---|---|---|

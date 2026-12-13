@@ -223,7 +223,7 @@ export default function InspectionDetailPage() {
         <CardHeader>
           <CardTitle className="text-base">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
           <p className="text-xs text-muted-foreground">
-            {data.comparison_mode === "whole_board" ? "The complete board is compared with its golden reference. OpenCV differences are marked in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
+            {data.comparison_mode === "whole_board" ? "AI detections are marked in red; OpenCV differences are marked in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
           </p>
         </CardHeader>
         <CardContent>

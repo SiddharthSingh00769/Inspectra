@@ -22,6 +22,7 @@ DEFECT_CLASSES = [
     "mousebite",
     "spur",
     "spurious_copper",
+    "missing_hole",
     "pin_hole",
 ]
 

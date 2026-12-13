@@ -22,7 +22,6 @@ import asyncio
 import logging
 import math
 import os
-import random
 import struct
 import sys
 import threading
@@ -77,6 +76,7 @@ from inspection.overview_scanner import (  # noqa: E402
     plan_overview,
 )
 from inspection.inspection import inspect_regions  # noqa: E402
+from inspection.onnx_detector import detect_board, load_detector  # noqa: E402
 from inspection.stitch import stitch_regions  # noqa: E402
 from inspection.preprocess import apply_transform, resize_to_px_per_mm  # noqa: E402
 from inspection.scan_plan import (  # noqa: E402
@@ -129,7 +129,7 @@ ALLOWED_EXTENSIONS = {
 }
 
 FAIL_CONFIDENCE = float(
-    CONFIG.get("decision", {}).get("fail_confidence", 0.5)
+    CONFIG.get("decision", {}).get("fail_confidence", 0.65)
 )
 
 # AI detections below this are ignored as noise (0 = keep all).
@@ -166,9 +166,8 @@ X_REPEATABILITY_MM = float(
     CONFIG.get("camera", {}).get("x_repeatability_mm", 0.1)
 )
 
-MOCK_SEED = CONFIG.get("mock", {}).get("seed")
-
-MOCK_DECISION = CONFIG.get("mock", {}).get("decision")
+AI_SETTINGS = CONFIG.get("ai", {})
+AI_MODEL_PATH = os.environ.get("INSPECTRA_ONNX_MODEL_PATH", str(PROJECT_ROOT / "models" / "best.onnx"))
 
 # Canonical defect class names. All modules must use these.
 DEFECT_CLASSES = (
@@ -177,6 +176,7 @@ DEFECT_CLASSES = (
     "mousebite",
     "spur",
     "spurious_copper",
+    "missing_hole",
     "pin_hole"
 )
 
@@ -186,6 +186,7 @@ DefectClass = Literal[
     "mousebite",
     "spur",
     "spurious_copper",
+    "missing_hole",
     "pin_hole"
 ]
 
@@ -2681,13 +2682,8 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
 
 
 # ============================================================
-# 13. TEMPORARY MOCK INSPECTION LOGIC
+# 13. INSPECTION LOGIC
 # ============================================================
-
-# Separate RNG so a configured seed gives reproducible results.
-mock_rng = random.Random(MOCK_SEED)
-
-
 
 def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False) -> dict:
     """
@@ -2868,56 +2864,61 @@ def save_annotated_images(
     return keys
 
 
-def mock_ai_inspect(region_images: list) -> dict:
-    """
-    TEMPORARY MOCK. Replace with M2 YOLO inference.
-    Must return {"defects": [...], "model_version": str}, bbox in
-    pixels of the uploaded region image.
-    """
-
-    # mock.decision in machine.yaml forces an outcome; null means random
-    # (reproducible when mock.seed is set).
-    outcome = MOCK_DECISION or mock_rng.choice(["PASS", "FAIL", "REVIEW"])
-
+def ai_inspect(region_images: list[dict]) -> dict:
+    """Run the actual detector against each captured image."""
+    session, classes, model_version = load_detector(AI_MODEL_PATH)
     defects = []
-
-    if outcome == "FAIL":
-
-        defects.append({
-            "class": "open",
-            "bbox": [120, 240, 180, 300],
-            "confidence": 0.92,
-            "source": "AI",
-            "region_no": region_images[0]["region_no"]
-        })
-
-    elif outcome == "REVIEW":
-
-        defects.append({
-            "class": "short",
-            "bbox": [300, 420, 360, 480],
-            "confidence": 0.45,
-            "source": "AI",
-            "region_no": region_images[-1]["region_no"]
-        })
-
-    return {
-        "defects": defects,
-        "model_version": "stub-v1"
-    }
+    for region in region_images:
+        defects.extend(detect_board(
+            session, classes, load_stored_image(region["s3_key"]), region["region_no"],
+            confidence=float(AI_SETTINGS.get("min_confidence", 0.65)),
+            nms_iou=float(AI_SETTINGS.get("nms_iou", 0.45)),
+        ))
+    return {"defects": defects, "model_version": model_version}
 
 
 def unexplained_cv_candidates(cv_candidates: list, ai_defects: list) -> list:
-    """CV candidates that no AI defect box overlaps on the board."""
+    """CV candidates with no nearby AI defect in the aligned board frame."""
 
     return [
         candidate
         for candidate in cv_candidates
         if not any(
-            bbox_iou(candidate["bbox_mm"], defect["bbox_mm"]) > 0
+            cv_ai_match(candidate, defect)
             for defect in ai_defects
         )
     ]
+
+
+def cv_ai_match(candidate: dict, defect: dict) -> bool:
+    """Allow a small positional tolerance for differently sized detections."""
+    x1, y1, x2, y2 = defect["bbox_mm"]
+    tolerance_mm = 0.25
+    return bbox_iou(candidate["bbox_mm"], [
+        x1 - tolerance_mm, y1 - tolerance_mm,
+        x2 + tolerance_mm, y2 + tolerance_mm,
+    ]) > 0
+
+
+def aligned_ai_for_matching(ai_defects: list, regions: dict, cv_regions: list) -> list:
+    """Map AI boxes into the reference coordinate system used by OpenCV."""
+    aligned_regions = {item["region_no"]: item for item in cv_regions if item.get("aligned")}
+    matched_coordinates = []
+    for defect in ai_defects:
+        region = regions[defect["region_no"]]
+        aligned = aligned_regions.get(defect["region_no"])
+        if not aligned:
+            continue
+        x1, y1, x2, y2 = defect["bbox"]
+        scale = CAMERA.canonical_px_per_mm / region["px_per_mm"]
+        corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32) * scale
+        transformed = apply_transform(corners, aligned["alignment_transform"])
+        bbox = [transformed[:, 0].min(), transformed[:, 1].min(),
+                transformed[:, 0].max(), transformed[:, 1].max()]
+        matched_coordinates.append((defect, {**defect, "bbox_mm": region_bbox_to_board_mm(
+            bbox, region["planned_x_mm"], CAMERA.canonical_px_per_mm,
+        )}))
+    return matched_coordinates
 
 
 def fail_threshold(defect_class: str) -> float:
@@ -2934,16 +2935,14 @@ def decide(
 ) -> tuple[str, list[str]]:
     """
     Combines AI defects and CV candidates into PASS / FAIL / REVIEW,
-    with the reasons for a REVIEW. Placeholder rule until M2 delivers
-    the final decision logic. A board is never PASSed while the CV
-    found something the AI did not explain, or a region could not be
-    checked.
+    with reasons for differences or checks requiring attention.
 
     - AI detections below decision.min_confidence are ignored as noise
     - an AI defect at or above its class's fail confidence
       (decision.class_fail_confidence, else fail_confidence) -> FAIL
-    - otherwise any of: a low-confidence AI defect, a CV difference no
-      AI defect overlaps, a region that could not be aligned -> REVIEW
+    - a CV difference no AI defect overlaps -> FAIL
+    - otherwise a low-confidence AI defect or a region that could not
+      be aligned -> REVIEW
     - otherwise -> PASS
     """
 
@@ -2952,21 +2951,24 @@ def decide(
         if defect["confidence"] >= MIN_CONFIDENCE
     ]
 
-    if any(
+    failed = any(
         defect["confidence"] >= fail_threshold(defect.get("class", ""))
         for defect in ai_defects
-    ):
-        return "FAIL", []
+    )
 
     reasons = [failure["reason"] for failure in alignment_failures or []]
     # A golden reference that does not look like the board under any
     # lighting cannot clear it, whatever the differences say.
     reasons += [mismatch["reason"] for mismatch in reference_mismatches or []]
 
-    low_confidence = len(ai_defects)
+    low_confidence = sum(
+        defect["confidence"] < fail_threshold(defect.get("class", ""))
+        for defect in ai_defects
+    )
 
     if low_confidence:
-        thresholds = {fail_threshold(defect.get("class", "")) for defect in ai_defects}
+        thresholds = {fail_threshold(defect.get("class", "")) for defect in ai_defects
+                      if defect["confidence"] < fail_threshold(defect.get("class", ""))}
         limit = (
             f"{thresholds.pop():g} confidence" if len(thresholds) == 1
             else "their class's fail confidence"
@@ -2983,7 +2985,7 @@ def decide(
             f"{', '.join(str(number) for number in regions)})"
         )
 
-    return ("REVIEW" if reasons else "PASS"), reasons
+    return ("FAIL" if failed or unexplained else "REVIEW" if reasons else "PASS"), reasons
 
 
 def locate_defects(defects: list, regions: dict) -> list:
@@ -3039,18 +3041,6 @@ def process_inspection(inspection_id: str):
         cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
-        ai_start = time_module.perf_counter()
-        # The whole-board experiment reports actual CV differences only.
-        # The old mock AI produced fabricated defects and decisions.
-        ai_result = {"defects": [], "model_version": None} if inspection.get("comparison_mode") == "whole_board" else mock_ai_inspect(region_images)
-        ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
-
-        # Validate and locate AI-classified defects.
-        ai_defects = locate_defects(
-            ai_result["defects"],
-            inspection["regions"]
-        )
-
         # Raw OpenCV candidates are kept separate from classified defects.
         cv_candidates = [
             CVCandidate.model_validate(candidate).model_dump(by_alias=True)
@@ -3059,8 +3049,23 @@ def process_inspection(inspection_id: str):
 
         alignment_failures = cv_result["alignment_failures"]
 
+        ai_result = {"defects": [], "model_version": None}
+        ai_ms = 0
+        ai_defects = []
+        matching_ai = []
+        if cv_candidates:
+            ai_start = time_module.perf_counter()
+            ai_result = ai_inspect(region_images)
+            ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
+            located = locate_defects(ai_result["defects"], inspection["regions"])
+            aligned = aligned_ai_for_matching(located, inspection["regions"], cv_result["regions"])
+            for original, aligned_defect in aligned:
+                if any(cv_ai_match(candidate, aligned_defect) for candidate in cv_candidates):
+                    ai_defects.append(original)
+                    matching_ai.append(aligned_defect)
+
         decision, review_reasons = decide(
-            ai_defects, cv_candidates, alignment_failures,
+            matching_ai, cv_candidates, alignment_failures,
             cv_result.get("reference_mismatches"),
         )
 
