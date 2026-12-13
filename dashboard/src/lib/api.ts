@@ -210,6 +210,8 @@ export async function inspectFromPhoto(
   file: File,
   boardId?: string,
   progressToken?: string,
+  batchId?: string,
+  batchItem?: number,
 ): Promise<PhotoInspectionResponse> {
   if (USE_MOCKS) {
     throw new ApiError("Inspecting a photo needs the backend (mock mode is on).", 503);
@@ -219,8 +221,30 @@ export async function inspectFromPhoto(
   form.set("file", file);
   if (boardId) form.set("board_id", boardId);
   if (progressToken) form.set("progress_token", progressToken);
+  if (batchId && batchItem !== undefined) {
+    form.set("batch_id", batchId);
+    form.set("batch_item", String(batchItem));
+  }
 
   return request("/inspections/from-photo", { method: "POST", body: form });
+}
+
+export interface PhotoBatch {
+  batch_id: string | null;
+  total: number;
+  completed: number;
+}
+
+export function createPhotoBatch(total: number): Promise<PhotoBatch> {
+  return request("/photo-progress/batches", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ total }),
+    signal: AbortSignal.timeout(5_000),
+  });
+}
+
+export function getCurrentPhotoBatch(): Promise<PhotoBatch> {
+  return request("/photo-progress/batches/current");
 }
 
 export interface PhotoProgress {

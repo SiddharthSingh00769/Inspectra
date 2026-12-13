@@ -20,17 +20,18 @@ class InspectionNotifications:
             self._subscribers.discard(subscription)
 
     @staticmethod
-    def _enqueue(queue):
-        # Multiple completions can share one refresh for a slow client.
-        if not queue.full():
-            queue.put_nowait(None)
+    def _enqueue(queue, event):
+        # Coalesce notifications while preserving each kind of update.
+        pending = queue.get_nowait() if not queue.empty() else set()
+        pending.add(event)
+        queue.put_nowait(pending)
 
-    def publish(self):
+    def publish(self, event="inspection-completed"):
         with self._lock:
             subscribers = list(self._subscribers)
         for loop, queue in subscribers:
             try:
-                loop.call_soon_threadsafe(self._enqueue, queue)
+                loop.call_soon_threadsafe(self._enqueue, queue, event)
             except RuntimeError:
                 # A client event loop may have closed during shutdown.
                 self.unsubscribe((loop, queue))

@@ -746,6 +746,11 @@ local to the backend process, so multi-worker or multi-instance deployments
 may rely on the fallback unless a shared event transport is configured.
 Direct DynamoDB edits do not emit these events.
 
+The same stream sends `event: photo-batch-updated` when a shared batch is
+created or another item completes. Dashboard clients refresh the in-memory
+batch count on this event, on reconnect, and every three seconds as a fallback,
+including while another dashboard page is open.
+
 ## 3.8 Get Inspection History
 
 **Endpoint:** `GET /inspections`
@@ -970,5 +975,7 @@ Finds the board in one photo and identifies it among designs with a whole-board 
 Response: the identification (as 3.12, with `source: "photo"`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`. New photo identifications do not retain the original upload or a separate straightened identification image, so their `photo_url` and `board_image_url` are null. The temporary inspection input is removed after the final annotated image is confirmed in S3.
 
 With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_image`, `starting_inspection`, `not_identified`, or `error`. `starting_inspection` includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
+
+For the shared Live Monitoring counter, `POST /photo-progress/batches` with `{"total": N}` creates a transient batch. The photo upload supplies its `batch_id` and zero-based `batch_item`; the backend counts that item once when the inspection finishes. `GET /photo-progress/batches/current` returns the most recently created batch and its `total` and `completed` counts. Failed or unidentified photos are not counted as completed; retrying the same item does not double-count. Batches are in backend memory, are cleared by a restart, and contain no image files.
 
 **Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.

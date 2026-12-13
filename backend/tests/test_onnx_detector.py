@@ -117,6 +117,7 @@ def test_model_detection_drives_existing_decision_and_sorting_message():
          patch.object(main, "ai_inspect", return_value={"defects": [detection], "model_version": "test"}), \
          patch.object(main, "save_annotated_images", return_value=["annotated.png"]) as annotate, \
          patch.object(main, "save_record", return_value=True), \
+         patch.object(main, "complete_photo_batch_item") as complete_batch, \
          patch.object(main, "upload_stitched_image"), \
          patch.object(main.notifications, "publish"), \
          patch.object(main.iot_mqtt.link, "publish_result") as mqtt:
@@ -126,6 +127,7 @@ def test_model_detection_drives_existing_decision_and_sorting_message():
     assert record["defects"][0]["class"] == "open"
     assert record["defects"][0]["bbox_mm"] == pytest.approx([0.25, 0.5, 1, 1.5])
     assert annotate.call_args.args[4][0]["class"] == "open"
+    complete_batch.assert_called_once_with("INS-test")
     mqtt.assert_called_once_with(record)
 
 

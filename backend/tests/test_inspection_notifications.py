@@ -17,11 +17,12 @@ def test_notifications_reach_all_subscribers_and_coalesce():
         second = bus.subscribe()
         await asyncio.to_thread(bus.publish)
         await asyncio.to_thread(bus.publish)
+        await asyncio.to_thread(bus.publish, "photo-batch-updated")
         await asyncio.sleep(0)
         assert first[1].qsize() == 1
         assert second[1].qsize() == 1
-        first[1].get_nowait()
-        second[1].get_nowait()
+        assert first[1].get_nowait() == {"inspection-completed", "photo-batch-updated"}
+        assert second[1].get_nowait() == {"inspection-completed", "photo-batch-updated"}
         bus.unsubscribe(first)
         await asyncio.to_thread(bus.publish)
         await asyncio.sleep(0)
@@ -30,6 +31,40 @@ def test_notifications_reach_all_subscribers_and_coalesce():
         bus.unsubscribe(second)
 
     asyncio.run(exercise())
+
+
+def test_batch_create_and_completion_notify_without_double_counting():
+    async def exercise():
+        bus = InspectionNotifications()
+        subscription = bus.subscribe()
+        with patch.object(main, "notifications", bus), \
+             patch.dict(main._photo_batches, {}, clear=True), \
+             patch.dict(main._inspection_batches, {}, clear=True):
+            batch = main.create_photo_batch(main.PhotoBatchCreate(total=1))
+            await asyncio.sleep(0)
+            assert subscription[1].get_nowait() == {"photo-batch-updated"}
+            main.link_photo_batch_item("INS-1", batch["batch_id"], 0)
+            main.complete_photo_batch_item("INS-1")
+            await asyncio.sleep(0)
+            assert subscription[1].get_nowait() == {"photo-batch-updated"}
+            main.link_photo_batch_item("INS-retry", batch["batch_id"], 0)
+            main.complete_photo_batch_item("INS-retry")
+            await asyncio.sleep(0)
+            assert subscription[1].empty()
+            assert main.current_photo_batch()["completed"] == 1
+        bus.unsubscribe(subscription)
+
+    asyncio.run(exercise())
+
+
+def test_batch_notifications_cannot_interrupt_inspection():
+    with patch.object(main.notifications, "publish", side_effect=RuntimeError("unavailable")), \
+         patch.dict(main._photo_batches, {}, clear=True), \
+         patch.dict(main._inspection_batches, {}, clear=True):
+        batch = main.create_photo_batch(main.PhotoBatchCreate(total=1))
+        main.link_photo_batch_item("INS-1", batch["batch_id"], 0)
+        main.complete_photo_batch_item("INS-1")
+        assert main.current_photo_batch()["completed"] == 1
 
 
 def test_event_stream_sends_completion_and_unsubscribes():
@@ -45,6 +80,8 @@ def test_event_stream_sends_completion_and_unsubscribes():
             assert await anext(stream) == ": connected\n\n"
             bus.publish()
             assert await asyncio.wait_for(anext(stream), 1) == "event: inspection-completed\ndata: changed\n\n"
+            bus.publish("photo-batch-updated")
+            assert await asyncio.wait_for(anext(stream), 1) == "event: photo-batch-updated\ndata: changed\n\n"
             await stream.aclose()
             assert not bus._subscribers
 

@@ -76,9 +76,10 @@ def test_photo_request_creates_one_whole_board_capture():
          patch.object(main, "board_response", return_value={}), \
          patch.object(main, "identification_response", return_value={}), \
          patch.object(main, "board_preview", return_value="preview"), \
+         patch.object(main, "link_photo_batch_item") as link_batch, \
          patch.object(main, "run_inspection") as run:
         response = TestClient(main.app).post(
-            "/inspections/from-photo", data={"board_id": "PCB-test"},
+            "/inspections/from-photo", data={"board_id": "PCB-test", "batch_id": "batch-1", "batch_item": "0"},
             files={"file": ("board.png", b"image", "image/png")},
         )
         assert response.status_code == 200
@@ -91,4 +92,5 @@ def test_photo_request_creates_one_whole_board_capture():
         assert identification["photo_key"] is None
         assert identification["board_key"] is None
         store.assert_not_called()
+        link_batch.assert_called_once_with(response.json()["inspection_id"], "batch-1", 0)
         run.assert_called_once()

@@ -1200,15 +1200,16 @@ def health():
 
 @app.get("/events/inspections")
 async def inspection_events(request: Request):
-    """Notify connected dashboards when a completed result is stored."""
+    """Notify dashboards about saved results and shared photo batches."""
     async def stream():
         subscription = notifications.subscribe()
         try:
             yield ": connected\n\n"
             while not await request.is_disconnected():
                 try:
-                    await asyncio.wait_for(subscription[1].get(), timeout=20)
-                    yield "event: inspection-completed\ndata: changed\n\n"
+                    events = await asyncio.wait_for(subscription[1].get(), timeout=20)
+                    for event in events:
+                        yield f"event: {event}\ndata: changed\n\n"
                 except asyncio.TimeoutError:
                     yield ": keepalive\n\n"
         finally:
@@ -3090,6 +3091,8 @@ def process_inspection(inspection_id: str):
 
         logger.exception("Inspection %s failed", inspection_id)
 
+        discard_photo_batch_item(inspection_id)
+
         with STATE_LOCK:
             inspection["status"] = "error"
             inspection["error"] = str(exc)
@@ -3117,6 +3120,8 @@ def process_inspection(inspection_id: str):
         inspection["error"] = None
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
+
+    complete_photo_batch_item(inspection_id)
 
     # Notify dashboards only once the completed result is in DynamoDB.
     # The periodic refresh remains the fallback if a write or event fails.
@@ -3240,6 +3245,75 @@ def whole_board_photo(photo: GoldenAnalysis, board: dict) -> tuple[np.ndarray, l
 _photo_progress = {}
 _photo_progress_lock = threading.Lock()
 
+# Batch counts are deliberately transient: images remain in the existing
+# browser queue and completed inspection records remain in DynamoDB.
+_photo_batches: dict[str, dict] = {}
+_inspection_batches: dict[str, tuple[str, int]] = {}
+_photo_batches_lock = threading.Lock()
+
+
+class PhotoBatchCreate(BaseModel):
+    total: int = Field(ge=1, le=10000)
+
+
+def notify_photo_batch_changed():
+    try:
+        notifications.publish("photo-batch-updated")
+    except Exception:  # noqa: BLE001 - notifications never change inspection results
+        logger.exception("Could not notify dashboards of photo batch update")
+
+
+@app.post("/photo-progress/batches")
+def create_photo_batch(request: PhotoBatchCreate):
+    batch_id = uuid4().hex
+    with _photo_batches_lock:
+        # Bound temporary state without evicting batches whose inspections
+        # have been linked and are still running.
+        if len(_photo_batches) >= 100:
+            active = {batch for batch, _ in _inspection_batches.values()}
+            for old_id in list(_photo_batches):
+                if old_id not in active:
+                    del _photo_batches[old_id]
+                    break
+        _photo_batches[batch_id] = {"total": request.total, "completed": set()}
+    notify_photo_batch_changed()
+    return {"batch_id": batch_id, "total": request.total, "completed": 0}
+
+
+@app.get("/photo-progress/batches/current")
+def current_photo_batch():
+    with _photo_batches_lock:
+        if not _photo_batches:
+            return {"batch_id": None, "total": 0, "completed": 0}
+        batch_id = next(reversed(_photo_batches))
+        batch = _photo_batches[batch_id]
+        return {"batch_id": batch_id, "total": batch["total"], "completed": len(batch["completed"])}
+
+
+def link_photo_batch_item(inspection_id: str, batch_id: Optional[str], item: Optional[int]):
+    with _photo_batches_lock:
+        batch = _photo_batches.get(batch_id) if batch_id else None
+        if batch and item is not None and 0 <= item < batch["total"]:
+            _inspection_batches[inspection_id] = (batch_id, item)
+
+
+def complete_photo_batch_item(inspection_id: str):
+    changed = False
+    with _photo_batches_lock:
+        linked = _inspection_batches.pop(inspection_id, None)
+        if linked:
+            batch = _photo_batches.get(linked[0])
+            if batch:
+                changed = linked[1] not in batch["completed"]
+                batch["completed"].add(linked[1])
+    if changed:
+        notify_photo_batch_changed()
+
+
+def discard_photo_batch_item(inspection_id: str):
+    with _photo_batches_lock:
+        _inspection_batches.pop(inspection_id, None)
+
 
 def set_photo_progress(token: Optional[str], phase: str, **details):
     if not token:
@@ -3272,6 +3346,8 @@ async def inspect_from_photo(
     height_mm: Optional[float] = Form(default=None),
     board_id: Optional[str] = Form(default=None),
     progress_token: Optional[str] = Form(default=None, max_length=256),
+    batch_id: Optional[str] = Form(default=None, max_length=64),
+    batch_item: Optional[int] = Form(default=None, ge=0),
 ):
     # Photo analysis and cloud calls are blocking. Run the existing work in
     # a worker so progress and other requests can be served concurrently.
@@ -3279,7 +3355,7 @@ async def inspect_from_photo(
     try:
         return await run_in_threadpool(
             lambda: asyncio.run(_inspect_from_photo(
-                background_tasks, file, width_mm, height_mm, board_id, progress_token
+                background_tasks, file, width_mm, height_mm, board_id, progress_token, batch_id, batch_item
             ))
         )
     except Exception:
@@ -3297,6 +3373,8 @@ async def _inspect_from_photo(
     # The PCB type the operator selected: identification is skipped.
     board_id: Optional[str] = None,
     progress_token: Optional[str] = None,
+    batch_id: Optional[str] = None,
+    batch_item: Optional[int] = None,
 ):
     """
     Finds and identifies the board in one photo. On a MATCH or with a
@@ -3424,6 +3502,7 @@ async def _inspect_from_photo(
     )
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=created["inspection_id"])
+    link_photo_batch_item(created["inspection_id"], batch_id, batch_item)
     run_inspection(created["inspection_id"], background_tasks)
 
     return {

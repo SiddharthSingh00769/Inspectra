@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 
-import { getInspectionById, inspectFromPhoto } from "@/lib/api";
+import { createPhotoBatch, getInspectionById, inspectFromPhoto, type PhotoBatch } from "@/lib/api";
 import type { InspectionDetail, PhotoInspectionResponse } from "@/types/inspection";
 
 /**
@@ -27,6 +27,8 @@ export interface Photo {
   boardId: string;
   response?: PhotoInspectionResponse;
   progressToken?: string;
+  batchId?: string;
+  batchItem?: number;
   error?: string;
   /** "inspecting" only: the inspection is stored in the cloud (isStored) or failed. */
   finished?: boolean;
@@ -144,7 +146,7 @@ async function inspectOne(key: string) {
   const progressToken = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
   updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false, inspectionStatus: undefined, progressToken });
   try {
-    const response = await inspectFromPhoto(photo.file, photo.boardId || undefined, progressToken);
+    const response = await inspectFromPhoto(photo.file, photo.boardId || undefined, progressToken, photo.batchId, photo.batchItem);
     updatePhoto(key, {
       response,
       state: response.inspection_id ? "inspecting" : "not_identified",
@@ -162,11 +164,18 @@ async function inspectOne(key: string) {
  * The photos queued now, one at a time: each is a full identification
  * and inspection, and the next starts once it is stored in the cloud.
  */
-export async function inspectAll() {
+export async function inspectAll(onBatchCreated?: (batch: PhotoBatch) => void) {
   if (state.running) return;
   setState({ running: true });
   try {
     const keys = state.photos.filter((photo) => photo.state === "queued").map((photo) => photo.key);
+    try {
+      const batch = await createPhotoBatch(keys.length);
+      if (batch.batch_id) keys.forEach((key, index) => updatePhoto(key, { batchId: batch.batch_id!, batchItem: index }));
+      onBatchCreated?.(batch);
+    } catch {
+      // A counter outage must not stop the existing inspection workflow.
+    }
     for (const key of keys) {
       await inspectOne(key);
     }

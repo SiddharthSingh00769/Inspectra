@@ -1,9 +1,20 @@
 "use client";
 
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { API_URL, USE_MOCKS } from "@/lib/api";
+import { API_URL, getCurrentPhotoBatch, USE_MOCKS } from "@/lib/api";
+
+function PhotoBatchWatcher() {
+  useQuery({
+    queryKey: ["current-photo-batch"],
+    queryFn: getCurrentPhotoBatch,
+    enabled: !USE_MOCKS,
+    refetchInterval: 3_000,
+    refetchIntervalInBackground: true,
+  });
+  return null;
+}
 
 export function QueryProvider({
   children,
@@ -31,15 +42,21 @@ export function QueryProvider({
       void queryClient.invalidateQueries({ queryKey: ["stats"] });
       void queryClient.invalidateQueries({ queryKey: ["inspections"] });
     };
+    const refreshBatch = () => {
+      void queryClient.invalidateQueries({ queryKey: ["current-photo-batch"] });
+    };
 
     // Refresh after reconnect as well, since events can be missed offline.
     source.addEventListener("inspection-completed", refresh);
     source.addEventListener("open", refresh);
+    source.addEventListener("photo-batch-updated", refreshBatch);
+    source.addEventListener("open", refreshBatch);
     return () => source.close();
   }, [queryClient]);
 
   return (
     <QueryClientProvider client={queryClient}>
+      <PhotoBatchWatcher />
       {children}
     </QueryClientProvider>
   );
