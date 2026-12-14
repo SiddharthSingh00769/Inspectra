@@ -6,6 +6,18 @@ export interface PipelineStep {
   state: "pending" | "active" | "done" | "error";
 }
 
+/** Keep fast completed stages visible briefly without hiding the real stage. */
+export function pipelineDisplay(steps: PipelineStep[], cursor: number) {
+  const failure = steps.findIndex((step) => step.state === "error");
+  const shown = failure >= 0 ? failure : cursor;
+  return steps.map((step, index) => ({
+    complete: index < shown && step.state === "done",
+    transition: index === shown && step.state === "done",
+    active: step.state === "active",
+    failed: step.state === "error",
+  }));
+}
+
 /** Derive the visible stages from backend activity, without inventing work. */
 export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
   const positions: Record<string, number> = {

@@ -13,7 +13,9 @@ import { usePhotoQueue } from "@/lib/photo-queue";
 import { StatusPill } from "@/components/dashboard/StatusPill";
 import { CountUp } from "@/components/dashboard/Motion";
 import { getCurrentPhotoBatch, getLivePhotoProgress, getPhotoProgress, type PhotoProgress } from "@/lib/api";
-import { sharedPipelineSteps, type PipelineStep } from "@/lib/live-pipeline";
+import { pipelineDisplay, sharedPipelineSteps, type PipelineStep } from "@/lib/live-pipeline";
+import { MachineSimulationCard } from "@/components/simulation/MachineSimulationCard";
+import { useMachineSimulation } from "@/lib/machine-simulation";
 import {
   ErrorState,
   PageHeader,
@@ -105,9 +107,12 @@ function ProgressRing({ value, total }: { value: number; total: number }) {
 
 export default function LivePage() {
   const queue = usePhotoQueue();
-  const photo = queue.photos.find((item) => item.state === "uploading" || (item.state === "inspecting" && !item.finished))
-    ?? (queue.running ? queue.photos.find((item) => item.state === "queued") : undefined)
-    ?? [...queue.photos].reverse().find((item) => item.finished && item.response?.inspection_id);
+  const simulation = useMachineSimulation();
+  const photo = simulation.mode === "queue" && simulation.running
+    ? queue.photos.find((item) => item.key === simulation.photoKey)
+    : queue.photos.find((item) => item.state === "uploading" || (item.state === "inspecting" && !item.finished))
+      ?? (queue.running ? queue.photos.find((item) => item.state === "queued") : undefined)
+      ?? [...queue.photos].reverse().find((item) => item.finished && item.response?.inspection_id);
   const localUploading = photo?.state === "uploading" || photo?.state === "queued";
   const sharedQuery = useQuery({
     queryKey: ["shared-live-photo"],
@@ -119,7 +124,9 @@ export default function LivePage() {
   const shared = sharedQuery.data && sharedQuery.data.phase !== "idle" ? sharedQuery.data : null;
   // Until this browser's new upload reaches the server, do not show the
   // previous shared photo as if it were the one being submitted.
-  const useShared = Boolean(shared && !(localUploading && photo?.progressToken !== shared.token));
+  const simulationPreparing = Boolean(simulation.running && simulation.photoKey && photo?.state === "queued");
+  const useShared = Boolean(shared && !(localUploading && photo?.progressToken !== shared.token) &&
+    !(simulation.running && simulation.photoKey && photo?.progressToken !== shared.token));
   const live = useShared ? shared : null;
   const uploading = live ? (live.phase === "identifying" || live.phase === "preparing_image") : localUploading;
   const progress = useQuery({
@@ -130,7 +137,7 @@ export default function LivePage() {
     refetchInterval: 1_000,
     refetchIntervalInBackground: true,
   });
-  const preferredId = live ? live.inspection_id ?? undefined : photo?.response?.inspection_id ?? undefined;
+  const preferredId = live ? live.inspection_id ?? undefined : photo?.response?.inspection_id ?? photo?.trackingInspectionId ?? undefined;
   const { data, dataUpdatedAt: liveUpdatedAt, isLoading, isError, error, refetch } = useLiveStatus(preferredId, { enabled: !live });
   const observedId = live ? undefined : preferredId ?? (!uploading ? data?.inspection_id ?? undefined : undefined);
   const { data: inspectionDetail, dataUpdatedAt: detailUpdatedAt } = useInspection(observedId ?? "", { refreshAlways: true });
@@ -167,7 +174,9 @@ export default function LivePage() {
   const method = live ? live.identification_method : uploading ? (photo?.boardId ? "selected" : "automatic") :
     queueResult === "SKIPPED" ? "selected" : queueResult === "MATCH" ? "automatic" : view.identification_method;
   const waiting = !live && Boolean(preferredId && !currentData);
-  const steps = live ? sharedPipelineSteps(live) : pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined, waiting);
+  const steps = simulationPreparing
+    ? pipelineSteps(null, false, method).map((step) => ({ ...step, state: "pending" as const }))
+    : live ? sharedPipelineSteps(live) : pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined, waiting);
   const liveStep = live ? steps.find((step) => step.state === "active" || step.state === "error") : undefined;
   const pipelineId = live && photo?.progressToken === live.token
     ? photo.key : live?.token ?? photo?.key ?? view.inspection_id ?? "idle";
@@ -209,7 +218,7 @@ export default function LivePage() {
                   {liveStep?.name ?? "Completed"}
                 </StatusPill>
               ) : uploading ? (
-                <StatusPill tone="busy" pulse>{progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
+                <StatusPill tone="busy" pulse>{simulationPreparing ? "Waiting for virtual capture" : progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
               ) : savingImage ? (
                 <StatusPill tone="busy" pulse>Saving annotated image</StatusPill>
               ) : uploadFailed ? (
@@ -242,6 +251,9 @@ export default function LivePage() {
             </Metric>
           </div>
 
+          <MachineSimulationCard live={shared} connected={!sharedQuery.isError && !sharedQuery.isPending}
+            batch={batch.data} boards={boards.data?.boards} />
+
           <Card className="relative">
             <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-50" />
             <CardHeader className="relative flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -265,7 +277,7 @@ export default function LivePage() {
             </CardHeader>
 
             <CardContent className="relative space-y-6">
-              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} realtime={Boolean(live)} finished={Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
+              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} finished={live ? live.phase === "done" : Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
               {(completedStages) => (
               <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                 <ProgressRing key={pipelineId} value={completedStages} total={steps.length} />
@@ -275,7 +287,7 @@ export default function LivePage() {
                     <><p className="text-sm font-semibold">{liveStep?.name ?? "Completed"}</p>
                     <p className="mt-1 text-sm text-muted-foreground">{liveStep?.detail ?? `Decision: ${live.decision ?? "unavailable"}. Image saved to cloud.`}</p></>
                   ) : uploading ? (
-                    <p className="mt-1 text-sm">{progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
+                    <p className="mt-1 text-sm">{simulationPreparing ? "Waiting for the virtual PCB to reach the fixed camera." : progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
                   ) : waiting || (isLoading && !data) ? (
                     <p className="mt-1 text-sm text-muted-foreground">Waiting for the latest inspection status…</p>
                   ) : view.status ? (
@@ -336,12 +348,17 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
   ];
 }
 
-function LivePipeline({ steps, identity, finished, realtime, children }: { steps: PipelineStep[]; identity: string; finished: boolean; realtime: boolean; children: (completed: number) => React.ReactNode }) {
+function LivePipeline({ steps, identity, finished, children }: { steps: PipelineStep[]; identity: string; finished: boolean; children: (completed: number) => React.ReactNode }) {
   const [completed, setCompleted] = useState(() => {
     const seen = seenPipelineStages.get(identity);
     if (!seen && finished) return steps.length;
     let count = 0;
-    while (count < steps.length && seen?.has(steps[count].name)) count++;
+    if (!seen) {
+      // On first viewing an existing inspection, start at its actual stage.
+      while (count < steps.length && steps[count].state === "done") count++;
+      return count;
+    }
+    while (count < steps.length && seen.has(steps[count].name)) count++;
     return count;
   });
   const startedAt = useRef<number | null>(null);
@@ -350,13 +367,14 @@ function LivePipeline({ steps, identity, finished, realtime, children }: { steps
 
   useEffect(() => { startedAt.current = null; }, [completed]);
   useEffect(() => {
-    if (realtime || !currentName) return;
+    if (!currentName) return;
     if (currentState === "active" && startedAt.current === null) startedAt.current = performance.now();
     if (currentState !== "done") return;
     const elapsed = startedAt.current === null ? 0 : performance.now() - startedAt.current;
     const timer = window.setTimeout(() => {
       if (identity !== "idle") {
         const seen = seenPipelineStages.get(identity) ?? new Set<string>();
+        for (let index = 0; index < completed; index++) seen.add(steps[index].name);
         seen.add(currentName);
         seenPipelineStages.set(identity, seen);
         if (seenPipelineStages.size > 100) {
@@ -365,21 +383,22 @@ function LivePipeline({ steps, identity, finished, realtime, children }: { steps
         }
       }
       setCompleted((value) => value + 1);
-    }, Math.max(0, 350 - elapsed));
+    }, Math.max(0, (completed >= 3 ? 350 : 0) - elapsed));
     return () => window.clearTimeout(timer);
-  }, [completed, currentState, currentName, identity, realtime]);
+  }, [completed, currentState, currentName, identity, steps]);
+
+  const display = pipelineDisplay(steps, completed);
+  const transitioning = display.some((step) => step.transition);
 
   return (
     <>
     <ol className="grid gap-3 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 sm:grid-cols-2 lg:grid-cols-3" aria-label="Inspection pipeline">
       {steps.map((step, index) => {
-        const complete = realtime ? step.state === "done" : index < completed && step.state === "done";
-        const active = realtime ? step.state === "active" : index === completed && (step.state === "active" || step.state === "done");
-        const failed = realtime ? step.state === "error" : index === completed && step.state === "error";
+        const { complete, active, failed, transition } = display[index];
         return (
           <li key={step.name} className={cn(
             "min-w-0 rounded-xl border p-3 transition-colors",
-            complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : "border-foreground/8 bg-muted/20"
+              complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : transition ? "border-decision-pass/25 bg-decision-pass/5" : "border-foreground/8 bg-muted/20"
           )} aria-current={active ? "step" : undefined}>
             <div className="flex items-center gap-2.5">
             <span className={cn(
@@ -388,12 +407,12 @@ function LivePipeline({ steps, identity, finished, realtime, children }: { steps
               active ? "border-primary bg-primary text-primary-foreground shadow-[0_0_24px_-4px] shadow-primary/60" :
               failed ? "border-decision-fail/50 bg-decision-fail/15 text-decision-fail" : "border-foreground/15 bg-card text-muted-foreground"
             )}>
-              {complete ? <Check className="size-5" aria-hidden="true" /> : active ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
+              {complete ? <Check className="size-5" aria-hidden="true" /> : transition || (active && !transitioning) ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
             </span>
             <div className="min-w-0">
                 <p className={cn("text-sm font-semibold", active && "text-primary")}>{index + 1}. {step.name}</p>
-                <span className={cn("text-[11px] font-semibold", complete ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
-                  {complete ? "Completed" : active ? (step.state === "done" ? "Finishing…" : "In progress now") : failed ? "Needs attention" : "Upcoming"}
+                <span className={cn("text-[11px] font-semibold", complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
+                  {complete ? "Completed" : active ? "In progress now" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
                 </span>
             </div>
             </div>
@@ -402,7 +421,7 @@ function LivePipeline({ steps, identity, finished, realtime, children }: { steps
         );
       })}
     </ol>
-    {children((realtime ? steps : steps.slice(0, completed)).filter((step) => step.state === "done").length)}
+    {children(display.filter((step) => step.complete).length)}
     </>
   );
 }

@@ -7,8 +7,8 @@ import {
   BarChart3,
   History,
   LayoutDashboard,
-  PlusCircle,
-  ScanSearch,
+  ClipboardList,
+  // ScanSearch, // Inspect Photos tab hidden
   type LucideIcon,
 } from "lucide-react";
 import { cn } from "cn";
@@ -32,14 +32,15 @@ export const navigationGroups: { title: string; items: NavItem[] }[] = [
   {
     title: "Inspect",
     items: [
-      { name: "Inspect Photos", href: "/inspect", icon: ScanSearch },
+      // Inspect Photos is hidden from the dashboard; the /inspect page code is kept.
+      // { name: "Inspect Photos", href: "/inspect", icon: ScanSearch },
       { name: "History", href: "/history", icon: History },
       { name: "Analytics", href: "/analytics", icon: BarChart3 },
     ],
   },
   {
     title: "Setup",
-    items: [{ name: "PCB Registration", href: "/registration", icon: PlusCircle }],
+    items: [{ name: "Registered PCBs", href: "/registration", icon: ClipboardList }],
   },
 ];
 

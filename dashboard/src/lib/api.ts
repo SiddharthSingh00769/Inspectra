@@ -45,7 +45,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     // or down, or the browser blocked the response (CORS). An HTTP error
     // status is reported below with the backend's own message instead.
     throw new ApiError(
-      `Cannot reach the Inspectra backend at ${API_URL}. It may still be ` +
+      `Cannot reach the Inspectra backend at ${API_URL || "this server"}. It may still be ` +
         "starting up (try again in a minute), or the browser blocked the " +
         "request: the backend must allow this site's origin " +
         `(${typeof window === "undefined" ? "this site" : window.location.origin}) ` +

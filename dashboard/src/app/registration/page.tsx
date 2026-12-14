@@ -1,13 +1,15 @@
 "use client";
 
-import { useState } from "react";
-import { AlertTriangle, CheckCircle2, PlusCircle } from "lucide-react";
+// The "New PCB" registration card is commented out below; its imports too.
+// import { useState } from "react";
+// import { AlertTriangle, CheckCircle2, PlusCircle } from "lucide-react";
+import { ClipboardList } from "lucide-react";
 
 import { useBoards } from "@/hooks/use-inspection";
-import {
-  GoldenRegistration,
-  type Registered,
-} from "@/components/registration/GoldenRegistration";
+// import {
+//   GoldenRegistration,
+//   type Registered,
+// } from "@/components/registration/GoldenRegistration";
 import type { Board } from "@/types/board";
 import {
   ErrorState,
@@ -18,16 +20,17 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 export default function RegistrationPage() {
-  const [registered, setRegistered] = useState<Registered | null>(null);
+  // const [registered, setRegistered] = useState<Registered | null>(null);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        icon={PlusCircle}
-        title="PCB Registration"
-        description="Register a PCB design from one golden image and its size in mm. The PCB ID is assigned automatically."
+        icon={ClipboardList}
+        title="Registered PCBs"
+        description="PCB designs registered with a golden reference, available for inspection."
       />
 
+      {/* New PCB registration (commented out, code kept):
       {registered && (
         <div className="space-y-2 rounded-xl border border-decision-pass/30 bg-decision-pass/10 p-4 text-sm">
           <p className="flex items-start gap-3 text-decision-pass">
@@ -63,6 +66,7 @@ export default function RegistrationPage() {
           <GoldenRegistration onRegistered={setRegistered} />
         </CardContent>
       </Card>
+      */}
 
       <RegisteredBoards />
     </div>

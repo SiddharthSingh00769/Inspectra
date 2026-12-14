@@ -3137,8 +3137,6 @@ def process_inspection(inspection_id: str):
         inspection["status"] = "done"
         inspection["completed_at"] = current_time()
 
-    complete_photo_batch_item(inspection_id)
-
     # Notify dashboards only once the completed result is in DynamoDB.
     # The periodic refresh remains the fallback if a write or event fails.
     update_live_photo(live_token, "saving_result", decision=decision)
@@ -3159,6 +3157,10 @@ def process_inspection(inspection_id: str):
     # Every completed inspection gets its annotated stitched image in S3,
     # with no operator action. Never raises: the result stays as it is.
     upload_stitched_image(inspection)
+
+    # The batch counts this PCB only now, once its result is saved and its
+    # annotated image upload has finished (uploaded or failed).
+    complete_photo_batch_item(inspection_id)
 
 
 def tray_for(decision: str) -> str:

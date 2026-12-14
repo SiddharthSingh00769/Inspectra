@@ -10,7 +10,7 @@ const source = readFileSync(path.join(__dirname, "../src/lib/live-pipeline.ts"),
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
 const context = { exports: {} };
 vm.runInNewContext(js, context);
-const { sharedPipelineSteps } = context.exports;
+const { sharedPipelineSteps, pipelineDisplay } = context.exports;
 
 const photo = {
   token: "token", phase: "identifying", identification_method: "automatic",
@@ -56,4 +56,33 @@ test("errors stay on the stage that actually failed", () => {
 test("selected board explains that identification was skipped", () => {
   const steps = sharedPipelineSteps({ ...photo, identification_method: "selected" });
   assert.match(steps[0].detail, /identification skipped/);
+});
+
+test("fast stages catch up in order while showing the actual upload stage", () => {
+  const steps = sharedPipelineSteps({ ...photo, phase: "uploading", decision: "PASS" });
+  const display = pipelineDisplay(steps, 3);
+  assert.equal(display[3].transition, true);
+  assert.equal(display[4].active, true);
+  assert.equal(display[4].complete, false);
+  assert.equal(display[5].complete, false);
+});
+
+test("upload confirmation allows ordered transitions through stages five and six", () => {
+  const steps = sharedPipelineSteps({ ...photo, phase: "done", decision: "PASS" });
+  for (const cursor of [3, 4, 5]) {
+    const display = pipelineDisplay(steps, cursor);
+    assert.equal(display[cursor].transition, true);
+    assert.equal(display.filter((step) => step.transition).length, 1);
+    assert.equal(display.filter((step) => step.complete).length, cursor);
+  }
+  assert.equal(pipelineDisplay(steps, 6).filter((step) => step.complete).length, 6);
+});
+
+test("an upload failure is visible immediately even during a previous display transition", () => {
+  const steps = sharedPipelineSteps({ ...photo, phase: "upload_failed", error: "S3 offline" });
+  const display = pipelineDisplay(steps, 3);
+  assert.equal(display[4].failed, true);
+  assert.equal(display[3].complete, true);
+  assert.equal(display[5].complete, false);
+  assert.equal(display.filter((step) => step.transition).length, 0);
 });

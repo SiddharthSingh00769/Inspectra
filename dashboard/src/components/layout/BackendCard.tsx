@@ -9,7 +9,7 @@ import { API_URL, USE_MOCKS } from "@/lib/api";
 /** Small card at the bottom of the sidebar: which backend, and is it up. */
 export function BackendCard() {
   const { data: online, isLoading } = useHealth();
-  const host = API_URL.replace(/^https?:\/\//, "");
+  const host = API_URL.replace(/^https?:\/\//, "") || "This server";
 
   return (
     <div className="rounded-xl border border-foreground/7 bg-foreground/3 p-3">

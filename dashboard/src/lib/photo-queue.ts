@@ -2,7 +2,7 @@
 
 import { useSyncExternalStore } from "react";
 
-import { createPhotoBatch, getInspectionById, inspectFromPhoto, type PhotoBatch } from "@/lib/api";
+import { createPhotoBatch, getInspectionById, getPhotoProgress, inspectFromPhoto, type PhotoBatch } from "@/lib/api";
 import type { InspectionDetail, PhotoInspectionResponse } from "@/types/inspection";
 
 /**
@@ -27,6 +27,8 @@ export interface Photo {
   boardId: string;
   response?: PhotoInspectionResponse;
   progressToken?: string;
+  /** Existing inspection recovered by progress token after an ambiguous submission. */
+  trackingInspectionId?: string;
   batchId?: string;
   batchItem?: number;
   error?: string;
@@ -112,21 +114,23 @@ const MAX_WAIT_MS = 15 * 60_000;
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Waits until the photo's inspection is stored in the cloud (or failed). */
-async function waitUntilStored(key: string, inspectionId: string) {
+async function waitUntilStored(key: string, inspectionId: string): Promise<InspectionDetail | null> {
   const started = Date.now();
   let doneAt: number | null = null;
+  let terminal: InspectionDetail | null = null;
 
   while (Date.now() - started < MAX_WAIT_MS) {
-    if (!state.photos.some((photo) => photo.key === key)) return; // removed meanwhile
+    if (!state.photos.some((photo) => photo.key === key)) return null; // removed meanwhile
     try {
       const inspection = await getInspectionById(inspectionId);
+      if (inspection.inspection_id !== inspectionId) throw new Error("Inspection response does not match the active photo");
       if (inspection.status === "done" || inspection.status === "error") {
         const photo = state.photos.find((item) => item.key === key);
         if (photo && photo.inspectionStatus !== inspection.status) {
           updatePhoto(key, { inspectionStatus: inspection.status });
         }
       }
-      if (isStored(inspection)) break;
+      if (isStored(inspection)) { terminal = inspection; break; }
       if (inspection.status === "done") {
         doneAt ??= Date.now();
         if (Date.now() - doneAt > STORE_GRACE_MS) break;
@@ -138,33 +142,52 @@ async function waitUntilStored(key: string, inspectionId: string) {
   }
 
   markFinished(key);
+  return terminal;
 }
 
-async function inspectOne(key: string) {
+async function inspectOne(key: string, recoverAmbiguous = false): Promise<InspectionDetail | null> {
   const photo = state.photos.find((item) => item.key === key);
-  if (!photo) return; // removed meanwhile
+  if (!photo) return null; // removed meanwhile
   const progressToken = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
-  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, finished: false, inspectionStatus: undefined, progressToken });
+  updatePhoto(key, { state: "uploading", error: undefined, response: undefined, trackingInspectionId: undefined, finished: false, inspectionStatus: undefined, progressToken });
   try {
     const response = await inspectFromPhoto(photo.file, photo.boardId || undefined, progressToken, photo.batchId, photo.batchItem);
     updatePhoto(key, {
       response,
       state: response.inspection_id ? "inspecting" : "not_identified",
     });
-    if (response.inspection_id) await waitUntilStored(key, response.inspection_id);
+    if (response.inspection_id) return await waitUntilStored(key, response.inspection_id);
   } catch (error) {
+    if (recoverAmbiguous) {
+      try {
+        const progress = await getPhotoProgress(progressToken);
+        if (progress.inspection_id) {
+          updatePhoto(key, { state: "inspecting", trackingInspectionId: progress.inspection_id });
+          return await waitUntilStored(key, progress.inspection_id);
+        }
+      } catch {
+        // A missing/unreachable token does not establish whether the POST was accepted.
+      }
+    }
     updatePhoto(key, {
       state: "error",
-      error: error instanceof Error ? error.message : "Upload failed.",
+      error: recoverAmbiguous ? `Submission outcome is unknown. Check progress token ${progressToken} before retrying.` : error instanceof Error ? error.message : "Upload failed.",
     });
   }
+  return null;
+}
+
+/** Optional gates used by the virtual machine; the normal queue is unchanged. */
+export interface PhotoQueueCoordinator {
+  beforePhoto: (photo: Photo) => Promise<boolean>;
+  afterPhoto: (photo: Photo, result: InspectionDetail | null) => Promise<boolean>;
 }
 
 /**
  * The photos queued now, one at a time: each is a full identification
  * and inspection, and the next starts once it is stored in the cloud.
  */
-export async function inspectAll(onBatchCreated?: (batch: PhotoBatch) => void) {
+export async function inspectAll(onBatchCreated?: (batch: PhotoBatch) => void, coordinator?: PhotoQueueCoordinator) {
   if (state.running) return;
   setState({ running: true });
   try {
@@ -177,7 +200,11 @@ export async function inspectAll(onBatchCreated?: (batch: PhotoBatch) => void) {
       // A counter outage must not stop the existing inspection workflow.
     }
     for (const key of keys) {
-      await inspectOne(key);
+      const photo = state.photos.find((item) => item.key === key);
+      if (!photo || photo.state !== "queued") continue;
+      if (coordinator && !await coordinator.beforePhoto(photo)) break;
+      const result = await inspectOne(key, Boolean(coordinator));
+      if (coordinator && !await coordinator.afterPhoto(state.photos.find((item) => item.key === key) ?? photo, result)) break;
     }
   } finally {
     setState({ running: false });

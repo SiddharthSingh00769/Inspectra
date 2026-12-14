@@ -16,6 +16,22 @@ bun dev
 
 Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
 
+## Virtual machine simulation
+
+Start the existing FastAPI backend, then run `npm install` and `npm run dev` in
+`dashboard`. On **Inspect Photos**, add the original PCB photos and select a
+registered design if desired. Do not start the normal inspection queue. In the
+same browser tab, open **Live Monitoring** and press **Start** in the 3D Machine
+Simulation card. The existing queue submits one original photo at the virtual
+camera; sorting waits for that inspection's actual decision and S3 upload.
+
+Pause finishes the current virtual cycle and waits before the next photo. Stop
+does not cancel an inspection already sent to the backend. REVIEW, failed or
+unconfirmed results require operator attention. The queue and simulation are
+kept in the current browser tab, not shared across devices or preserved after a
+full reload. The separate CSV simulator remains an independent client. No real
+motor, sensor or servo is controlled by the 3D simulation.
+
 You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
