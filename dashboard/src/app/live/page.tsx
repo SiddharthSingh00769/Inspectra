@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, Images, LoaderCircle, Radio } from "lucide-react";
 import { cn } from "cn";
 
@@ -143,7 +143,6 @@ export default function LivePage() {
     queueResult === "SKIPPED" ? "selected" : queueResult === "MATCH" ? "automatic" : view.identification_method;
   const waiting = Boolean(preferredId && !currentData);
   const steps = pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined, waiting);
-  const completedStages = steps.filter((step) => step.state === "done").length;
   const pipelineId = photo?.key ?? view.inspection_id ?? "idle";
   const batch = useQuery({
     queryKey: ["current-photo-batch"],
@@ -234,7 +233,8 @@ export default function LivePage() {
             </CardHeader>
 
             <CardContent className="relative space-y-6">
-              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} finished={Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")} />
+              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} finished={Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
+              {(completedStages) => (
               <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                 <ProgressRing key={pipelineId} value={completedStages} total={steps.length} />
                 <div className="min-w-0 flex-1" role="status">
@@ -255,6 +255,8 @@ export default function LivePage() {
                   )}
                 </div>
               </div>
+              )}
+              </LivePipeline>
             </CardContent>
           </Card>
         </>
@@ -299,57 +301,65 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
   ];
 }
 
-function LivePipeline({ steps, identity, finished }: { steps: ReturnType<typeof pipelineSteps>; identity: string; finished: boolean }) {
-  const [seenAtMount] = useState(() => new Set(
-    seenPipelineStages.get(identity) ?? (finished ? steps.filter((step) => step.state === "done").map((step) => step.name) : [])
-  ));
+function LivePipeline({ steps, identity, finished, children }: { steps: ReturnType<typeof pipelineSteps>; identity: string; finished: boolean; children: (completed: number) => React.ReactNode }) {
+  const [completed, setCompleted] = useState(() => {
+    const seen = seenPipelineStages.get(identity);
+    if (!seen && finished) return steps.length;
+    let count = 0;
+    while (count < steps.length && seen?.has(steps[count].name)) count++;
+    return count;
+  });
+  const startedAt = useRef<number | null>(null);
+  const currentState = steps[completed]?.state;
+  const currentName = steps[completed]?.name;
 
+  useEffect(() => { startedAt.current = null; }, [completed]);
   useEffect(() => {
-    if (identity === "idle") return;
-    const seen = seenPipelineStages.get(identity) ?? new Set<string>();
-    steps.filter((step) => step.state === "done").forEach((step) => seen.add(step.name));
-    seenPipelineStages.set(identity, seen);
-    if (seenPipelineStages.size > 100) {
-      const oldest = seenPipelineStages.keys().next().value;
-      if (oldest) seenPipelineStages.delete(oldest);
-    }
-  }, [identity, steps]);
+    if (!currentName) return;
+    if (currentState === "active" && startedAt.current === null) startedAt.current = performance.now();
+    if (currentState !== "done") return;
+    const elapsed = startedAt.current === null ? 0 : performance.now() - startedAt.current;
+    const timer = window.setTimeout(() => {
+      if (identity !== "idle") {
+        const seen = seenPipelineStages.get(identity) ?? new Set<string>();
+        seen.add(currentName);
+        seenPipelineStages.set(identity, seen);
+        if (seenPipelineStages.size > 100) {
+          const oldest = seenPipelineStages.keys().next().value;
+          if (oldest) seenPipelineStages.delete(oldest);
+        }
+      }
+      setCompleted((value) => value + 1);
+    }, Math.max(0, 350 - elapsed));
+    return () => window.clearTimeout(timer);
+  }, [completed, currentState, currentName, identity]);
 
   return (
+    <>
     <ol className="grid gap-3 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 sm:grid-cols-2 lg:grid-cols-3" aria-label="Inspection pipeline">
       {steps.map((step, index) => {
-        const complete = step.state === "done";
-        const animateComplete = complete && !seenAtMount.has(step.name);
-        const active = step.state === "active";
-        const failed = step.state === "error";
+        const complete = index < completed && step.state === "done";
+        const active = index === completed && (step.state === "active" || step.state === "done");
+        const failed = index === completed && step.state === "error";
         return (
-          <li key={step.name} style={{ "--pipeline-delay": `${index * 300}ms` } as React.CSSProperties} className={cn(
+          <li key={step.name} className={cn(
             "min-w-0 rounded-xl border p-3 transition-colors",
-            animateComplete && "pipeline-complete",
             complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : "border-foreground/8 bg-muted/20"
           )} aria-current={active ? "step" : undefined}>
             <div className="flex items-center gap-2.5">
             <span className={cn(
               "relative flex size-9 shrink-0 items-center justify-center rounded-full border text-sm font-semibold",
-              animateComplete && "pipeline-complete-badge",
               complete ? "border-decision-pass/50 bg-decision-pass/20 text-decision-pass" :
               active ? "border-primary bg-primary text-primary-foreground shadow-[0_0_24px_-4px] shadow-primary/60" :
               failed ? "border-decision-fail/50 bg-decision-fail/15 text-decision-fail" : "border-foreground/15 bg-card text-muted-foreground"
             )}>
-              {complete ? <><span className="pipeline-complete-spinner" aria-hidden="true"><LoaderCircle className="size-5 animate-spin" /></span><Check className="pipeline-complete-check size-5" aria-hidden="true" /></> : active ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
+              {complete ? <Check className="size-5" aria-hidden="true" /> : active ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
             </span>
             <div className="min-w-0">
                 <p className={cn("text-sm font-semibold", active && "text-primary")}>{index + 1}. {step.name}</p>
-                {complete ? (
-                  <span className="relative text-[11px] font-semibold">
-                    <span className="pipeline-complete-finishing whitespace-nowrap text-primary" aria-hidden="true">Finishing…</span>
-                    <span className="pipeline-complete-label text-decision-pass">Completed</span>
-                  </span>
-                ) : (
-                  <span className={cn("text-[11px] font-semibold", active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
-                    {active ? "In progress now" : failed ? "Needs attention" : "Upcoming"}
-                  </span>
-                )}
+                <span className={cn("text-[11px] font-semibold", complete ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
+                  {complete ? "Completed" : active ? (step.state === "done" ? "Finishing…" : "In progress now") : failed ? "Needs attention" : "Upcoming"}
+                </span>
             </div>
             </div>
             <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{step.detail}</p>
@@ -357,5 +367,7 @@ function LivePipeline({ steps, identity, finished }: { steps: ReturnType<typeof 
         );
       })}
     </ol>
+    {children(steps.slice(0, completed).filter((step) => step.state === "done").length)}
+    </>
   );
 }

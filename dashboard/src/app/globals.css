@@ -3,59 +3,6 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* Reveal only stages the backend has actually reported as complete. */
-.pipeline-complete-spinner,
-.pipeline-complete-finishing {
-  display: none;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .pipeline-complete {
-    animation: pipeline-card-complete 300ms ease-out calc(var(--pipeline-delay) + 350ms) backwards;
-  }
-
-  .pipeline-complete-badge {
-    animation: pipeline-badge-complete 300ms ease-out calc(var(--pipeline-delay) + 350ms) backwards;
-  }
-
-  .pipeline-complete .pipeline-complete-check,
-  .pipeline-complete .pipeline-complete-label {
-    animation: pipeline-reveal 220ms ease-out calc(var(--pipeline-delay) + 350ms) backwards;
-  }
-
-  .pipeline-complete .pipeline-complete-spinner,
-  .pipeline-complete .pipeline-complete-finishing {
-    position: absolute;
-    display: grid;
-    place-items: center;
-    animation: pipeline-loading-out 150ms ease-out calc(var(--pipeline-delay) + 350ms) both;
-  }
-}
-
-@keyframes pipeline-card-complete {
-  from {
-    background-color: color-mix(in oklab, var(--muted) 20%, transparent);
-    border-color: color-mix(in oklab, var(--foreground) 8%, transparent);
-  }
-}
-
-@keyframes pipeline-badge-complete {
-  from {
-    background-color: var(--primary);
-    border-color: var(--primary);
-    color: var(--primary-foreground);
-  }
-}
-
-@keyframes pipeline-reveal {
-  from { opacity: 0; transform: scale(0.85); }
-}
-
-@keyframes pipeline-loading-out {
-  from { opacity: 1; }
-  to { opacity: 0; }
-}
-
 /* Map shadcn theme variables to Tailwind utilities
    (bg-primary, text-muted-foreground, border-border, ...). */
 @theme inline {

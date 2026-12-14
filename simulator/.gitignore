@@ -1,0 +1,8 @@
+golden_images/*
+!golden_images/.gitkeep
+inspection_images/*
+!inspection_images/.gitkeep
+
+# Local input lists may contain operator or deployment-specific data.
+/registration.csv
+/inspection_queue.csv
