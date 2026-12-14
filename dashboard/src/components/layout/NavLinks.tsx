@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { cn } from "cn";
 
+import { roleView, useRole } from "@/lib/roles";
+
 interface NavItem {
   name: string;
   href: string;
@@ -48,10 +50,15 @@ export const navigation = navigationGroups.flatMap((group) => group.items);
 
 export function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
+  const pages = roleView(useRole()).pages;
+  // Only the tabs the selected role needs; other pages still open by link.
+  const groups = navigationGroups
+    .map((group) => ({ ...group, items: group.items.filter((item) => pages.includes(item.href)) }))
+    .filter((group) => group.items.length > 0);
 
   return (
     <nav className="space-y-6 p-4">
-      {navigationGroups.map((group) => (
+      {groups.map((group) => (
         <div key={group.title}>
           <p className="mb-2 px-3 text-[10px] font-semibold tracking-[0.14em] text-muted-foreground/70 uppercase">
             {group.title}

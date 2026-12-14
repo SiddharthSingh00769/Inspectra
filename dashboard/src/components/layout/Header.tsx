@@ -11,6 +11,7 @@ import { StatusPill } from "@/components/dashboard/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
+import { RoleSwitcher } from "@/components/layout/RoleSwitcher";
 import { useHealth } from "@/hooks/use-inspection";
 
 /** Local time, updated every second. Empty on the server to avoid a hydration mismatch. */
@@ -99,6 +100,7 @@ export function Header() {
       </div>
 
       <div className="flex items-center gap-2.5">
+        <RoleSwitcher />
         <ThemeToggle />
         <LiveClock />
         {isLoading ? (
