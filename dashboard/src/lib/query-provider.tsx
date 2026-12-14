@@ -41,6 +41,7 @@ export function QueryProvider({
     const refresh = () => {
       void queryClient.invalidateQueries({ queryKey: ["stats"] });
       void queryClient.invalidateQueries({ queryKey: ["inspections"] });
+      void queryClient.invalidateQueries({ queryKey: ["analytics"] });
     };
     const refreshBatch = () => {
       void queryClient.invalidateQueries({ queryKey: ["current-photo-batch"] });

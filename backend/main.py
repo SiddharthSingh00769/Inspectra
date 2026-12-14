@@ -3894,6 +3894,95 @@ def get_stats():
     }
 
 
+ANALYTICS_MAX_POINTS = 1500
+
+
+@app.get("/analytics")
+def get_analytics():
+    """
+    Read-only quality summary per PCB type, from the same completed
+    inspection records as /stats: decisions, defect classes, where defects
+    are on the board (box centres as fractions of the board's width and
+    height), average processing times and the most common REVIEW reasons.
+    """
+
+    try:
+        cloud_records = persistence.cloud_inspections()
+        cloud_board_records = persistence.cloud_boards()
+    except RuntimeError as exc:
+        logger.exception("Could not read analytics from cloud")
+        raise HTTPException(status_code=503, detail="Could not read analytics from cloud") from exc
+
+    summaries: dict = {}
+    completed = sorted(
+        (item for item in cloud_records.values() if item.get("status") == "done"),
+        key=lambda item: item.get("created_at") or "", reverse=True,
+    )
+
+    for inspection in completed:
+        board_id = inspection.get("board_id")
+        board = cloud_board_records.get(board_id) or boards.get(board_id) or {}
+        summary = summaries.setdefault(board_id, {
+            "board_id": board_id,
+            "board_name": board.get("board_name"),
+            "width_mm": board.get("width_mm"),
+            "height_mm": board.get("height_mm"),
+            "inspected": 0, "pass": 0, "fail": 0, "review": 0, "defects": 0,
+            "defects_by_class": {name: 0 for name in DEFECT_CLASSES},
+            "timings_ms": {"comparison": 0.0, "ai": 0.0, "total": 0.0, "count": 0},
+            "review_reasons": {},
+            "defect_points": [],
+            "last_inspected_at": None,
+        })
+        summary["inspected"] += 1
+        summary["last_inspected_at"] = summary["last_inspected_at"] or inspection.get("created_at")
+        decision = inspection.get("decision")
+        if decision in ("PASS", "FAIL", "REVIEW"):
+            summary[decision.lower()] += 1
+
+        width, height = summary["width_mm"], summary["height_mm"]
+        for defect in inspection.get("defects") or []:
+            summary["defects"] += 1
+            name = defect.get("class")
+            if name in summary["defects_by_class"]:
+                summary["defects_by_class"][name] += 1
+            box = defect.get("bbox_mm")
+            if box and width and height and len(summary["defect_points"]) < ANALYTICS_MAX_POINTS:
+                x = (box[0] + box[2]) / 2 / width
+                y = (box[1] + box[3]) / 2 / height
+                if 0 <= x <= 1 and 0 <= y <= 1:
+                    summary["defect_points"].append([round(x, 4), round(y, 4), name])
+
+        timings = inspection.get("timings") or {}
+        if timings.get("total_inspection_ms") is not None:
+            totals = summary["timings_ms"]
+            totals["comparison"] += timings.get("cv_inspection_ms") or 0
+            totals["ai"] += timings.get("ai_inspection_ms") or 0
+            totals["total"] += timings.get("total_inspection_ms") or 0
+            totals["count"] += 1
+
+        if decision == "REVIEW":
+            for reason in inspection.get("review_reasons") or []:
+                summary["review_reasons"][reason] = summary["review_reasons"].get(reason, 0) + 1
+
+    result = []
+    for summary in summaries.values():
+        totals = summary["timings_ms"]
+        count = totals.pop("count")
+        summary["timings_ms"] = {
+            key: round(value / count, 1) if count else None for key, value in totals.items()
+        }
+        summary["timed_inspections"] = count
+        summary["review_reasons"] = [
+            {"reason": reason, "count": number}
+            for reason, number in sorted(summary["review_reasons"].items(), key=lambda pair: -pair[1])[:8]
+        ]
+        result.append(summary)
+
+    result.sort(key=lambda item: -item["inspected"])
+    return {"boards": result, "total_inspections": len(completed)}
+
+
 # ============================================================
 # 19. STARTUP RECOVERY AND BACKGROUND RETRIES
 # ============================================================

@@ -4,6 +4,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 
 import {
   analyzeGolden,
+  getAnalytics,
   getBoards,
   getDashboardStats,
   getHealth,
@@ -34,6 +35,15 @@ export function useDashboardStats() {
   return useQuery({
     queryKey: ["stats"],
     queryFn: getDashboardStats,
+    ...dashboardRefresh,
+  });
+}
+
+/** Quality summary per PCB type; refreshed when an inspection completes. */
+export function useAnalytics() {
+  return useQuery({
+    queryKey: ["analytics"],
+    queryFn: getAnalytics,
     ...dashboardRefresh,
   });
 }

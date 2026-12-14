@@ -1,5 +1,6 @@
 import type {
   DashboardStats,
+  DefectClass,
   InspectionDetail,
   InspectionFilters,
   InspectionHistory,
@@ -108,6 +109,36 @@ export async function getHealth(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Quality summary of one PCB type (GET /analytics). */
+export interface BoardAnalytics {
+  board_id: string;
+  board_name: string | null;
+  width_mm: number | null;
+  height_mm: number | null;
+  inspected: number;
+  pass: number;
+  fail: number;
+  review: number;
+  defects: number;
+  defects_by_class: Record<DefectClass, number>;
+  /** Average times (ms) over timed_inspections; null when none were timed. */
+  timings_ms: { comparison: number | null; ai: number | null; total: number | null };
+  timed_inspections: number;
+  review_reasons: { reason: string; count: number }[];
+  /** Defect box centres as [x, y] fractions of the board's width and height, with the class. */
+  defect_points: [number, number, DefectClass][];
+  last_inspected_at: string | null;
+}
+
+export interface Analytics {
+  boards: BoardAnalytics[];
+  total_inspections: number;
+}
+
+export function getAnalytics(): Promise<Analytics> {
+  return USE_MOCKS ? Promise.resolve({ boards: [], total_inspections: 0 }) : request("/analytics");
 }
 
 export function getDashboardStats(): Promise<DashboardStats> {

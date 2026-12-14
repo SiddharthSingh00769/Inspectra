@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -40,6 +40,49 @@ import {
 import { DEFECT_COLORS, decisionsOverTime, formatBucket, percent } from "@/lib/stats";
 import { DEFECT_CLASSES, type DashboardStats } from "@/types/inspection";
 
+const DAY = 24 * 60 * 60_000;
+type Period = "today" | "7d" | "30d" | "all" | "from";
+const PERIODS: { id: Period; label: string }[] = [
+  { id: "today", label: "Today" },
+  { id: "7d", label: "Last 7 days" },
+  { id: "30d", label: "Last 30 days" },
+  { id: "all", label: "All time" },
+  { id: "from", label: "From date" },
+];
+
+/** YYYY-MM-DD in local time, for the date input. */
+function localDate(timestamp: number) {
+  const date = new Date(timestamp);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+/** The chart window, from local midnight of the first day until now; undefined: all time. */
+function periodRange(period: Period, fromDate: string): { from: number; to: number } | undefined {
+  const now = Date.now();
+  const midnight = (daysBack: number) => {
+    const date = new Date(now - daysBack * DAY);
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  };
+  if (period === "today") return { from: midnight(0), to: now };
+  if (period === "7d") return { from: midnight(6), to: now };
+  if (period === "30d") return { from: midnight(29), to: now };
+  if (period === "from") {
+    const [year, month, day] = fromDate.split("-").map(Number);
+    const from = new Date(year, month - 1, day).getTime();
+    return Number.isFinite(from) ? { from: Math.min(from, now), to: now } : undefined;
+  }
+  return undefined;
+}
+
+function periodText(period: Period, fromDate: string) {
+  if (period === "from") {
+    const [year, month, day] = fromDate.split("-").map(Number);
+    return `from ${new Date(year, month - 1, day).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} until now`;
+  }
+  return PERIODS.find((option) => option.id === period)?.label.toLowerCase() ?? "";
+}
+
 const THROUGHPUT_CONFIG = {
   PASS: { label: "PASS", color: "var(--color-decision-pass)" },
   REVIEW: { label: "REVIEW", color: "var(--color-decision-review)" },
@@ -54,7 +97,14 @@ export default function OverviewPage() {
     [inspections.data]
   );
   const hourly = series.buckets;
-  const label = (value: unknown) => formatBucket(String(value), series.stepMs);
+  const [period, setPeriod] = useState<Period>("7d");
+  const [today] = useState(() => localDate(Date.now()));
+  const [fromDate, setFromDate] = useState(() => localDate(Date.now() - 6 * DAY));
+  const throughput = useMemo(
+    () => decisionsOverTime(inspections.data?.inspections ?? [], 30, periodRange(period, fromDate)),
+    [inspections.data, period, fromDate]
+  );
+  const label = (value: unknown) => formatBucket(String(value), throughput.stepMs);
   const trend = (key: "total" | "PASS" | "FAIL" | "REVIEW") =>
     hourly.slice(-16).map((bucket) => bucket[key]);
 
@@ -104,11 +154,26 @@ export default function OverviewPage() {
         </Card>
 
         <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle className="text-base">Throughput</CardTitle>
-            <p className="text-xs text-muted-foreground">
-              Completed inspections {series.unit}, by decision (local time).
-            </p>
+          <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <CardTitle className="text-base">Throughput</CardTitle>
+              <p className="text-xs text-muted-foreground">
+                Completed inspections {throughput.unit}, by decision (local time), {periodText(period, fromDate)}.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Throughput period">
+              {PERIODS.map((option) => (
+                <button key={option.id} type="button" aria-pressed={period === option.id} onClick={() => setPeriod(option.id)}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${period === option.id ? "border-primary bg-primary text-primary-foreground" : "border-foreground/10 bg-muted/40 text-muted-foreground hover:text-foreground"}`}>
+                  {option.label}
+                </button>
+              ))}
+              {period === "from" && (
+                <input type="date" aria-label="Show throughput from this date" value={fromDate} max={today}
+                  onChange={(event) => event.target.value && setFromDate(event.target.value)}
+                  className="h-7 rounded-md border border-foreground/10 bg-background px-2 text-xs [color-scheme:dark]" />
+              )}
+            </div>
           </CardHeader>
           <CardContent>
             {inspections.isLoading ? (
@@ -117,9 +182,11 @@ export default function OverviewPage() {
               <ErrorState error={inspections.error} onRetry={() => inspections.refetch()} />
             ) : hourly.length === 0 ? (
               <EmptyState title="Nothing to chart yet" description="Throughput appears after the first completed inspection." />
+            ) : throughput.buckets.length === 0 ? (
+              <EmptyState title="No inspections in this period" description="Choose a longer period or an earlier date." />
             ) : (
               <ChartContainer config={THROUGHPUT_CONFIG} className="aspect-auto h-[240px] w-full">
-                <AreaChart data={hourly} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
+                <AreaChart data={throughput.buckets} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                   <defs>
                     {(["PASS", "REVIEW", "FAIL"] as const).map((key) => (
                       <linearGradient key={key} id={`fill-${key}`} x1="0" x2="0" y1="0" y2="1">

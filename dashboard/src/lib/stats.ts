@@ -70,17 +70,20 @@ function bucketStart(timestamp: number, stepMs: number): number {
  */
 export function decisionsOverTime(
   inspections: InspectionSummary[],
-  maxBuckets = 30
+  maxBuckets = 30,
+  /** Optional window (ms timestamps): only these inspections, axis spanning from..to. */
+  range?: { from: number; to: number }
 ): DecisionSeries {
   const done = inspections
     .filter((item) => item.status === "done" && item.decision !== null)
     .map((item) => ({ time: Date.parse(item.created_at), decision: item.decision as Decision }))
-    .filter((item) => Number.isFinite(item.time));
+    .filter((item) => Number.isFinite(item.time))
+    .filter((item) => !range || (item.time >= range.from && item.time <= range.to));
 
   if (done.length === 0) return { buckets: [], stepMs: MINUTE, unit: "per minute" };
 
-  const first = Math.min(...done.map((item) => item.time));
-  const last = Math.max(...done.map((item) => item.time));
+  const first = range ? range.from : Math.min(...done.map((item) => item.time));
+  const last = range ? range.to : Math.max(...done.map((item) => item.time));
   const step =
     STEPS.find((candidate) => (last - first) / candidate.ms < maxBuckets) ??
     STEPS[STEPS.length - 1];
