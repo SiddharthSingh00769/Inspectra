@@ -11,16 +11,21 @@ tests) need no code change:
 """
 
 import os
+import logging
+import time
 from functools import lru_cache
 from pathlib import Path
 
 import boto3
 from boto3.exceptions import Boto3Error
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (BotoCoreError, ClientError, ConnectionClosedError,
+                                 ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
 
 # Everything boto3 raises when a transfer fails.
 S3_ERRORS = (ClientError, BotoCoreError, Boto3Error)
+TRANSIENT_UPLOAD_ERRORS = (ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
+logger = logging.getLogger("inspectra")
 
 BUCKET_NAME = os.environ.get("INSPECTRA_S3_BUCKET", "inspectra-pcb-storage-2026")
 AWS_REGION = os.environ.get(
@@ -51,12 +56,28 @@ def upload_file(local_path: str, s3_key: str) -> str:
     if not file_path.is_file():
         raise FileNotFoundError(f"File not found: {local_path}")
 
-    try:
-        client().upload_file(str(file_path), BUCKET_NAME, s3_key)
-        return f"s3://{BUCKET_NAME}/{s3_key}"
-
-    except S3_ERRORS as error:
-        raise RuntimeError(f"S3 upload failed: {error}") from error
+    # The SDK already retries requests. If its retries are exhausted by a
+    # transient connection failure, try the same object again before falling
+    # back to the inspection's background retry. Reusing the key is safe.
+    for attempt in range(3):
+        try:
+            client().upload_file(str(file_path), BUCKET_NAME, s3_key)
+            return f"s3://{BUCKET_NAME}/{s3_key}"
+        except S3_ERRORS as error:
+            cause = error
+            transient = False
+            seen = set()
+            while cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                if isinstance(cause, TRANSIENT_UPLOAD_ERRORS):
+                    transient = True
+                    break
+                cause = cause.__cause__ or cause.__context__
+            if not transient or attempt == 2:
+                raise RuntimeError(f"S3 upload failed: {error}") from error
+            delay = attempt + 1
+            logger.warning("S3 connection interrupted uploading %s; retrying in %ss", s3_key, delay)
+            time.sleep(delay)
 
 
 def download_file(s3_key: str, local_path: str) -> str:

@@ -81,10 +81,11 @@ export function useBoards({ refresh = false, cloud = false } = {}) {
   });
 }
 
-export function useLiveStatus(preferredId?: string) {
+export function useLiveStatus(preferredId?: string, { enabled = true } = {}) {
   return useQuery({
     queryKey: ["live-status", preferredId],
     queryFn: () => getLiveStatus(preferredId),
+    enabled,
     ...liveRefresh,
   });
 }

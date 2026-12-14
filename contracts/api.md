@@ -751,6 +751,19 @@ created or another item completes. Dashboard clients refresh the in-memory
 batch count on this event, on reconnect, and every three seconds as a fallback,
 including while another dashboard page is open.
 
+The stream also sends `event: photo-progress-updated` when the latest accepted
+photo changes stage. `GET /photo-progress/live/current` returns its latest
+in-memory stage, token, identification method, board/inspection IDs, decision,
+and any error. It returns `{ "phase": "idle" }` when no photo has been accepted
+since startup. Phases are `identifying`, `preparing_image`,
+`starting_inspection`, `comparing`, `deciding`, `annotating`, `saving_result`, `uploading`,
+`done`, `not_identified`, `error`, and `upload_failed`. Only a successful S3
+upload produces `done`; a subsequent successful retry can clear an upload
+failure. The newest submitted photo owns this view, even if an older concurrent
+inspection finishes later. This is transient, single-process status; it is not
+a durable job queue or a history of every phase. Fast phases can complete
+between notifications or polls.
+
 ## 3.8 Get Inspection History
 
 **Endpoint:** `GET /inspections`
@@ -963,13 +976,13 @@ Sets `resolved_board_id` and `matched_board`, and the identification can then op
 
 **Endpoint:** `POST /inspections/from-photo` (multipart) → `200`
 
-Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. The ONNX detector also inspects that complete image. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
+Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. If OpenCV finds differences, the ONNX detector also inspects that complete image. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
 
 | Field | Required | Notes |
 |---|---|---|
 | `file` | yes | JPG, PNG or WEBP, up to 15 MB; the whole board on a plain background |
 | `width_mm`, `height_mm` | no | The board's size: then checked in mm against the design's registration, otherwise only its proportions are. Never changes the registration |
-| `board_id` | no | The operator's choice when identification is not a `MATCH`; refused if the photo's proportions (or size) do not fit it |
+| `board_id` | no | A registered design selected by the operator; skips automatic identification |
 | `progress_token` | no | Unique client-generated token (up to 256 characters) for observing preparation while this request is running |
 
 Response: the identification (as 3.12, with `source: "photo"`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`. New photo identifications do not retain the original upload or a separate straightened identification image, so their `photo_url` and `board_image_url` are null. The temporary inspection input is removed after the final annotated image is confirmed in S3.

@@ -1,0 +1,9 @@
+pcb_id,image,board_type,delay_seconds
+1,PCB_TYPE_2_DF_1.png,Bare PCB 2,3
+2,PCB_TYPE_2_D_1.png,Bare PCB 2,3
+3,PCB_TYPE_2_DF_2.png,Bare PCB 2,3
+4,PCB_TYPE_2_D_2.png,Bare PCB 2,3
+5,PCB_TYPE_2_D_3.png,Bare PCB 2,3
+6,PCB_TYPE_2_D_4.png,Bare PCB 2,3
+7,PCB_TYPE_2_DF_3.png,Bare PCB 2,3
+8,PCB_TYPE_2_DF_4.png,Bare PCB 2,3

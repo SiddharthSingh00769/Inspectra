@@ -45,12 +45,17 @@ export function QueryProvider({
     const refreshBatch = () => {
       void queryClient.invalidateQueries({ queryKey: ["current-photo-batch"] });
     };
+    const refreshLivePhoto = () => {
+      void queryClient.invalidateQueries({ queryKey: ["shared-live-photo"] });
+    };
 
     // Refresh after reconnect as well, since events can be missed offline.
     source.addEventListener("inspection-completed", refresh);
     source.addEventListener("open", refresh);
     source.addEventListener("photo-batch-updated", refreshBatch);
+    source.addEventListener("photo-progress-updated", refreshLivePhoto);
     source.addEventListener("open", refreshBatch);
+    source.addEventListener("open", refreshLivePhoto);
     return () => source.close();
   }, [queryClient]);
 

@@ -258,6 +258,24 @@ export function getPhotoProgress(token: string): Promise<PhotoProgress> {
   return request(`/photo-progress/${encodeURIComponent(token)}`);
 }
 
+/** The latest photo actually accepted by the backend, shared across devices. */
+export interface LivePhotoProgress {
+  token: string;
+  phase: "identifying" | "preparing_image" | "starting_inspection" | "comparing" | "deciding" | "annotating" | "saving_result" | "uploading" | "done" | "error" | "not_identified" | "upload_failed";
+  identification_method: "selected" | "automatic";
+  board_id: string | null;
+  board_name?: string;
+  inspection_id: string | null;
+  decision: "PASS" | "FAIL" | "REVIEW" | null;
+  error: string | null;
+  error_phase?: string;
+  identification_result?: string;
+}
+
+export function getLivePhotoProgress(): Promise<LivePhotoProgress | { phase: "idle" }> {
+  return request("/photo-progress/live/current");
+}
+
 const GOLDEN_NEEDS_BACKEND =
   "Registering from a golden image needs the backend (mock mode is on).";
 

@@ -12,7 +12,8 @@ import { MachineStatus } from "@/components/dashboard/MachineStatus";
 import { usePhotoQueue } from "@/lib/photo-queue";
 import { StatusPill } from "@/components/dashboard/StatusPill";
 import { CountUp } from "@/components/dashboard/Motion";
-import { getCurrentPhotoBatch, getPhotoProgress, type PhotoProgress } from "@/lib/api";
+import { getCurrentPhotoBatch, getLivePhotoProgress, getPhotoProgress, type PhotoProgress } from "@/lib/api";
+import { sharedPipelineSteps, type PipelineStep } from "@/lib/live-pipeline";
 import {
   ErrorState,
   PageHeader,
@@ -107,18 +108,31 @@ export default function LivePage() {
   const photo = queue.photos.find((item) => item.state === "uploading" || (item.state === "inspecting" && !item.finished))
     ?? (queue.running ? queue.photos.find((item) => item.state === "queued") : undefined)
     ?? [...queue.photos].reverse().find((item) => item.finished && item.response?.inspection_id);
-  const uploading = photo?.state === "uploading" || photo?.state === "queued";
+  const localUploading = photo?.state === "uploading" || photo?.state === "queued";
+  const sharedQuery = useQuery({
+    queryKey: ["shared-live-photo"],
+    queryFn: getLivePhotoProgress,
+    refetchInterval: (query) => query.state.error ? 10_000 : 1_000,
+    refetchIntervalInBackground: true,
+    retry: false,
+  });
+  const shared = sharedQuery.data && sharedQuery.data.phase !== "idle" ? sharedQuery.data : null;
+  // Until this browser's new upload reaches the server, do not show the
+  // previous shared photo as if it were the one being submitted.
+  const useShared = Boolean(shared && !(localUploading && photo?.progressToken !== shared.token));
+  const live = useShared ? shared : null;
+  const uploading = live ? (live.phase === "identifying" || live.phase === "preparing_image") : localUploading;
   const progress = useQuery({
     queryKey: ["photo-progress", photo?.progressToken],
     queryFn: () => getPhotoProgress(photo!.progressToken!),
-    enabled: Boolean(photo?.progressToken && !photo.finished),
+    enabled: Boolean(!live && photo?.progressToken && !photo.finished),
     retry: false,
     refetchInterval: 1_000,
     refetchIntervalInBackground: true,
   });
-  const preferredId = photo?.response?.inspection_id ?? undefined;
-  const { data, dataUpdatedAt: liveUpdatedAt, isLoading, isError, error, refetch } = useLiveStatus(preferredId);
-  const observedId = preferredId ?? (!uploading ? data?.inspection_id ?? undefined : undefined);
+  const preferredId = live ? live.inspection_id ?? undefined : photo?.response?.inspection_id ?? undefined;
+  const { data, dataUpdatedAt: liveUpdatedAt, isLoading, isError, error, refetch } = useLiveStatus(preferredId, { enabled: !live });
+  const observedId = live ? undefined : preferredId ?? (!uploading ? data?.inspection_id ?? undefined : undefined);
   const { data: inspectionDetail, dataUpdatedAt: detailUpdatedAt } = useInspection(observedId ?? "", { refreshAlways: true });
   const boards = useBoards({ refresh: true, cloud: true });
   const fallback: LiveStatus = {
@@ -132,18 +146,31 @@ export default function LivePage() {
     (!latestLive || detailUpdatedAt >= liveUpdatedAt)
     ? mergeLiveInspection(latestLive ?? { ...fallback, machine_status: data?.machine_status ?? "OFFLINE" }, inspectionDetail)
     : latestLive;
-  const savingImage = currentData?.status === "done" && currentData.stitched_status == null;
-  const uploadFailed = currentData?.status === "done" && currentData.stitched_status === "failed";
-  const busy = uploading || savingImage || currentData?.status === "receiving" || currentData?.status === "inspecting";
-  const view = currentData ?? { ...fallback, machine_status: data?.machine_status ?? fallback.machine_status };
-  const currentBoardId = uploading ? photo?.boardId : (photo?.response?.board_id ?? view.board_id);
-  const boardName = boards.data?.boards.find((board) => board.board_id === currentBoardId)?.board_name;
+  const savingImage = live ? live.phase === "uploading" : currentData?.status === "done" && currentData.stitched_status == null;
+  const uploadFailed = live ? live.phase === "upload_failed" : currentData?.status === "done" && currentData.stitched_status === "failed";
+  const busy = live ? !["done", "error", "not_identified", "upload_failed"].includes(live.phase)
+    : uploading || savingImage || currentData?.status === "receiving" || currentData?.status === "inspecting";
+  const baseView = currentData ?? { ...fallback, machine_status: data?.machine_status ?? fallback.machine_status };
+  const view: LiveStatus = live ? {
+    ...baseView, machine_status: sharedQuery.isError ? baseView.machine_status : "ONLINE",
+    inspection_id: live.inspection_id, board_id: live.board_id,
+    status: live.phase === "error" || live.phase === "not_identified" ? "error"
+      : ["uploading", "upload_failed", "done"].includes(live.phase) ? "done"
+      : uploading ? "receiving" : "inspecting",
+    decision: live.decision, error: live.error,
+    stitched_status: live.phase === "done" ? "uploaded" : live.phase === "upload_failed" ? "failed" : null,
+    identification_method: live.identification_method,
+  } : baseView;
+  const currentBoardId = live ? live.board_id : uploading ? photo?.boardId : (photo?.response?.board_id ?? view.board_id);
+  const boardName = live?.board_name ?? boards.data?.boards.find((board) => board.board_id === currentBoardId)?.board_name;
   const queueResult = photo?.response?.result.result;
-  const method = uploading ? (photo?.boardId ? "selected" : "automatic") :
+  const method = live ? live.identification_method : uploading ? (photo?.boardId ? "selected" : "automatic") :
     queueResult === "SKIPPED" ? "selected" : queueResult === "MATCH" ? "automatic" : view.identification_method;
-  const waiting = Boolean(preferredId && !currentData);
-  const steps = pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined, waiting);
-  const pipelineId = photo?.key ?? view.inspection_id ?? "idle";
+  const waiting = !live && Boolean(preferredId && !currentData);
+  const steps = live ? sharedPipelineSteps(live) : pipelineSteps(currentData, Boolean(uploading), method, photo ? progress.data : undefined, waiting);
+  const liveStep = live ? steps.find((step) => step.state === "active" || step.state === "error") : undefined;
+  const pipelineId = live && photo?.progressToken === live.token
+    ? photo.key : live?.token ?? photo?.key ?? view.inspection_id ?? "idle";
   const batch = useQuery({
     queryKey: ["current-photo-batch"],
     queryFn: getCurrentPhotoBatch,
@@ -157,26 +184,31 @@ export default function LivePage() {
         description="Current photo and latest backend inspection, refreshed approximately every 3 seconds."
         actions={
           <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
-            {data?.machine_status === "OFFLINE" ? "Backend offline" : savingImage ? "Saving annotated image" : busy ? "Inspection running" : uploadFailed || data?.status === "error" ? "Needs attention" : "No active inspection"}
+            {view.machine_status === "OFFLINE" ? "Backend offline" : savingImage ? "Saving annotated image" : busy ? "Inspection running" : uploadFailed || view.status === "error" ? "Needs attention" : "No active inspection"}
           </StatusPill>
         }
       />
 
       {
         <>
-          {isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
-          {isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
+          {!live && isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
+          {!live && isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
+          {live && sharedQuery.isError && <p role="status" className="text-sm text-decision-review">Live connection interrupted. Showing the last reported stage while reconnecting.</p>}
           <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
             <Metric label="Photos inspected" icon={Images}>
               <p className="text-lg font-semibold tabular-nums" aria-live="polite">{batch.data ? `${batch.data.completed} / ${batch.data.total} completed` : "Unavailable"}</p>
               <p className="mt-1 text-xs text-muted-foreground">{batch.isError ? "Could not refresh shared count" : "Latest shared inspection batch"}</p>
             </Metric>
             <Metric label="Inspection ID" icon={Fingerprint}>
-              <p className="break-all font-mono text-lg font-semibold">{preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
+              <p className="break-all font-mono text-lg font-semibold">{live ? live.inspection_id ?? "Not assigned yet" : preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
             </Metric>
 
             <Metric label="Stage" icon={Activity}>
-              {uploading ? (
+              {live ? (
+                <StatusPill tone={liveStep?.state === "error" ? "offline" : busy ? "busy" : "online"} pulse={busy}>
+                  {liveStep?.name ?? "Completed"}
+                </StatusPill>
+              ) : uploading ? (
                 <StatusPill tone="busy" pulse>{progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
               ) : savingImage ? (
                 <StatusPill tone="busy" pulse>Saving annotated image</StatusPill>
@@ -206,7 +238,7 @@ export default function LivePage() {
             </Metric>
 
             <Metric label="Backend connection" icon={Radio}>
-              {data ? <MachineStatus status={view.machine_status} compact /> : <span className="text-sm text-muted-foreground">{isError ? "Unavailable" : "Checking…"}</span>}
+              {data || live ? <MachineStatus status={view.machine_status} compact /> : <span className="text-sm text-muted-foreground">{isError ? "Unavailable" : "Checking…"}</span>}
             </Metric>
           </div>
 
@@ -233,13 +265,16 @@ export default function LivePage() {
             </CardHeader>
 
             <CardContent className="relative space-y-6">
-              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} finished={Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
+              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} realtime={Boolean(live)} finished={Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
               {(completedStages) => (
               <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                 <ProgressRing key={pipelineId} value={completedStages} total={steps.length} />
                 <div className="min-w-0 flex-1" role="status">
                   <p className="text-xs text-muted-foreground">Inspection progress · the final stage follows the cloud image upload.</p>
-                  {uploading ? (
+                  {live ? (
+                    <><p className="text-sm font-semibold">{liveStep?.name ?? "Completed"}</p>
+                    <p className="mt-1 text-sm text-muted-foreground">{liveStep?.detail ?? `Decision: ${live.decision ?? "unavailable"}. Image saved to cloud.`}</p></>
+                  ) : uploading ? (
                     <p className="mt-1 text-sm">{progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
                   ) : waiting || (isLoading && !data) ? (
                     <p className="mt-1 text-sm text-muted-foreground">Waiting for the latest inspection status…</p>
@@ -282,7 +317,7 @@ function mergeLiveInspection(live: LiveStatus, inspection: InspectionDetail): Li
   };
 }
 
-function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: LiveStatus["identification_method"], progress?: PhotoProgress, awaitingInspection = false) {
+function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: LiveStatus["identification_method"], progress?: PhotoProgress, awaitingInspection = false): PipelineStep[] {
   const status = data?.status;
   const received = data?.regions_received ?? progress?.regions_received ?? 0;
   const total = data?.total_regions ?? progress?.total_regions ?? 0;
@@ -301,7 +336,7 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
   ];
 }
 
-function LivePipeline({ steps, identity, finished, children }: { steps: ReturnType<typeof pipelineSteps>; identity: string; finished: boolean; children: (completed: number) => React.ReactNode }) {
+function LivePipeline({ steps, identity, finished, realtime, children }: { steps: PipelineStep[]; identity: string; finished: boolean; realtime: boolean; children: (completed: number) => React.ReactNode }) {
   const [completed, setCompleted] = useState(() => {
     const seen = seenPipelineStages.get(identity);
     if (!seen && finished) return steps.length;
@@ -315,7 +350,7 @@ function LivePipeline({ steps, identity, finished, children }: { steps: ReturnTy
 
   useEffect(() => { startedAt.current = null; }, [completed]);
   useEffect(() => {
-    if (!currentName) return;
+    if (realtime || !currentName) return;
     if (currentState === "active" && startedAt.current === null) startedAt.current = performance.now();
     if (currentState !== "done") return;
     const elapsed = startedAt.current === null ? 0 : performance.now() - startedAt.current;
@@ -332,15 +367,15 @@ function LivePipeline({ steps, identity, finished, children }: { steps: ReturnTy
       setCompleted((value) => value + 1);
     }, Math.max(0, 350 - elapsed));
     return () => window.clearTimeout(timer);
-  }, [completed, currentState, currentName, identity]);
+  }, [completed, currentState, currentName, identity, realtime]);
 
   return (
     <>
     <ol className="grid gap-3 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 sm:grid-cols-2 lg:grid-cols-3" aria-label="Inspection pipeline">
       {steps.map((step, index) => {
-        const complete = index < completed && step.state === "done";
-        const active = index === completed && (step.state === "active" || step.state === "done");
-        const failed = index === completed && step.state === "error";
+        const complete = realtime ? step.state === "done" : index < completed && step.state === "done";
+        const active = realtime ? step.state === "active" : index === completed && (step.state === "active" || step.state === "done");
+        const failed = realtime ? step.state === "error" : index === completed && step.state === "error";
         return (
           <li key={step.name} className={cn(
             "min-w-0 rounded-xl border p-3 transition-colors",
@@ -367,7 +402,7 @@ function LivePipeline({ steps, identity, finished, children }: { steps: ReturnTy
         );
       })}
     </ol>
-    {children(steps.slice(0, completed).filter((step) => step.state === "done").length)}
+    {children((realtime ? steps : steps.slice(0, completed)).filter((step) => step.state === "done").length)}
     </>
   );
 }

@@ -82,6 +82,8 @@ def test_event_stream_sends_completion_and_unsubscribes():
             assert await asyncio.wait_for(anext(stream), 1) == "event: inspection-completed\ndata: changed\n\n"
             bus.publish("photo-batch-updated")
             assert await asyncio.wait_for(anext(stream), 1) == "event: photo-batch-updated\ndata: changed\n\n"
+            bus.publish("photo-progress-updated")
+            assert await asyncio.wait_for(anext(stream), 1) == "event: photo-progress-updated\ndata: changed\n\n"
             await stream.aclose()
             assert not bus._subscribers
 

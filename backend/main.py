@@ -317,6 +317,7 @@ def upload_stitched_image(inspection: dict) -> dict:
     """
 
     inspection_id = inspection["inspection_id"]
+    update_live_photo(inspection.get("_live_token"), "uploading", decision=inspection.get("decision"), error=None)
     key = stitched_image_key(inspection_id)
     path = STORAGE_ROOT / key
     previous = inspection.get("stitched_image") or {}
@@ -383,6 +384,12 @@ def upload_stitched_image(inspection: dict) -> dict:
         inspection["stitched_image"] = record
 
     saved = save_record("inspection", inspection)
+
+    if record["status"] == "uploaded":
+        update_live_photo(inspection.get("_live_token"), "done", decision=inspection.get("decision"), error=None)
+    else:
+        update_live_photo(inspection.get("_live_token"), "upload_failed",
+                          decision=inspection.get("decision"), error=record.get("error"))
 
     if record["status"] == "uploaded" and saved:
         cleanup_uploaded_inspection_input(inspection)
@@ -3026,6 +3033,7 @@ def process_inspection(inspection_id: str):
     """Runs in the background after POST /run returns 202."""
 
     inspection = inspections[inspection_id]
+    live_token = inspection.get("_live_token")
 
     board = boards[inspection["board_id"]]
 
@@ -3039,6 +3047,7 @@ def process_inspection(inspection_id: str):
         total_start = time_module.perf_counter()
 
         cv_start = time_module.perf_counter()
+        update_live_photo(live_token, "comparing")
         cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
@@ -3065,6 +3074,7 @@ def process_inspection(inspection_id: str):
                     ai_defects.append(original)
                     matching_ai.append(aligned_defect)
 
+        update_live_photo(live_token, "deciding")
         decision, review_reasons = decide(
             matching_ai, cv_candidates, alignment_failures,
             cv_result.get("reference_mismatches"),
@@ -3072,6 +3082,8 @@ def process_inspection(inspection_id: str):
 
         total_ms = int((time_module.perf_counter() - total_start) * 1000)
 
+        update_live_photo(live_token, "annotating", decision=decision)
+        annotation_start = time_module.perf_counter()
         annotated_images = save_annotated_images(
             inspection_id,
             region_images,
@@ -3079,6 +3091,8 @@ def process_inspection(inspection_id: str):
             cv_candidates,
             ai_defects
         )
+        logger.info("Inspection %s: annotated image prepared in %.2fs", inspection_id,
+                    time_module.perf_counter() - annotation_start)
 
         # The complete board image is available on this backend as soon as
         # annotation finishes. Keep this transient until the durable S3
@@ -3090,6 +3104,8 @@ def process_inspection(inspection_id: str):
     except Exception as exc:
 
         logger.exception("Inspection %s failed", inspection_id)
+
+        update_live_photo(live_token, "error", error=str(exc))
 
         discard_photo_batch_item(inspection_id)
 
@@ -3125,7 +3141,12 @@ def process_inspection(inspection_id: str):
 
     # Notify dashboards only once the completed result is in DynamoDB.
     # The periodic refresh remains the fallback if a write or event fails.
-    if save_record("inspection", inspection):
+    update_live_photo(live_token, "saving_result", decision=decision)
+    save_start = time_module.perf_counter()
+    result_saved = save_record("inspection", inspection)
+    logger.info("Inspection %s: result save finished in %.2fs (saved=%s)", inspection_id,
+                time_module.perf_counter() - save_start, result_saved)
+    if result_saved:
         try:
             notifications.publish()
         except Exception:  # noqa: BLE001 - notifications never change inspection results
@@ -3245,6 +3266,46 @@ def whole_board_photo(photo: GoldenAnalysis, board: dict) -> tuple[np.ndarray, l
 _photo_progress = {}
 _photo_progress_lock = threading.Lock()
 
+# Transient, shared live activity. The newest submitted photo owns the view;
+# older operations cannot overwrite a newer one when they finish later.
+_live_photo: dict = {}
+_live_photo_lock = threading.Lock()
+
+
+def notify_live_photo():
+    try:
+        notifications.publish("photo-progress-updated")
+    except Exception:  # noqa: BLE001 - live updates must not affect inspections
+        logger.exception("Could not notify dashboards of live progress")
+
+
+def begin_live_photo(token: str, board_id: Optional[str]):
+    with _live_photo_lock:
+        _live_photo.clear()
+        _live_photo.update({"token": token, "phase": "identifying",
+                            "identification_method": "selected" if board_id else "automatic",
+                            "board_id": board_id, "inspection_id": None,
+                            "decision": None, "error": None})
+    notify_live_photo()
+
+
+def update_live_photo(token: Optional[str], phase: str, **details):
+    if not token:
+        return
+    with _live_photo_lock:
+        if _live_photo.get("token") != token:
+            return
+        if phase == "error":
+            details.setdefault("error_phase", _live_photo.get("phase"))
+        _live_photo.update(phase=phase, **details)
+    notify_live_photo()
+
+
+@app.get("/photo-progress/live/current")
+def get_live_photo():
+    with _live_photo_lock:
+        return dict(_live_photo) if _live_photo else {"phase": "idle"}
+
 # Batch counts are deliberately transient: images remain in the existing
 # browser queue and completed inspection records remain in DynamoDB.
 _photo_batches: dict[str, dict] = {}
@@ -3351,6 +3412,8 @@ async def inspect_from_photo(
 ):
     # Photo analysis and cloud calls are blocking. Run the existing work in
     # a worker so progress and other requests can be served concurrently.
+    progress_token = progress_token or uuid4().hex
+    begin_live_photo(progress_token, board_id)
     set_photo_progress(progress_token, "identifying")
     try:
         return await run_in_threadpool(
@@ -3358,8 +3421,9 @@ async def inspect_from_photo(
                 background_tasks, file, width_mm, height_mm, board_id, progress_token, batch_id, batch_item
             ))
         )
-    except Exception:
+    except Exception as exc:
         set_photo_progress(progress_token, "error")
+        update_live_photo(progress_token, "error", error=str(exc))
         raise
 
 
@@ -3468,6 +3532,7 @@ async def _inspect_from_photo(
 
     if chosen is None:
         set_photo_progress(progress_token, "not_identified")
+        update_live_photo(progress_token, "not_identified", identification_result=result_dict.get("result"))
         return {
             **identification_response(identification),
             **response,
@@ -3485,6 +3550,7 @@ async def _inspect_from_photo(
         )
 
     set_photo_progress(progress_token, "preparing_image")
+    update_live_photo(progress_token, "preparing_image", board_id=chosen, board_name=board.get("board_name"))
     image, detail_warnings = whole_board_photo(analysis, board)
 
     with STATE_LOCK:
@@ -3492,6 +3558,7 @@ async def _inspect_from_photo(
 
     created = _create_inspection(InspectionCreate(identification_id=identification_id), whole_board=True)
     inspection = inspections[created["inspection_id"]]
+    inspection["_live_token"] = progress_token
 
     ok, encoded = cv2.imencode(".png", image)
     if not ok:
@@ -3502,6 +3569,7 @@ async def _inspect_from_photo(
     )
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=created["inspection_id"])
+    update_live_photo(progress_token, "starting_inspection", inspection_id=created["inspection_id"])
     link_photo_batch_item(created["inspection_id"], batch_id, batch_item)
     run_inspection(created["inspection_id"], background_tasks)
 
