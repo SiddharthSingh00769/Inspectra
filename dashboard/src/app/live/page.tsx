@@ -8,6 +8,7 @@ import { cn } from "cn";
 
 import { useBoards, useInspection, useLiveStatus } from "@/hooks/use-inspection";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
 import { MachineStatus } from "@/components/dashboard/MachineStatus";
 import { usePhotoQueue } from "@/lib/photo-queue";
 import { StatusPill } from "@/components/dashboard/StatusPill";
@@ -106,6 +107,7 @@ function ProgressRing({ value, total }: { value: number; total: number }) {
 }
 
 export default function LivePage() {
+  const [showProcessMonitoring, setShowProcessMonitoring] = useState(false);
   const queue = usePhotoQueue();
   const simulation = useMachineSimulation();
   const photo = simulation.mode === "queue" && simulation.running
@@ -251,8 +253,16 @@ export default function LivePage() {
             </Metric>
           </div>
 
-          <MachineSimulationCard live={shared} connected={!sharedQuery.isError && !sharedQuery.isPending}
-            batch={batch.data} boards={boards.data?.boards} />
+          <div>
+            <Button variant="outline" onClick={() => setShowProcessMonitoring((visible) => !visible)}
+              aria-expanded={showProcessMonitoring} aria-controls="process-monitoring">
+              {showProcessMonitoring ? "Hide Process Monitoring" : "Show Process Monitoring"}
+            </Button>
+          </div>
+          <div id="process-monitoring" hidden={!showProcessMonitoring}>
+            <MachineSimulationCard live={shared} connected={!sharedQuery.isError && !sharedQuery.isPending}
+              batch={batch.data} boards={boards.data?.boards} visible={showProcessMonitoring} />
+          </div>
 
           <Card className="relative">
             <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-50" />

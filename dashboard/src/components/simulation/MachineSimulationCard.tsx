@@ -66,11 +66,12 @@ function useFollowedImage(cycle: number, inspectionId: string | null, enabled: b
   }, [cycle]);
 }
 
-export function MachineSimulationCard({ live, connected, batch, boards }: {
+export function MachineSimulationCard({ live, connected, batch, boards, visible }: {
   live: LivePhotoProgress | null;
   connected: boolean;
   batch?: PhotoBatch;
   boards?: Board[];
+  visible: boolean;
 }) {
   const state = useMachineSimulation();
 
@@ -118,7 +119,7 @@ export function MachineSimulationCard({ live, connected, batch, boards }: {
     <Card className="h-full">
       <CardHeader className="flex flex-row items-start justify-between gap-3">
         <div className="min-w-0">
-          <CardTitle className="text-base">3D Machine Simulation</CardTitle>
+          <CardTitle className="text-base">Process Monitoring</CardTitle>
           <p className="mt-1 text-xs text-muted-foreground">
             Virtual Machine Simulation · starts automatically when PCBs arrive for inspection. Movement, sensors and sorting are simulated; the photo, inspection and decision are real.
           </p>
@@ -128,9 +129,9 @@ export function MachineSimulationCard({ live, connected, batch, boards }: {
       <CardContent className="space-y-4">
         <div className="relative h-80 overflow-hidden rounded-xl border border-foreground/10 bg-[#0f1a28] sm:h-[26rem]" role="img"
           aria-label="Virtual conveyor with stationary ESP32-CAM, positioning and exit IR sensors, servo reject arm and PASS and FAIL trays">
-          <SceneBoundary>
+          {visible && <SceneBoundary>
             <MachineScene state={state} widthMm={board?.width_mm} heightMm={board?.height_mm} />
-          </SceneBoundary>
+          </SceneBoundary>}
           {showLabels && <>
           <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-2 text-xs font-medium">
             <span className="rounded-full bg-black/60 px-2.5 py-1 text-white">Machine: {PHASE_LABEL[state.phase]}</span>
