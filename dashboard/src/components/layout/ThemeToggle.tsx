@@ -37,8 +37,8 @@ export function ThemeToggle() {
       className="gap-1.5 px-2 text-muted-foreground"
     >
       <Sun aria-hidden="true" />
-      <Moon aria-hidden="true" />
-      <span>Light / Dark</span>
+      <Moon className="hidden sm:block" aria-hidden="true" />
+      <span className="hidden sm:inline">Light / Dark</span>
     </Button>
   );
 }

@@ -11,7 +11,7 @@ import { StatusPill } from "@/components/dashboard/StatusPill";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { ThemeToggle } from "@/components/layout/ThemeToggle";
-import { RoleSwitcher } from "@/components/layout/RoleSwitcher";
+import { SessionControl } from "@/components/layout/SessionControl";
 import { useHealth } from "@/hooks/use-inspection";
 
 /** Local time, updated every second. Empty on the server to avoid a hydration mismatch. */
@@ -47,8 +47,8 @@ export function Header() {
   const isDetail = page && pathname !== page.href && pathname !== "/results";
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-3 border-b border-foreground/6 bg-background/70 px-4 backdrop-blur-xl md:px-8">
-      <div className="flex min-w-0 items-center gap-2">
+    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-1 border-b border-foreground/6 bg-background/70 px-2 backdrop-blur-xl sm:gap-3 sm:px-4 md:px-8">
+      <div className="flex min-w-0 items-center gap-1 sm:gap-2">
         {/* Mobile navigation */}
         <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
           <SheetTrigger
@@ -71,11 +71,12 @@ export function Header() {
               </SheetTitle>
             </div>
             <NavLinks onNavigate={() => setMenuOpen(false)} />
+            <div className="px-4"><SessionControl onLogout={() => setMenuOpen(false)} /></div>
           </SheetContent>
         </Sheet>
 
         <div className="md:hidden">
-          <Brand />
+          <Brand compact />
         </div>
 
         <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1.5 text-sm md:flex">
@@ -99,8 +100,7 @@ export function Header() {
         </nav>
       </div>
 
-      <div className="flex items-center gap-2.5">
-        <RoleSwitcher />
+      <div className="flex shrink-0 items-center gap-1 sm:gap-2.5">
         <ThemeToggle />
         <LiveClock />
         {isLoading ? (

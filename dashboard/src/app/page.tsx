@@ -9,7 +9,8 @@ import { getRole, roleView } from "@/lib/roles";
 export default function Home() {
   const router = useRouter();
   useEffect(() => {
-    router.replace(roleView(getRole()).home);
+    const role = getRole();
+    router.replace(role ? roleView(role).home : "/login");
   }, [router]);
   return null;
 }

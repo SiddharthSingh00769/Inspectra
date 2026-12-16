@@ -51,7 +51,7 @@ export const navigation = navigationGroups.flatMap((group) => group.items);
 export function NavLinks({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
   const pages = roleView(useRole()).pages;
-  // Only the tabs the selected role needs; other pages still open by link.
+  // Only the tabs the authenticated role needs.
   const groups = navigationGroups
     .map((group) => ({ ...group, items: group.items.filter((item) => pages.includes(item.href)) }))
     .filter((group) => group.items.length > 0);

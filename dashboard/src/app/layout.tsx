@@ -1,8 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
-import { QueryProvider } from "@/lib/query-provider";
-import { Sidebar } from "@/components/layout/Sidebar";
-import { Header } from "@/components/layout/Header";
+import { AppShell } from "@/components/layout/AppShell";
 import Script from "next/script";
 
 export const metadata: Metadata = {
@@ -34,16 +32,7 @@ export default function RootLayout({
             document.documentElement.classList.add("dark");
           }`}
         </Script>
-        <QueryProvider>
-          <Sidebar />
-
-          <div className="min-h-screen md:pl-64">
-            <Header />
-            <main className="mx-auto w-full max-w-[1400px] p-4 animate-in fade-in slide-in-from-bottom-2 duration-500 sm:p-6 lg:p-8">
-              {children}
-            </main>
-          </div>
-        </QueryProvider>
+        <AppShell>{children}</AppShell>
       </body>
     </html>
   );

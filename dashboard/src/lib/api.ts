@@ -138,7 +138,7 @@ export interface Analytics {
 }
 
 export function getAnalytics(): Promise<Analytics> {
-  return USE_MOCKS ? Promise.resolve({ boards: [], total_inspections: 0 }) : request("/analytics");
+  return USE_MOCKS ? Promise.resolve({ boards: [], total_inspections: 0 }) : request(API_URL ? "/analytics" : "/api/analytics");
 }
 
 export function getDashboardStats(): Promise<DashboardStats> {

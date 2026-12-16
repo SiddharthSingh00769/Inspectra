@@ -1,16 +1,17 @@
 import { Cpu } from "lucide-react";
 import { NavLinks } from "@/components/layout/NavLinks";
 import { BackendCard } from "@/components/layout/BackendCard";
+import { SessionControl } from "@/components/layout/SessionControl";
 
-export function Brand() {
+export function Brand({ compact = false }: { compact?: boolean }) {
   return (
-    <div className="flex items-center gap-3">
-      <div className="relative flex size-9 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-chart-2 shadow-lg shadow-primary/25">
+    <div className={`flex min-w-0 items-center ${compact ? "gap-2 sm:gap-3" : "gap-3"}`}>
+      <div className="relative flex size-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-chart-2 shadow-lg shadow-primary/25">
         <Cpu className="size-5 text-primary-foreground" />
       </div>
       <div className="leading-tight">
-        <span className="block text-lg font-semibold tracking-tight">Inspectra</span>
-        <span className="block text-[10px] tracking-[0.16em] text-muted-foreground uppercase">
+        <span className="block whitespace-nowrap text-lg font-semibold tracking-tight">Inspectra</span>
+        <span className={`${compact ? "hidden sm:block" : "block"} whitespace-nowrap text-[10px] tracking-[0.16em] text-muted-foreground uppercase`}>
           PCB Optical AOI
         </span>
       </div>
@@ -30,7 +31,8 @@ export function Sidebar() {
         <NavLinks />
       </div>
 
-      <div className="p-4">
+      <div className="space-y-3 p-4">
+        <SessionControl />
         <BackendCard />
       </div>
     </aside>

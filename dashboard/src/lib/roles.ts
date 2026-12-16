@@ -1,9 +1,6 @@
 "use client";
 
-/**
- * Who is using the dashboard. A view preference only (saved in this
- * browser), not access control: every page still opens by its link.
- */
+/** Demonstration-only roles and browser-session login. This is not server security. */
 
 import { useSyncExternalStore } from "react";
 
@@ -45,7 +42,14 @@ export const ROLES: RoleView[] = [
 ];
 
 export const DEFAULT_ROLE: Role = "manager";
-const STORAGE_KEY = "inspectra.role";
+const STORAGE_KEY = "inspectra.demo-session";
+
+/** Demo credentials are public frontend code; never use them to protect real data. */
+export const DEMO_PASSWORDS: Record<Role, string> = {
+  operator: "operator123",
+  manager: "manager123",
+  owner: "owner123",
+};
 
 const listeners = new Set<() => void>();
 
@@ -53,37 +57,37 @@ function isRole(value: unknown): value is Role {
   return ROLES.some((role) => role.id === value);
 }
 
-export function getRole(): Role {
+export function getRole(): Role | null {
   try {
-    const stored = window.localStorage.getItem(STORAGE_KEY);
-    return isRole(stored) ? stored : DEFAULT_ROLE;
+    const stored = window.sessionStorage.getItem(STORAGE_KEY);
+    return isRole(stored) ? stored : null;
   } catch {
-    return DEFAULT_ROLE; // storage unavailable (private mode, server)
+    return null;
   }
 }
 
-export function setRole(role: Role) {
+export function login(role: Role, password: string): boolean {
+  if (!isRole(role) || DEMO_PASSWORDS[role] !== password || getRole()) return false;
   try {
-    window.localStorage.setItem(STORAGE_KEY, role);
+    window.sessionStorage.setItem(STORAGE_KEY, role);
+    if (window.sessionStorage.getItem(STORAGE_KEY) !== role) return false;
   } catch {
-    // Not saved, but the view still changes for this page load.
+    return false;
   }
-  current = role;
   listeners.forEach((listener) => listener());
+  return true;
 }
 
-let current: Role | null = null;
-function snapshot(): Role {
-  current ??= getRole();
-  return current;
+export function logout() {
+  try { window.sessionStorage.removeItem(STORAGE_KEY); } catch { /* Storage may be unavailable. */ }
+  listeners.forEach((listener) => listener());
 }
 
 function subscribe(listener: () => void) {
   listeners.add(listener);
-  // Another tab changed the role.
+  // sessionStorage changes are scoped to this tab (including its same-origin frames).
   const onStorage = (event: StorageEvent) => {
     if (event.key !== STORAGE_KEY) return;
-    current = getRole();
     listener();
   };
   window.addEventListener("storage", onStorage);
@@ -94,9 +98,21 @@ function subscribe(listener: () => void) {
 }
 
 export function useRole(): Role {
-  return useSyncExternalStore(subscribe, snapshot, () => DEFAULT_ROLE);
+  return useSessionRole() ?? DEFAULT_ROLE;
+}
+
+export function useSessionRole(): Role | null {
+  return useSyncExternalStore(subscribe, getRole, () => null);
 }
 
 export function roleView(role: Role): RoleView {
   return ROLES.find((item) => item.id === role) ?? ROLES[1];
+}
+
+/** Result pages are part of History; the manager retains the hidden photo workflow. */
+export function canVisit(role: Role, pathname: string): boolean {
+  if (pathname === "/") return true;
+  if (pathname === "/inspect" || pathname.startsWith("/inspect/")) return role === "manager";
+  const page = pathname === "/results" || pathname.startsWith("/results/") ? "/history" : pathname;
+  return roleView(role).pages.some((allowed) => page === allowed || page.startsWith(`${allowed}/`));
 }
