@@ -93,7 +93,7 @@ policies to 2,048 characters, and this one is longer.
     {"Sid": "CheckOwnPermissions", "Effect": "Allow", "Action": "iam:SimulatePrincipalPolicy", "Resource": "arn:aws:iam::ACCOUNT_ID:user/inspectra-sid", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
     {"Sid": "ListOnlyAllowsStar", "Effect": "Allow", "Action": ["iam:ListOpenIDConnectProviders", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation"], "Resource": "*", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
     {"Sid": "GitHubOidcProvider", "Effect": "Allow", "Action": ["iam:GetOpenIDConnectProvider", "iam:CreateOpenIDConnectProvider"], "Resource": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
-    {"Sid": "BoundaryPolicy", "Effect": "Allow", "Action": ["iam:CreatePolicy", "iam:GetPolicy", "iam:GetPolicyVersion"], "Resource": "arn:aws:iam::ACCOUNT_ID:policy/inspectra-deploy-boundary", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "ReadBoundaryPolicy", "Effect": "Allow", "Action": ["iam:GetPolicy", "iam:GetPolicyVersion"], "Resource": "arn:aws:iam::ACCOUNT_ID:policy/inspectra-deploy-boundary", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
     {"Sid": "DeployRoleOnlyWithBoundary", "Effect": "Allow", "Action": ["iam:CreateRole", "iam:PutRolePolicy"], "Resource": "arn:aws:iam::ACCOUNT_ID:role/inspectra-github-deploy", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}, "StringEquals": {"iam:PermissionsBoundary": "arn:aws:iam::ACCOUNT_ID:policy/inspectra-deploy-boundary"}}},
     {"Sid": "ReadDeployRole", "Effect": "Allow", "Action": ["iam:GetRole", "iam:GetRolePolicy"], "Resource": "arn:aws:iam::ACCOUNT_ID:role/inspectra-github-deploy", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
     {"Sid": "ReadInstanceProfile", "Effect": "Allow", "Action": "iam:GetInstanceProfile", "Resource": "arn:aws:iam::ACCOUNT_ID:instance-profile/INSTANCE_PROFILE_NAME", "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
@@ -106,13 +106,64 @@ policies to 2,048 characters, and this one is longer.
 The policy allows only: checking your own permissions; listing OIDC
 providers, EC2 instances and Systems Manager instances (these list calls
 cannot be limited to one resource); creating the GitHub OIDC provider;
-creating the `inspectra-deploy-boundary` policy; creating the
-`inspectra-github-deploy` role and writing its inline policy, both only
+reading (not creating or changing) the `inspectra-deploy-boundary`
+policy; creating the `inspectra-github-deploy` role and writing its inline policy, both only
 when that boundary is attached; reading the instance profile; attaching
 `AmazonSSMManagedInstanceCore`, and no other policy, to the instance's
 existing role; and creating the one release bucket with its public-access
-block and cleanup rule. It does not allow changing or removing a
-permissions boundary, editing the boundary policy, or deleting anything.
+block and cleanup rule. It does not allow creating any IAM policy,
+changing or removing a permissions boundary, editing the boundary policy,
+or deleting anything. So the setup user cannot define its own permissions
+ceiling: an administrator creates the boundary first (step 0b).
+
+### 0b. An administrator creates the permissions boundary
+
+The permissions boundary is the most the GitHub deploy role can ever do.
+An administrator creates it once, separately, so the setup user (who only
+gets the temporary policy above) cannot write its own ceiling.
+
+1. Replace `ACCOUNT_ID` (twice) and `INSTANCE_ID` in the policy below.
+2. Signed in to the AWS console as an administrator: **IAM → Policies →
+   Create policy → JSON**, paste it, **Next**, name it exactly
+   `inspectra-deploy-boundary`, description "Most the Inspectra GitHub
+   deploy role can ever do", **Create policy**.
+3. Do not attach it to anyone. Step 2 uses it as the deploy role's
+   permissions boundary.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReleasePackages",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject"
+      ],
+      "Resource": "arn:aws:s3:::inspectra-deploy-ACCOUNT_ID/releases/*"
+    },
+    {
+      "Sid": "RunDeployOnInstance",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": [
+        "arn:aws:ec2:ap-south-1:ACCOUNT_ID:instance/INSTANCE_ID",
+        "arn:aws:ssm:ap-south-1::document/AWS-RunShellScript"
+      ]
+    },
+    {
+      "Sid": "ReadDeployStatus",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetCommandInvocation",
+        "ssm:DescribeInstanceInformation"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
 
 ### 1. Names and permission check
 
@@ -157,7 +208,7 @@ function Test-Perm($Actions, $Resource, $ExtraContext) {
 Test-Perm @("iam:SimulatePrincipalPolicy") $UserArn
 Test-Perm @("iam:ListOpenIDConnectProviders","ec2:DescribeInstances","ssm:DescribeInstanceInformation") "*"
 Test-Perm @("iam:GetOpenIDConnectProvider","iam:CreateOpenIDConnectProvider") "arn:aws:iam::${AccountId}:oidc-provider/token.actions.githubusercontent.com"
-Test-Perm @("iam:CreatePolicy","iam:GetPolicy","iam:GetPolicyVersion") $BoundaryArn
+Test-Perm @("iam:GetPolicy","iam:GetPolicyVersion") $BoundaryArn
 Test-Perm @("iam:CreateRole","iam:PutRolePolicy") "arn:aws:iam::${AccountId}:role/$RoleName" `
   @("ContextKeyName=iam:PermissionsBoundary,ContextKeyValues=$BoundaryArn,ContextKeyType=string")
 Test-Perm @("iam:GetRole","iam:GetRolePolicy") "arn:aws:iam::${AccountId}:role/$RoleName"
@@ -166,14 +217,17 @@ Test-Perm @("iam:AttachRolePolicy") "arn:aws:iam::${AccountId}:role/$InstanceRol
   @("ContextKeyName=iam:PolicyARN,ContextKeyValues=arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore,ContextKeyType=string")
 Test-Perm @("s3:CreateBucket","s3:PutBucketPublicAccessBlock","s3:PutLifecycleConfiguration") "arn:aws:s3:::$Bucket"
 
-# This one should say implicitDeny: the role cannot be created without the boundary.
-"Expect implicitDeny next (creating the role without the boundary):"
+# These two should say implicitDeny: the role cannot be created without the
+# boundary, and the setup user cannot create or replace the boundary policy.
+"Expect implicitDeny for the next two lines:"
 Test-Perm @("iam:CreateRole") "arn:aws:iam::${AccountId}:role/$RoleName"
+Test-Perm @("iam:CreatePolicy","iam:CreatePolicyVersion") $BoundaryArn
 ```
 
-Every line should end in `allowed`, except the last one, which should end
-in `implicitDeny`: it shows the deploy role cannot be created without its
-boundary. Each check uses the exact resource, the current time and, where
+Every line should end in `allowed`, except the last three, which should
+end in `implicitDeny`: they show the deploy role cannot be created without
+its boundary and the setup user cannot create or change the boundary
+policy. Each check uses the exact resource, the current time and, where
 the policy has one, the condition value (`iam:PermissionsBoundary`,
 `iam:PolicyARN`). If another line says `implicitDeny`, compare that
 resource name with the policy before going on.
@@ -219,10 +273,9 @@ Invoke-Aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $R
   }]
 }
 "@ | Set-Content -Encoding ascii trust.json
-# What the role may do, and the most it can ever do: write and read release
-# packages, run a command on this one instance with the standard shell
-# document, and read the result. The same document is the role's inline
-# policy and its permissions boundary.
+# What the role may do: write and read release packages, run a command on
+# this one instance with the standard shell document, and read the result.
+# It matches the permissions boundary from step 0b.
 @"
 {
   "Version": "2012-10-17",
@@ -241,10 +294,13 @@ Invoke-Aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $R
 }
 "@ | Set-Content -Encoding ascii permissions.json
 
-$BoundaryArn = "arn:aws:iam::${AccountId}:policy/inspectra-deploy-boundary"
-Invoke-Aws iam create-policy --policy-name inspectra-deploy-boundary `
-  --description "Most the Inspectra GitHub deploy role can ever do" `
-  --policy-document file://permissions.json
+# The boundary the administrator created in step 0b. Check that it shows
+# the same three statements as permissions.json above before going on.
+$BoundaryVersion = Invoke-Aws iam get-policy --policy-arn $BoundaryArn `
+  --query Policy.DefaultVersionId --output text
+Invoke-Aws iam get-policy-version --policy-arn $BoundaryArn --version-id $BoundaryVersion `
+  --query PolicyVersion.Document --output json
+
 Invoke-Aws iam create-role --role-name $RoleName --assume-role-policy-document file://trust.json `
   --permissions-boundary $BoundaryArn
 Invoke-Aws iam put-role-policy --role-name $RoleName --policy-name inspectra-deploy `
@@ -296,7 +352,7 @@ $KeyPath = "C:\path\to\your-key.pem"     # your existing SSH key
 $Ec2Host = "your-elastic-ip"
 # One line, sent to "bash -s" on the instance. The # at the end keeps the
 # line ending Windows adds out of the last command.
-$Remote = 'set -euo pipefail; sudo snap restart amazon-ssm-agent; echo "ok: SSM agent restarted"; sudo snap services amazon-ssm-agent | grep -q " active"; echo "ok: SSM agent running"; /opt/nodejs/bin/node --version; echo "ok: Node found"; python3.11 -c "import venv, ensurepip"; echo "ok: python3.11 can make virtualenvs"; command -v flock curl runuser > /dev/null; echo "ok: flock, curl and runuser present"; free_mb=$(df -Pm /home/ubuntu/inspectra | awk "NR==2 {print \$4}"); test "$free_mb" -ge 2048; echo "ok: $free_mb MB free" #'
+$Remote = 'set -euo pipefail; sudo snap restart amazon-ssm-agent; echo "ok: SSM agent restarted"; sudo snap services amazon-ssm-agent | grep -q " active"; echo "ok: SSM agent running"; /opt/nodejs/bin/node --version; echo "ok: Node found"; python3.11 -c "import venv, ensurepip"; echo "ok: python3.11 can make virtualenvs"; command -v flock > /dev/null; echo "ok: flock found"; command -v curl > /dev/null; echo "ok: curl found"; command -v runuser > /dev/null; echo "ok: runuser found"; free_mb=$(df -Pm /home/ubuntu/inspectra | awk "NR==2 {print \$4}"); test "$free_mb" -ge 2048; echo "ok: $free_mb MB free" #'
 $Remote | ssh -i $KeyPath "ubuntu@$Ec2Host" "bash -s"
 if ($LASTEXITCODE -ne 0) { throw "The instance check stopped at the first failed command above (exit code $LASTEXITCODE)." }
 ```
@@ -510,7 +566,37 @@ time, or deploys are refused.
 
 ## Appendix: the same setup from a Linux shell or AWS CloudShell
 
-Steps 1 to 3 in bash. Steps 4 to 6 are the same as above.
+Steps 1 to 3 in bash. Steps 0, 0b and 4 to 6 are the same as above.
+
+#### Administrator: the permissions boundary
+
+Run by an administrator, once, before the setup user's steps (or create it
+in the console as step 0b describes):
+
+```bash
+set -euo pipefail
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+INSTANCE_ID=i-0123456789abcdef0   # your EC2 instance ID
+cat > boundary.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid": "ReleasePackages", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"],
+     "Resource": "arn:aws:s3:::inspectra-deploy-$ACCOUNT_ID/releases/*"},
+    {"Sid": "RunDeployOnInstance", "Effect": "Allow", "Action": "ssm:SendCommand",
+     "Resource": ["arn:aws:ec2:ap-south-1:$ACCOUNT_ID:instance/$INSTANCE_ID",
+                  "arn:aws:ssm:ap-south-1::document/AWS-RunShellScript"]},
+    {"Sid": "ReadDeployStatus", "Effect": "Allow",
+     "Action": ["ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation"], "Resource": "*"}
+  ]
+}
+EOF
+aws iam create-policy --policy-name inspectra-deploy-boundary \
+  --description "Most the Inspectra GitHub deploy role can ever do" \
+  --policy-document file://boundary.json
+```
+
+The setup user's steps follow.
 
 #### 1. Names used below
 
@@ -579,10 +665,11 @@ cat > permissions.json <<EOF
   ]
 }
 EOF
+# The boundary must already exist (created by an administrator, see
+# "Administrator: the permissions boundary" below). Check it matches.
 BOUNDARY_ARN=arn:aws:iam::$ACCOUNT_ID:policy/inspectra-deploy-boundary
-aws iam create-policy --policy-name inspectra-deploy-boundary \
-  --description "Most the Inspectra GitHub deploy role can ever do" \
-  --policy-document file://permissions.json
+aws iam get-policy-version --policy-arn "$BOUNDARY_ARN" --query PolicyVersion.Document \
+  --version-id "$(aws iam get-policy --policy-arn "$BOUNDARY_ARN" --query Policy.DefaultVersionId --output text)"
 aws iam create-role --role-name "$ROLE_NAME" --assume-role-policy-document file://trust.json \
   --permissions-boundary "$BOUNDARY_ARN"
 aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name inspectra-deploy \

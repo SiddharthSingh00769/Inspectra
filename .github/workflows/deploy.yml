@@ -44,7 +44,7 @@ jobs:
   test:
     name: Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -61,6 +61,16 @@ jobs:
         run: |
           pip install -r requirements.txt pytest
           python -m pytest -q backend/tests
+
+      # The deploy script against a mock backend, fake systemd and a
+      # temporary folder: rollback, busy check (fail-closed cases included),
+      # deploy lock, health checks and the setup's SSH check. No AWS access.
+      - name: Deploy script lint and regression tests
+        env:
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          shellcheck deploy/ec2-deploy.sh deploy/tests/run-tests.sh deploy/tests/bin/systemctl
+          sudo env "PATH=$PATH" AWS_EC2_METADATA_DISABLED=true bash deploy/tests/run-tests.sh
 
       - uses: actions/setup-node@v4
         with:

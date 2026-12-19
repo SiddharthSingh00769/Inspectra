@@ -69,6 +69,11 @@ RECEIVING_WINDOW_MINUTES=${RECEIVING_WINDOW_MINUTES:-15}
 BATCH_STALL_SECONDS=${BATCH_STALL_SECONDS:-300}
 LOCK_FILE=${LOCK_FILE:-$BASE_DIR/deploy.lock}
 LOCK_WAIT_SECONDS=${LOCK_WAIT_SECONDS:-1800}
+BUSY_POLL_SECONDS=${BUSY_POLL_SECONDS:-15}
+# Only unit files under this folder are edited (changed by the tests only).
+SYSTEMD_DIR=${SYSTEMD_DIR:-/etc/systemd/system}
+# Interpreter for the busy check (changed by the tests only).
+BUSY_CHECK_PYTHON=${BUSY_CHECK_PYTHON:-python3}
 HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
 # Files and folders that exist only on the server, copied from the live
 # backend release into the new one when the package does not have them.
@@ -114,7 +119,7 @@ defining_file() {
     if grep -Eq "^[[:space:]]*$2=[^[:space:]]" "$file"; then found=$file; fi
   done < <(unit_files "$1")
   [[ -n $found ]] || die "$1: no unit file sets $2"
-  [[ $found == /etc/systemd/system/* ]] || die "$1: $2 is set in $found, outside /etc/systemd/system"
+  [[ $found == "$SYSTEMD_DIR"/* ]] || die "$1: $2 is set in $found, outside $SYSTEMD_DIR"
   printf '%s' "$found"
 }
 
@@ -209,13 +214,15 @@ service_env() {
 
 free_mb() { df -Pm "$BASE_DIR" | awk 'NR==2 {print $4}'; }
 
-# Prints why a backend restart must wait and returns 0, or returns 1 when
-# nothing is running. It fails safe: if the backend or any status endpoint
-# cannot be read, that counts as busy, so nothing is switched. A line that
-# starts with "batch " is a browser photo batch that is not complete yet;
-# the caller decides whether it is still moving.
+# Checks whether a backend restart must wait. It fails closed: only exit
+# code 10 with the single word IDLE as output means "nothing is running".
+# Any other result (a reason and exit 0, a crash, a kill, a missing
+# interpreter, any other exit code or output) means wait, so nothing is
+# switched. A reason that starts with "batch " is a browser photo batch that
+# is not complete yet; the caller decides whether it is still moving.
+BUSY_IDLE_EXIT=10
 backend_busy() {
-  BACKEND="$BACKEND_LOCAL_URL" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
+  BACKEND="$BACKEND_LOCAL_URL" WINDOW="$RECEIVING_WINDOW_MINUTES" "$BUSY_CHECK_PYTHON" - <<'PY'
 import json, os, sys, urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -314,7 +321,8 @@ def check():
            "/photo-progress/batches/current")
     if batch["batch_id"] and batch["completed"] < batch["total"]:
         busy(f"batch {batch['batch_id']} {batch['completed']}/{batch['total']}")
-    sys.exit(1)
+    print("IDLE")
+    sys.exit(10)
 
 try:
     main()
@@ -642,7 +650,15 @@ if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
   deadline=$((SECONDS + BUSY_WAIT_SECONDS))
   batch_seen=""
   batch_since=$SECONDS
-  while reason=$(backend_busy); do
+  while true; do
+    rc=0
+    reason=$(backend_busy) || rc=$?
+    if [[ $rc -eq $BUSY_IDLE_EXIT && $reason == IDLE ]]; then
+      break  # confirmed idle
+    fi
+    if [[ $rc -ne 0 || -z $reason || $reason == IDLE ]]; then
+      reason="the busy check did not confirm the backend is idle (exit code $rc)"
+    fi
     if [[ $reason == batch\ * ]]; then
       # A batch counts only while it moves: a failed or skipped photo never
       # completes, so one that stands still this long is treated as stopped.
@@ -657,7 +673,7 @@ if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
     fi
     (( SECONDS < deadline )) || die "still busy after ${BUSY_WAIT_SECONDS}s ($reason); nothing was switched. Run the workflow again later, or with skip busy check if the backend is down and this deploy is the fix."
     log "waiting: $reason"
-    sleep 15
+    sleep "$BUSY_POLL_SECONDS"
   done
 fi
 
