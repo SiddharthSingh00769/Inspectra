@@ -463,7 +463,8 @@ if ! flock -n 9; then
 fi
 
 # Install the helper that manual SSH deploys use to take the same lock.
-install -m 0755 -o "$APP_USER" -g "$APP_GROUP" /dev/stdin "$BASE_DIR/deploy-lock" <<EOF
+helper=$(mktemp "$BASE_DIR/.deploy-lock.XXXXXX")
+cat > "$helper" <<EOF
 #!/usr/bin/env bash
 # Holds the Inspectra deploy lock while you deploy by hand, so an automatic
 # deploy from GitHub waits until you finish. Installed by ec2-deploy.sh.
@@ -478,6 +479,9 @@ fi
 echo "Holding the deploy lock ($LOCK_FILE). Automatic deploys wait until you exit."
 if [ "\$#" -gt 0 ]; then "\$@"; else bash -i; fi
 EOF
+chmod 0755 "$helper"
+chown "$APP_USER:$APP_GROUP" "$helper"
+mv -f "$helper" "$BASE_DIR/deploy-lock"
 
 log "commit $DEPLOY_SHA, components: $DEPLOY_COMPONENTS"
 
