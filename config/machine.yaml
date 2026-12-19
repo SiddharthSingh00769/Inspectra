@@ -85,10 +85,11 @@ upload:
 cv:
   # OpenCV difference detection (inspection/defect_detection.py).
   # Tune with: python -m inspection.evaluate --sweep [--lighting-jitter]
-  # On 60 synthetic boards these settings found 98.6 % of defects with
-  # no false alarms, also under +/-15 % lighting changes (grey-only
-  # comparison: 84 %, and 100+ false alarms per board under lighting).
-  # Smallest difference (0-255) that can count as a defect.
+  # Bounded local motion in canonical pixels after global alignment.
+  local_alignment_px: 2.5
+  # Corroborate weaker differences with SSIM, edges and two image scales.
+  structural_comparison: true
+  # Base difference (0-255). Structural evidence can admit changes down to 65% of this.
   min_difference: 30
   # Allow small alignment differences around edges at the canonical scale.
   # Validate against the smallest defects the camera must detect.

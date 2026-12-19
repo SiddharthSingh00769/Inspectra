@@ -16,9 +16,10 @@ import cv2
 import numpy as np
 
 from inspection.preprocess import prepare_region, to_gray
+from inspection.local_comparison import local_reference, structural_evidence
 
 
-# Smallest grey-level difference (0-255) that can count as a defect.
+    # Base difference threshold. Structural corroboration can admit weaker pixels.
 MIN_DIFFERENCE = 30.0
 
 # Pixels this close to the edge of the aligned area are ignored:
@@ -66,6 +67,9 @@ class DetectionSettings:
     # any channel) the reference itself does not look like the board, and
     # the region is reported as such. 0 = not checked.
     max_reference_residual: float = 0.0
+    # Maximum residual motion after global alignment, in canonical pixels.
+    local_alignment_px: float = 0.0
+    structural_comparison: bool = False
 
     @classmethod
     def from_config(cls, config: Optional[dict]) -> "DetectionSettings":
@@ -137,11 +141,13 @@ def match_lighting(
         # millions of pixels of a full region (it returned a gain of 0.26
         # where the data's is 0.89), so every fit was rejected and lighting
         # was never matched on real-size regions.
-        y = target[valid].astype(np.float64)
-        x = source[valid].astype(np.float64)
+        stride = max(1, int(np.sqrt(valid.size / 75000)))
+        sample = np.s_[::stride, ::stride]
+        y = target[sample][valid[sample]].astype(np.float64)
+        x = source[sample][valid[sample]].astype(np.float64)
 
         # Clipped capture pixels say nothing about the mapping.
-        usable = (y > 2) & (y < 253)
+        usable = (y > 2) & (y < 253) & (x > 2) & (x < 253)
         x, y = x[usable], y[usable]
 
         if x.size < 100 or float(x.std()) < 1.0:
@@ -150,6 +156,8 @@ def match_lighting(
         gain, offset = np.polyfit(x, y, 1)
         residual = np.abs(gain * x + offset - y)
         keep = residual <= np.percentile(residual, 95)
+        if x[keep].std() < 1.0:
+            continue
         gain, offset = np.polyfit(x[keep], y[keep], 1)
 
         # Lighting changes are modest; a wild fit means something else
@@ -170,6 +178,60 @@ def match_lighting(
             adjusted[:, :, channel] = mapped
 
     return np.clip(adjusted, 0, 255).astype(np.uint8)
+
+
+def _match_shading(image, reference, mask):
+    """Fit gradual shading and diffuse highlights across the board.
+
+    Robust tile medians and a low-order surface avoid fitting individual
+    components, scratches or highlights. Preserve the original capture.
+    """
+    h, w = image.shape[:2]
+    if min(h, w) < 64:
+        return reference
+    src, dst = to_gray(reference), to_gray(image)
+    samples = []
+    for rows in np.array_split(np.arange(h), 8):
+        for cols in np.array_split(np.arange(w), 8):
+            tile = np.s_[rows[0]:rows[-1]+1, cols[0]:cols[-1]+1]
+            a, b = src[tile], dst[tile]
+            valid = (mask[tile] > 0) & (a > 5) & (a < 250) & (b > 5) & (b < 250)
+            if valid.sum() < 0.5 * valid.size:
+                continue
+            delta = b[valid].astype(np.int16) - a[valid]
+            u, v = cols.mean() / w - 0.5, rows.mean() / h - 0.5
+            samples.append((u, v, 1, u*u, v*v, u*v, np.median(delta)))
+    if len(samples) < 32:
+        return reference
+    samples = np.array(samples)
+    x, y = samples[:, :-1], samples[:, -1]
+    fit = np.linalg.lstsq(x, y, rcond=None)[0]
+    keep = np.abs(x @ fit - y) <= 6
+    if keep.mean() < 0.75:
+        return reference
+    fit = np.linalg.lstsq(x[keep], y[keep], rcond=None)[0]
+    if np.ptp(x @ fit) < 4:
+        return reference
+    dx, dy, offset, qx, qy, cross = fit.astype(np.float32)
+    u = np.arange(w, dtype=np.float32) / w - 0.5
+    v = np.arange(h, dtype=np.float32) / h - 0.5
+    field = offset + u * (dx + qx*u) + (v * (dy + qy*v))[:, None]
+    field += cross * v[:, None] * u
+    shift = np.clip(np.rint(field), -24, 24).astype(np.int16)
+    if reference.ndim == 3:
+        shift = shift[:, :, None]
+    return np.clip(reference.astype(np.int16) + shift, 0, 255).astype(np.uint8)
+
+
+def _difference_threshold(values, otsu, minimum):
+    # Estimate noise from typical pixels, not the largest defect. Cap
+    # Otsu's influence so a very bright spot cannot hide smaller changes.
+    sample = values[::max(1, values.size // 65536)].astype(np.float32)
+    median = float(np.median(sample))
+    mad = float(np.median(np.abs(sample - median)))
+    noise = min(median + 4.5 * 1.4826 * mad, minimum * 1.5)
+    floor = max(minimum, noise)
+    return max(floor, min(otsu, floor + 12))
 
 
 def _beyond(capture: np.ndarray, reference: np.ndarray, tolerance_px: int) -> np.ndarray:
@@ -233,7 +295,7 @@ class DefectDetectionResult:
     threshold_image: np.ndarray
     alignment_method: str
     alignment_score: float
-    # Threshold actually applied: max(Otsu, min_difference).
+    # Actual threshold after noise estimation and Otsu limiting.
     otsu_threshold: float
     alignment_transform: np.ndarray
     # False when the lighting model could not map the reference onto the
@@ -265,9 +327,8 @@ def detect_defects(
     Bounding boxes are returned in the aligned reference image's
     coordinate system as [x1, y1, x2, y2].
 
-    The difference threshold is Otsu's, but never below min_difference
-    grey levels: Otsu always splits an image in two, so on a clean
-    board it would otherwise turn sensor noise into candidates.
+    The pixel threshold uses robust noise and bounded Otsu. With structural
+    comparison, weaker changes also need SSIM and edge evidence.
 
     `settings` (default: DetectionSettings()) holds every tuning knob;
     the separate keyword arguments override single values.
@@ -319,12 +380,18 @@ def detect_defects(
         reference_view = to_gray(reference_view)
         aligned_view = to_gray(aligned_view)
 
+    if settings.local_alignment_px > 0:
+        reference_view = local_reference(aligned_view, reference_view, alignment.mask,
+                                         settings.local_alignment_px)
+
     lighting_fit = None
     if settings.match_lighting:
         lighting_fit = []
         reference_view = match_lighting(
             aligned_view, reference_view, alignment.mask, report=lighting_fit
         )
+        if lighting_fit and all(entry["applied"] for entry in lighting_fit):
+            reference_view = _match_shading(aligned_view, reference_view, alignment.mask)
 
     # A light blur stops sensor noise and sub-pixel misalignment from
     # showing up as differences.
@@ -374,13 +441,18 @@ def detect_defects(
         cv2.THRESH_BINARY + cv2.THRESH_OTSU,
     )
 
-    threshold = max(float(otsu_threshold), float(min_difference))
+    threshold = _difference_threshold(valid_pixels, float(otsu_threshold), float(min_difference))
 
-    # 4. Hysteresis threshold: a defect must reach `threshold` somewhere,
-    # but its extent is everything connected to it above min_difference,
-    # so a strong threshold does not clip the box.
-    strong = (difference >= threshold) & (valid_mask > 0)
-    weak = ((difference >= min_difference) & (valid_mask > 0)).astype(np.uint8)
+    del residual
+    # 4. Keep weak pixels connected to a strong seed. Skip the structural
+    # pass when even the largest difference is below its evidence floor.
+    if settings.structural_comparison and valid_pixels.max() >= .65 * min_difference:
+        strong, weak = structural_evidence(aligned_view, reference_view, difference,
+                                           threshold, min_difference, settings.edge_tolerance_px)
+    else:
+        strong, weak = difference >= threshold, difference >= min_difference
+    strong &= valid_mask > 0
+    weak = (weak & (valid_mask > 0)).astype(np.uint8)
 
     _, labels = cv2.connectedComponents(weak, connectivity=8)
     seeded = np.unique(labels[strong])
@@ -491,13 +563,6 @@ def detect_defects(
     )
 
 
-def _box_gap(a: list, b: list) -> int:
-    """Pixels of empty space between two boxes [x1, y1, x2, y2] (0 if they touch)."""
-    dx = max(0, max(a[0], b[0]) - min(a[2], b[2]))
-    dy = max(0, max(a[1], b[1]) - min(a[3], b[3]))
-    return max(dx, dy)
-
-
 def group_regions(regions: list[dict], gap_px: int) -> list[dict]:
     """
     Joins difference regions whose boxes are at most gap_px apart
@@ -514,9 +579,19 @@ def group_regions(regions: list[dict], gap_px: int) -> list[dict]:
             i = parent[i]
         return i
 
-    for i in range(len(regions)):
-        for j in range(i + 1, len(regions)):
-            if _box_gap(regions[i]["box"], regions[j]["box"]) <= gap_px:
+    # Sweep horizontally, then test Euclidean separation. Diagonal gaps
+    # longer than the physical tolerance should remain separate.
+    order = sorted(range(len(regions)), key=lambda i: regions[i]["box"][0])
+    for pos, i in enumerate(order):
+        a = regions[i]["box"]
+        for index in range(pos + 1, len(order)):
+            j = order[index]
+            b = regions[j]["box"]
+            dx = max(0, b[0] - a[2])
+            if dx > gap_px:
+                break
+            dy = max(0, a[1] - b[3], b[1] - a[3])
+            if dx*dx + dy*dy <= gap_px*gap_px:
                 parent[root(i)] = root(j)
 
     groups: dict[int, dict] = {}

@@ -54,17 +54,19 @@ def board_mask(
     others count as background.
     """
 
-    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+    # Lab channels are bytes. Look up the 256 possible squared differences
+    # instead of allocating two full RGB float arrays for a camera photo.
+    channels = cv2.split(cv2.cvtColor(image, cv2.COLOR_BGR2LAB))
     background = cv2.cvtColor(
         np.uint8([[list(background_bgr)]]), cv2.COLOR_BGR2LAB
     )[0, 0].astype(np.float32)
 
-    difference = lab - background
-    distance = np.sqrt(
-        (0.5 * difference[..., 0]) ** 2
-        + difference[..., 1] ** 2
-        + difference[..., 2] ** 2
-    )
+    values = np.arange(256, dtype=np.float32)
+    distance = cv2.LUT(channels[0], ((values - background[0]) * 0.5) ** 2)
+    for channel, reference in zip(channels[1:], background[1:]):
+        distance += cv2.LUT(channel, (values - reference) ** 2)
+    del channels
+    np.sqrt(distance, out=distance)
     distance = cv2.GaussianBlur(distance, (0, 0), max(0.5, 0.05 * px_per_mm))
 
     mask = (distance > colour_distance).astype(np.uint8) * 255

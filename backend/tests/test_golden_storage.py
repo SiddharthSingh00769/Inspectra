@@ -1,12 +1,51 @@
 """New PCB registrations retain only the straightened golden board."""
 
+import hashlib
+import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import cv2
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from backend import main
+
+
+def test_reused_board_id_refreshes_file_and_profile_even_at_same_size(tmp_path):
+    key = "boards/PCB-test/golden/golden_board.png"
+    path = tmp_path / key
+    path.parent.mkdir(parents=True)
+    first = np.full((200, 400, 3), 54, np.uint8)
+    second = np.full_like(first, 135)
+    raw = cv2.imencode(".png", first)[1].tobytes()
+    path.write_bytes(raw)
+    board = dict(board_id="PCB-test", created_at="first", width_mm=10, height_mm=5,
+                 profile_source="golden", golden={"board_key": key}, record_version=2)
+    with patch.object(main, "STORAGE_ROOT", tmp_path), patch.dict(main.boards, {"PCB-test": board}), \
+         patch.object(main.s3_client, "client") as client:
+        s3 = client.return_value
+        s3.head_object.return_value = dict(ContentLength=len(raw), ETag=hashlib.md5(raw).hexdigest())
+        assert main.design_profile(board).image.mean() == 54
+        main.design_profile(board)
+        assert s3.head_object.call_count == 1
+        s3.get_object.assert_not_called()
+
+        new = cv2.imencode(".png", second)[1].tobytes()
+        board["created_at"] = "second"
+        s3.head_object.return_value = dict(ContentLength=len(new), ETag=hashlib.md5(new).hexdigest())
+        s3.get_object.return_value = {"Body": io.BytesIO(new)}
+        assert main.design_profile(board).image.mean() == 135
+        assert path.read_bytes() == new
+        assert s3.get_object.call_count == 1
+
+        board["created_at"] = "third"
+        s3.head_object.side_effect = RuntimeError("offline")
+        with pytest.raises(main.HTTPException) as error:
+            main.design_profile(board)
+        assert error.value.status_code == 503
+        assert path.read_bytes() == new
 
 
 def test_registration_saves_only_straightened_image():

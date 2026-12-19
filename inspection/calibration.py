@@ -1,7 +1,7 @@
 """
 Camera calibration for Inspectra (M3), from photos of a checkerboard.
 
-Measures, for the Raspberry Pi camera at its working distance:
+Measures, for the stationary camera at its working distance:
 - lens distortion (camera matrix + distortion coefficients), so frames
   can be undistorted before they are compared with the golden board;
 - mm_per_px, the value camera.mm_per_px in config/machine.yaml needs.
@@ -9,23 +9,23 @@ Measures, for the Raspberry Pi camera at its working distance:
 How to calibrate:
 1. Print a checkerboard with a known square size (e.g. 10 x 7 squares
    of 2.0 mm; measure the print with a ruler or calipers).
-2. Lay it flat on the belt at the scan station and take 10-20 frames
-   with the machine's camera, moving/rotating it between shots so the
-   corners cover the whole frame. Keep one frame where it lies flat
-   and square to the camera: that one sets mm_per_px.
+2. Use the final camera mount, resolution and focus. Take 10-20 photos
+   with the pattern in different positions and tilted around both axes.
+   Keep one flat, square-on view at PCB surface height for scale.
 3. Run:
-       python -m inspection.calibration frames/*.png --pattern 9x6 --square-mm 2.0
+       python -m inspection.calibration frames --pattern 9x6 --square-mm 2.0 --scale-frame frames/flat.jpg
    (--pattern counts INNER corners: a 10 x 7 square board has 9 x 6.)
-4. Copy the printed mm_per_px into machine.yaml. The camera model is
-   saved to config/camera_calibration.yaml; the capture code on the Pi
-   applies it with undistort() to every frame before uploading it, so
-   references and inspection images are corrected alike.
+4. The backend uses config/camera_calibration.yaml automatically for raw
+   uploads at the calibrated resolution. Use a single camera and capture
+   mode. Do not pre-correct the images. Register new golden photos after
+   changing lenses, focus or calibration.
 """
 
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -116,7 +116,7 @@ def calibrate(
     after undistortion: square_mm / corner spacing in px.
     """
 
-    if square_mm <= 0:
+    if not np.isfinite(square_mm) or square_mm <= 0:
         raise CalibrationError("square_mm must be positive")
 
     sizes = {image.shape[:2] for image in images}
@@ -124,6 +124,8 @@ def calibrate(
         raise CalibrationError("All calibration frames must have the same size")
 
     height, width = sizes.pop()
+    if scale_image is not None and scale_image.shape[:2] != (height, width):
+        raise CalibrationError("The scale photo must match the calibration resolution")
     object_grid = np.zeros((pattern[0] * pattern[1], 3), np.float32)
     object_grid[:, :2] = np.mgrid[0:pattern[0], 0:pattern[1]].T.reshape(-1, 2) * square_mm
 
@@ -142,9 +144,14 @@ def calibrate(
             f"{len(image_points)} frame(s); need at least 3 (10+ is better)"
         )
 
-    rms, matrix, dist, _, _ = cv2.calibrateCamera(
+    rms, matrix, dist, rotations, _ = cv2.calibrateCamera(
         object_points, image_points, (width, height), None, None
     )
+    # Repeated square-on views can have small pixel errors but cannot
+    # reliably determine focal length. Check the pattern's plane normals.
+    normals = np.array([cv2.Rodrigues(r)[0][:, 2] for r in rotations])
+    if np.min(normals @ normals.T) > np.cos(np.deg2rad(10)):
+        raise CalibrationError("Use a wider range of checkerboard tilts around both axes")
 
     calibration = CameraCalibration(
         image_size=(width, height),
@@ -154,24 +161,32 @@ def calibrate(
         mm_per_px=None,
         frames_used=len(image_points),
     )
+    _validate_model(calibration)
 
     if scale_image is None:
         # The most square-on frame: least spread in corner spacing.
         def spread(points):
             grid = points.reshape(pattern[1], pattern[0], 2)
-            steps = np.linalg.norm(np.diff(grid, axis=1), axis=2)
+            steps = np.concatenate([np.linalg.norm(np.diff(grid, axis=i), axis=2).ravel()
+                                    for i in (0, 1)])
             return float(steps.std() / steps.mean())
 
         scale_image = detected[int(np.argmin([spread(p) for p in image_points]))]
 
-    corners = find_corners(undistort(scale_image, calibration), pattern)
-    if corners is not None:
-        calibration.mm_per_px = square_mm / corner_spacing_px(corners, pattern)
+    corners = find_corners(scale_image, pattern)
+    if corners is None:
+        raise CalibrationError("Checkerboard missing from the scale photo")
+    corrected = cv2.undistortPoints(corners, matrix, dist, P=matrix)
+    calibration.mm_per_px = square_mm / corner_spacing_px(corrected, pattern)
 
     return calibration
 
 
-_MAPS: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+@lru_cache(maxsize=1)
+def _maps(size, matrix, distortion):
+    # Key by values. A newly loaded profile may reuse an object's Python id.
+    k = np.asarray(matrix).reshape(3, 3)
+    return cv2.initUndistortRectifyMap(k, np.asarray(distortion), None, k, size, cv2.CV_16SC2)
 
 
 def undistort(image: np.ndarray, calibration: CameraCalibration) -> np.ndarray:
@@ -187,18 +202,8 @@ def undistort(image: np.ndarray, calibration: CameraCalibration) -> np.ndarray:
             f"{calibration.image_size[0]}x{calibration.image_size[1]} px"
         )
 
-    key = id(calibration)
-    if key not in _MAPS:
-        _MAPS[key] = cv2.initUndistortRectifyMap(
-            calibration.camera_matrix,
-            calibration.dist_coeffs,
-            None,
-            calibration.camera_matrix,
-            (width, height),
-            cv2.CV_16SC2,
-        )
-
-    map_x, map_y = _MAPS[key]
+    map_x, map_y = _maps((width, height), tuple(calibration.camera_matrix.ravel()),
+                         tuple(calibration.dist_coeffs.ravel()))
     return cv2.remap(image, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
 
@@ -221,7 +226,22 @@ def load_calibration(path: Path = DEFAULT_OUTPUT) -> Optional[CameraCalibration]
     if not path.is_file():
         return None
     with path.open(encoding="utf-8") as file:
-        return CameraCalibration.from_dict(yaml.safe_load(file))
+        try:
+            model = CameraCalibration.from_dict(yaml.safe_load(file))
+        except (KeyError, TypeError, ValueError, yaml.YAMLError) as exc:
+            raise CalibrationError("Invalid camera calibration file") from exc
+    _validate_model(model)
+    model.dist_coeffs = model.dist_coeffs.ravel()
+    return model
+
+
+def _validate_model(model: CameraCalibration) -> None:
+    k, d = model.camera_matrix, model.dist_coeffs
+    if (len(model.image_size) != 2 or any(type(n) is not int or n <= 0 for n in model.image_size)
+            or k.shape != (3, 3) or not np.isfinite(k).all() or min(k[0, 0], k[1, 1]) <= 0
+            or not np.allclose(k[2], [0, 0, 1]) or d.size not in (4, 5, 8, 12, 14)
+            or not np.isfinite(d).all() or not 0 <= model.rms_error_px <= 1.0):
+        raise CalibrationError("Check camera calibration parameters and reprojection error (maximum 1 px)")
 
 
 def parse_pattern(text: str) -> tuple[int, int]:
@@ -236,7 +256,7 @@ def parse_pattern(text: str) -> tuple[int, int]:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Calibrate the camera from checkerboard frames.")
-    parser.add_argument("frames", nargs="+", type=Path)
+    parser.add_argument("frames", nargs="+", type=Path, help="Checkerboard photos or a folder of photos")
     parser.add_argument("--pattern", type=parse_pattern, required=True,
                         help="inner corners, columns x rows, e.g. 9x6")
     parser.add_argument("--square-mm", type=float, required=True,
@@ -246,16 +266,30 @@ def main(argv=None) -> int:
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args(argv)
 
-    images = []
+    paths = []
     for path in args.frames:
-        image = cv2.imread(str(path))
+        if path.is_dir():
+            paths.extend(sorted(p for p in path.iterdir()
+                                if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"}))
+        else:
+            paths.append(path)
+    if not paths:
+        parser.error("No calibration photos found")
+    images = []
+    for path in paths:
+        image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
         if image is None:
             parser.error(f"cannot read {path}")
         images.append(image)
 
-    scale = cv2.imread(str(args.scale_frame)) if args.scale_frame else None
+    scale = cv2.imread(str(args.scale_frame), cv2.IMREAD_GRAYSCALE) if args.scale_frame else None
+    if args.scale_frame and scale is None:
+        parser.error(f"cannot read {args.scale_frame}")
 
-    calibration = calibrate(images, args.pattern, args.square_mm, scale)
+    try:
+        calibration = calibrate(images, args.pattern, args.square_mm, scale)
+    except (CalibrationError, cv2.error) as exc:
+        parser.error(str(exc))
     output = save_calibration(calibration, args.output)
 
     print(f"Frames used: {calibration.frames_used} of {len(images)}")

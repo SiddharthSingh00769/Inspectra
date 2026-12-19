@@ -9,6 +9,23 @@ from fastapi.testclient import TestClient
 
 from backend import main
 from backend.services.persistence import plan_from_dict
+from inspection.golden_reference import _locate_by_edges, analyse_golden
+
+
+def test_dark_board_with_interrupted_outline_on_textured_background():
+    gray = np.random.default_rng(2).normal(85, 30, (768, 1024)).clip(0, 255).astype(np.uint8)
+    photo = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    assert _locate_by_edges(photo) is None
+    cv2.rectangle(photo, (270, 225), (750, 545), (15, 15, 15), -1)
+    for x in range(320, 710, 40):
+        cv2.rectangle(photo, (x, 235), (x + 20, 265), (95, 95, 95), 2)
+    # Reflective components blend into the background at the right edge.
+    cv2.rectangle(photo, (420, 355), (630, 455), (97, 97, 97), -1)
+    cv2.rectangle(photo, (550, 285), (750, 400), (87, 87, 87), -1)
+    result = analyse_golden(photo, main.CAMERA, width_mm=21, height_mm=14)
+    assert result.located_by == "detected"
+    assert np.allclose(result.corners_px, [[270, 225], [750, 225], [750, 545], [270, 545]], atol=5)
+    assert _locate_by_edges(photo[:, 400:]) is None
 
 
 def test_whole_board_plan_spans_board_and_survives_persistence():

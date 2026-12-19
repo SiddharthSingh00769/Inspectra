@@ -7,7 +7,7 @@ pixel size, and the operator's width and height in mm.
 
 1. Find the board in the image (locate_board): its outline against the
    background (inspection/board_boundary.py); else, when the outline is
-   broken, the board's solder-mask colour; else, for an image cropped to
+   broken, straight edges or the board's solder-mask colour; else, for an image cropped to
    the board, the whole image, with a warning to check the preview. The
    board is cut out and straightened.
 2. Check it against the typed size (resolve_scale). Pixels have no
@@ -30,12 +30,14 @@ registration.
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional
+from itertools import product
+from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
 
-from inspection.board_boundary import estimate_boundary
+from inspection.board_boundary import estimate_boundary, straighten
+from inspection.calibration import CameraCalibration, undistort
 from inspection.scan_plan import CameraConfig
 
 # The typed width and height must match the board's proportions in the
@@ -373,7 +375,191 @@ def _locate_by_colour(image: np.ndarray, background) -> Optional[dict]:
     }
 
 
-def locate_board(image: np.ndarray, min_confidence: float = 0.8) -> dict:
+def _locate_by_edges(image: np.ndarray) -> Optional[dict]:
+    """Recover a rectangular assembly when shadows or texture break the colour mask."""
+    height, width = image.shape[:2]
+    if min(height, width) < 32:
+        return None
+    # Work at a consistent scale for line detection only. Always crop the
+    # original so resolution checks still use the native pixel count.
+    scale = min(1.5, 1024 / max(height, width))
+    small = cv2.resize(image, None, fx=scale, fy=scale,
+                       interpolation=cv2.INTER_AREA if scale <= 1 else cv2.INTER_CUBIC)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    lines = cv2.createLineSegmentDetector().detect(gray)[0]
+    if lines is None:
+        return None
+
+    # Discard short texture edges. Join nearby segments for grouping only,
+    # then measure the original segments so the crop doesn't grow.
+    length = max(10, round(max(gray.shape) * 0.022))
+    edges = np.zeros_like(gray)
+    for x, y, u, v in lines.reshape(-1, 4):
+        if math.hypot(x - u, y - v) >= length:
+            cv2.line(edges, (round(x), round(y)), (round(u), round(v)), 255)
+    gap = round(max(gray.shape) * 0.04) | 1
+    groups = cv2.dilate(edges, np.ones((gap, gap), np.uint8))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(groups)
+    candidates = []
+    for label in range(1, len(stats)):
+        if stats[label, cv2.CC_STAT_AREA] < 0.02 * gray.size:
+            continue
+        points = cv2.findNonZero((labels == label).astype(np.uint8) & edges)
+        centre, (w, h), angle = cv2.minAreaRect(points)
+        if w * h < 0.05 * gray.size or cv2.contourArea(cv2.convexHull(points)) < 0.90 * w * h:
+            continue
+        if abs(angle) > 45:
+            angle -= math.copysign(90, angle)
+            w, h = h, w
+        rotation = cv2.getRotationMatrix2D(centre, angle, 1)[:, :2]
+        offsets = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * (w / 2, h / 2)
+        corners = offsets @ rotation + centre
+        if np.any(corners < 2) or np.any(corners >= np.array(gray.shape[::-1]) - 2):
+            continue
+
+        # Require actual line coverage on each side, even where a connector
+        # interrupts the outline. A hull alone can bridge an entire missing side.
+        xy = (points.reshape(-1, 2) - centre) @ rotation.T
+        band = 0.065 * min(w, h)
+
+        def supported(axis, side, span):
+            along = xy[np.abs(xy[:, axis] - side) <= band, 1 - axis]
+            return np.unique(np.rint(along)).size >= 0.20 * span
+
+        if not all(supported(axis, sign * size / 2, span)
+                   for axis, size, span in ((0, w, h), (1, h, w)) for sign in (-1, 1)):
+            continue
+        # A component inside an already cropped board can also have four
+        # straight sides. Require a change in brightness or surface texture
+        # between the candidate and its immediate surroundings.
+        mask = np.zeros_like(gray)
+        cv2.fillConvexPoly(mask, np.rint(corners).astype(np.int32), 255)
+        ring = cv2.dilate(mask, np.ones((gap, gap), np.uint8)) > mask
+        inside = mask > 0
+        if abs(np.median(gray[inside]) - np.median(gray[ring])) < 25:
+            texture = cv2.absdiff(gray, cv2.GaussianBlur(gray, (7, 7), 1.5))
+            if np.median(texture[ring]) < 2 * max(2, np.median(texture[inside])):
+                continue
+        candidates.append((centre, (w, h), angle, corners))
+
+    if len(candidates) != 1:
+        return None
+    centre, size, angle, corners = candidates[0]
+    return {
+        "board_image": straighten(image, tuple(v / scale for v in centre),
+                                  tuple(v / scale for v in size), angle),
+        "located_by": "detected", "angle_deg": angle,
+        "corners_px": np.round(corners.astype(float) / scale, 1).tolist(),
+        "rectangularity": None, "warnings": [],
+    }
+
+
+def _texture_outline(image, min_confidence):
+    """Separate a smooth PCB from a similarly coloured woven belt by local texture."""
+    h, w = image.shape[:2]
+    scale = min(1.0, 1100 / max(h, w))
+    gray = cv2.cvtColor(cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY)
+    detail = cv2.absdiff(gray, cv2.GaussianBlur(gray, (7, 7), 1.4))
+    texture = cv2.blur(detail.astype(np.float32), (11, 11))
+    rim = max(5, min(gray.shape) // 30)
+    sides = (texture[:rim], texture[-rim:], texture[:, :rim], texture[:, -rim:])
+    floor = min(np.percentile(side, 20) for side in sides)
+    if floor < 4:
+        return None
+    smooth = (texture < 0.60 * floor).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19))
+    smooth = cv2.morphologyEx(smooth, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(smooth, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if sum(cv2.contourArea(c) > 0.05 * gray.size for c in contours) != 1:
+        return None
+    return _mask_outline(image, smooth, scale, min_confidence)
+
+
+def _adaptive_outline(image, min_confidence):
+    """Model a gradual backdrop colour change from samples along all four borders."""
+    h, w = image.shape[:2]
+    scale = min(1.0, 960 / max(h, w))
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    lab = _lab(cv2.GaussianBlur(small, (7, 7), 1.5))
+    rows, cols = lab.shape[:2]
+    rim = max(2, min(rows, cols) // 50)
+    border = np.ones((rows, cols), bool)
+    border[rim:-rim, rim:-rim] = False
+    y, x = np.nonzero(border)
+    samples = lab[border]
+    coords = np.column_stack((x / cols, y / rows, np.ones(len(y))))
+    fit = np.linalg.lstsq(coords, samples, rcond=None)[0]
+    error = np.linalg.norm(samples - coords @ fit, axis=1)
+    keep = error <= np.percentile(error, 80)
+    fit = np.linalg.lstsq(coords[keep], samples[keep], rcond=None)[0].astype(np.float32)
+    predicted = (fit[2] + (np.arange(cols, dtype=np.float32)[:, None] / cols) * fit[0]
+                 + (np.arange(rows, dtype=np.float32)[:, None, None] / rows) * fit[1])
+    distance = _distance(lab, predicted)
+    # Limit the effect of shadows, dust and texture on the cutoff.
+    cutoff = np.clip(np.percentile(distance[border], 95) + 6, 14, 45)
+    mask = (distance > cutoff).astype(np.uint8) * 255
+    return _mask_outline(image, mask, scale, min_confidence)
+
+
+def _mask_outline(image, mask, scale, min_confidence):
+    h, w = image.shape[:2]
+    rows, cols = mask.shape
+    boundary = estimate_boundary(
+        cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR), max(4, min(rows, cols) / 40),
+        (0, 0), [0, 0, 0], COLOUR_DISTANCE, min_confidence, 0.0,
+    )
+    if boundary.status != "ok":
+        return None
+    corners = np.float32(boundary.corners_px) / scale
+    if cv2.contourArea(corners) < 0.05 * h * w or np.any(corners < 1) or np.any(corners >= (w-1, h-1)):
+        return None
+    return _rectify(image, corners, boundary.angle_deg, boundary.rectangularity)
+
+
+def _rectify(image, corners, angle, rectangularity, *, edge_coordinates=False):
+    """Map the four observed corners to a rectangle without imposing a design's size."""
+    corners = np.float32(corners)
+    sides = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+    w, h = np.rint((sides[:2] + sides[2:]) / 2).astype(int)
+    if min(w, h) < 2 or not cv2.isContourConvex(corners) or np.any(
+        np.minimum(sides[:2], sides[2:]) < 0.75 * np.maximum(sides[:2], sides[2:])
+    ):
+        raise GoldenImageError("board_unclear", "Excessive perspective. Photograph the PCB from directly above.")
+    target = np.float32([[0, 0], [w-1, 0], [w-1, h-1], [0, h-1]])
+    if edge_coordinates:
+        target += np.float32([[-.5, -.5], [.5, -.5], [.5, .5], [-.5, .5]])
+    transform = cv2.getPerspectiveTransform(corners, target)
+    return {
+        "board_image": cv2.warpPerspective(image, transform, (int(w), int(h))),
+        "located_by": "detected", "angle_deg": angle,
+        "corners_px": corners.astype(float).round(1).tolist(),
+        "rectangularity": rectangularity, "warnings": [],
+    }
+
+
+def _check_sharpness(board):
+    """Look for focused detail inside the native crop, excluding the outer edge."""
+    gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
+    scale = min(1.0, 900 / max(gray.shape))
+    if scale < 1:
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    margin = max(1, min(gray.shape) // 40)
+    inside = gray[margin:-margin, margin:-margin]
+    if inside.size < 64:
+        raise GoldenImageError("low_resolution", "Too few board pixels to check focus")
+    detail = cv2.absdiff(inside, cv2.GaussianBlur(inside, (0, 0), 1.5))
+    if np.percentile(detail, 99.5) < 5:
+        raise GoldenImageError("blurred", "Too little sharp detail on the PCB. Check focus and lighting and retake the photo.")
+    # Large saturated patches cannot be restored by brightness correction.
+    # Detect the loss of detail without erasing individual shiny pads.
+    saturated = (inside >= 250).astype(np.uint8)
+    patch = max(15, round(min(inside.shape) * 0.12))
+    if saturated.mean() > 0.05 and cv2.blur(saturated.astype(np.float32), (patch, patch)).max() > 0.85:
+        raise GoldenImageError("glare", "A large highlight obscures the PCB. Diffuse the lighting and retake the photo.")
+
+
+def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
     """
     The board in the image: cut out and straightened. Raises
     GoldenImageError when no whole, rectangular board can be found.
@@ -389,8 +575,13 @@ def locate_board(image: np.ndarray, min_confidence: float = 0.8) -> dict:
     height, width = image.shape[:2]
     background, unlike = _border_background(image)
 
+    if min(height, width) < 32:
+        raise GoldenImageError("low_resolution", "Image too small to locate a PCB")
     if unlike > CROPPED_BORDER_SHARE:
-        # The border itself is mostly board.
+        candidate = _adaptive_outline(image, min_confidence) or _texture_outline(image, min_confidence)
+        if candidate is not None:
+            return candidate
+        _require_layout(image)
         return _cropped(image)
 
     # estimate_boundary works in mm; give it a nominal scale so its
@@ -410,6 +601,12 @@ def locate_board(image: np.ndarray, min_confidence: float = 0.8) -> dict:
                 "Only a small object was found; the board should fill most of the image",
             )
 
+        # Preserve the original resampling for square-on photographs.
+        corners = np.float32(boundary.corners_px)
+        edges = np.roll(corners, -1, axis=0) - corners
+        unit = edges / np.linalg.norm(edges, axis=1, keepdims=True)
+        if np.max(np.abs((unit * np.roll(unit, -1, axis=0)).sum(axis=1))) > 0.01:
+            return _rectify(image, corners, boundary.angle_deg, boundary.rectangularity)
         return {
             "board_image": boundary.board_image, "located_by": "detected",
             "angle_deg": boundary.angle_deg or 0.0,
@@ -417,13 +614,35 @@ def locate_board(image: np.ndarray, min_confidence: float = 0.8) -> dict:
             "rectangularity": boundary.rectangularity, "warnings": [],
         }
 
+    if boundary.status in ("low_confidence", "not_found"):
+        by_edges = _locate_by_edges(image)
+        adaptive = _adaptive_outline(image, min_confidence)
+        if adaptive is not None:
+            # A colour contour around one component must not displace a
+            # larger assembly supported by straight edges on all four sides.
+            if by_edges is None or (adaptive["rectangularity"] > 0.98 and
+                    adaptive["board_image"].size >= 0.9 * by_edges["board_image"].size):
+                return adaptive
+        if by_edges is not None:
+            return by_edges
+
+    textured = _texture_outline(image, min_confidence)
+    if textured is not None:
+        return textured
+
     # The outline is broken (dark parts on a dark background, connectors
     # overhanging the edge): find the board by its own colour.
     by_colour = _locate_by_colour(image, background)
     if by_colour is not None:
         return by_colour
 
-    if _colour_share(image, background) >= BOARD_IS_BACKGROUND:
+    share = _colour_share(image, background)
+    if share > 0.8 and boundary.status in ("incomplete", "unsupported"):
+        raise GoldenImageError("board_cut_off", "Only part of the board is visible. Leave a margin around all four sides.")
+    if share >= BOARD_IS_BACKGROUND:
+        # Sparse scratches and fabric can have high sharpness even in
+        # an empty frame. Require some long structural edges in this case.
+        _require_layout(image)
         # No board outline inside, yet the border colour covers much of
         # the image: most likely the board's own colour (the image is
         # cropped to the board). Said, so a wrong guess is seen.
@@ -452,6 +671,203 @@ def locate_board(image: np.ndarray, min_confidence: float = 0.8) -> dict:
         + "; ".join(boundary.reasons or ["unclear outline"]) + "). Use a plain, "
         "contrasting background, or crop the image to the board",
     )
+
+
+def _require_layout(image):
+    scale = min(1.0, 800 / max(image.shape))
+    view = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    lines = cv2.createLineSegmentDetector().detect(cv2.cvtColor(view, cv2.COLOR_BGR2GRAY))[0]
+    if lines is None or np.count_nonzero(
+        np.linalg.norm(np.diff(lines.reshape(-1, 2, 2), axis=1), axis=2) > 0.05 * max(view.shape)
+    ) < 3:
+        raise GoldenImageError("board_not_found", "No clear PCB outline or layout found. Check the framing and focus.")
+
+
+def _side_line(image, start, end, radius):
+    """Measure the dominant edge along one side, ignoring short protrusions."""
+    direction = (end - start) / np.linalg.norm(end - start)
+    normal = np.array([-direction[1], direction[0]])
+    along = np.linspace(.06, .94, 112, dtype=np.float32)
+    origins = start + along[:, None] * (end - start)
+    offsets = np.arange(-radius-2, radius+3, dtype=np.float32)
+    points = origins[:, None] + offsets[:, None] * normal
+    samples = cv2.remap(image, points, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    smooth = cv2.GaussianBlur(samples.astype(np.float32), (5, 1), 1)
+    gradient = np.linalg.norm(smooth[:, 2:] - smooth[:, :-2], axis=2)
+    i = np.arange(len(along))
+    j = 1 + gradient[:, 1:-1].argmax(axis=1)
+    left, peak, right = (gradient[i, j + step] for step in (-1, 0, 1))
+    # Interpolate the peak of each normal profile between pixel centres.
+    shift = .5 * (right-left) / np.maximum(2*peak-left-right, 1e-4)
+    distance = offsets[j+1] + shift
+    usable = peak >= 12
+    if usable.sum() < 55:
+        return None
+    # A connector can be the strongest edge locally. Only accept a straight
+    # line supported along the majority of the board, including both ends.
+    samples = origins + distance[:, None] * normal
+    vx, vy, x, y = cv2.fitLine(samples[usable], cv2.DIST_WELSCH, 0, .01, .001).ravel()
+    n = np.array([-vy, vx])
+    good = usable & (np.abs((samples - [x, y]) @ n) <= 1.75)
+    if good.sum() < 55 or np.ptp(along[good]) < .65 or abs(n @ direction) > .065:
+        return None
+    vx, vy, x, y = cv2.fitLine(samples[good], cv2.DIST_L2, 0, .01, .001).ravel()
+    return np.array([-vy, vx, vy*x - vx*y])
+
+
+class _SideFit(NamedTuple):
+    offset: float
+    slope: float
+    inliers: np.ndarray
+    line: np.ndarray
+
+
+def _substrate_lines(image, start, end, radius):
+    """Recover an interrupted side from exposed sections near either corner.
+
+    Return lines in preference order. A raised header can occupy more than
+    half the side, leaving only a shorter parallel section of substrate.
+    """
+    length = np.linalg.norm(end - start)
+    direction = (end - start) / length
+    normal = np.array([-direction[1], direction[0]])  # inward, clockwise corners
+    along = np.linspace(.06, .94, 192, dtype=np.float32)
+    origins = start + along[:, None] * (end - start)
+    offsets = np.arange(-radius-5, radius+6, dtype=np.float32)
+    samples = cv2.remap(image, origins[:, None] + offsets[:, None] * normal,
+                        None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    smooth = cv2.GaussianBlur(samples.astype(np.float32), (0, 0),
+                              max(1, radius * .04), sigmaY=2.5)
+    step = max(1, round(radius * .05))
+    gradient = np.linalg.norm(smooth[:, 2*step:] - smooth[:, :-2*step], axis=2)
+    positions = offsets[step:-step]
+    # Prefer the outer transition when a bright rim gives two similar peaks.
+    peaks = ((gradient == cv2.dilate(gradient, np.ones((1, 5), np.uint8)))
+             & (positions >= -.4 * radius) & (positions <= radius))
+    cutoff = np.maximum(26, .9 * (gradient * peaks).max(axis=1, keepdims=True))
+    j = (peaks & (gradient >= cutoff)).argmax(axis=1)
+    usable = j > 0
+    i = np.arange(len(j))
+    j = np.clip(j, 1, gradient.shape[1]-2)
+    left, peak, right = (gradient[i, j+k] for k in (-1, 0, 1))
+    distance = positions[j] + .5 * (right-left) / np.maximum(2*peak-left-right, 1e-4)
+    x = along - .5
+    tolerance = max(1.6, radius * .06)
+
+    def fit(region, separation):
+        # Median pairwise slope resists outliers. Refit on inliers across
+        # the entire side, including separated sections of the same edge.
+        u, v = x[usable & region], distance[usable & region]
+        dx = u[:, None] - u
+        pairs = dx > separation
+        if not pairs.any():
+            return None
+        slope = np.median((v[:, None] - v)[pairs] / dx[pairs])
+        mid = np.median(v - slope*u)
+        for _ in range(3):
+            good = usable & (np.abs(distance - mid - slope*x) < tolerance)
+            if good.mean() < .18:
+                return None
+            slope, mid = np.polyfit(x[good], distance[good], 1)
+        if abs(slope) > .055 * length or abs(mid) + .5*abs(slope) > 1.3 * radius:
+            return None
+        n = normal - direction * (slope / length)
+        line = np.append(n, -n @ ((start + end) / 2) - mid)
+        return _SideFit(mid, slope, good, line)
+
+    def stepped(outer, inner):
+        return (inner.offset - outer.offset > 4 * tolerance
+                and abs(outer.offset) < .5 * radius
+                and abs(outer.slope - inner.slope) < .035 * length
+                and (outer.inliers | inner.inliers).mean() > .65)
+
+    first, last = fit(x < -.12, .12), fit(x > .12, .12)
+    if first is not None and last is not None:
+        outer, inner = sorted((first, last), key=lambda item: item.offset)
+        if (stepped(outer, inner)
+                and (first.inliers & (x < -.12)).mean() > .20
+                and (last.inliers & (x > .12)).mean() > .20):
+            return [inner.line, outer.line]
+
+    # A central connector leaves two short strips of exposed substrate.
+    ends = fit(np.abs(x) > .32, .6)
+    if (ends is not None and (ends.inliers & (x < -.2)).mean() > .09
+            and (ends.inliers & (x > .2)).mean() > .09):
+        centre = fit(np.abs(x) < .15, .10)
+        if centre is not None and stepped(centre, ends):
+            return [ends.line, centre.line]
+
+    # A single line must have support at both ends. Avoid fitting a diagonal
+    # across two different levels of a stepped edge.
+    full = fit((np.abs(x) > .15) & (np.abs(distance) < .75 * radius), .45)
+    if full is not None and full.inliers.mean() > .45 and np.ptp(x[full.inliers]) > .65:
+        return [full.line]
+    return []
+
+
+def _outline(lines, corners, limit, image_size):
+    intersections = np.array([np.cross(lines[i-1], line) for i, line in enumerate(lines)])
+    if np.any(np.abs(intersections[:, 2]) < 1e-5):
+        return None
+    refined = intersections[:, :2] / intersections[:, 2:]
+    if (np.any(refined < 0) or np.any(refined >= image_size)
+            or np.max(np.abs(refined - corners)) > limit
+            or not cv2.isContourConvex(np.float32(refined))):
+        return None
+    return refined
+
+
+def locate_board(image: np.ndarray, min_confidence: float = 0.8, *,
+                 expected_aspect=None, allow_turns=False) -> dict:
+    """Refine the selected outline on the original photo at native resolution."""
+    found = _coarse_board(image, min_confidence)
+    if found["located_by"] == "cropped":
+        return found
+    corners = np.float32(found["corners_px"])
+    radius = int(np.clip(min(found["board_image"].shape[:2]) * .058, 4, 72))
+    options = []
+    for a, b in zip(corners, np.roll(corners, -1, axis=0)):
+        line = _side_line(image, a, b, radius)
+        choices = _substrate_lines(image, a, b, radius)
+        if line is not None and len(choices) < 2:
+            choices = [line]
+        options.append(choices or [np.cross(np.append(a, 1), np.append(b, 1))])
+
+    # Dimensions can disambiguate observed edges only. Never manufacture
+    # a missing side from the entered size or stretch a crop to that size.
+    candidates = []
+    for lines in product(*options):
+        outline = _outline(lines, corners, 1.3 * radius, image.shape[1::-1])
+        if outline is not None:
+            candidates.append(outline)
+    if not candidates:
+        return found
+    refined = candidates[0]
+    if expected_aspect and math.isfinite(expected_aspect) and len(candidates) > 1:
+        def mismatch(points):
+            lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
+            w, h = np.rint((lengths[:2] + lengths[2:]) / 2)
+            ratio = w / h
+            error = abs(ratio / expected_aspect - 1)
+            return min(error, abs(ratio * expected_aspect - 1)) if allow_turns else error
+
+        if mismatch(refined) > ASPECT_TOLERANCE:
+            best = min(candidates, key=mismatch)
+            if mismatch(best) <= ASPECT_TOLERANCE:
+                refined = best
+    if np.max(np.abs(refined - corners)) < .15:
+        return found
+    # Edge locations describe pixel boundaries. Warp the first and last
+    # pixel centres, otherwise even an exact rectangle is stretched by 1 px.
+    sides = np.roll(refined, -1, axis=0) - refined
+    angle = math.degrees(math.atan2(*((sides[0] - sides[2])[::-1])))
+    result = _rectify(image, refined, angle, found["rectangularity"], edge_coordinates=True)
+    if refined is not candidates[0]:
+        result["warnings"].append(
+            "Several edges were visible. The selected outline matches the supplied proportions. "
+            "Check the preview for protruding connectors."
+        )
+    return result
 
 
 # --------------------------------------------------------------- scale
@@ -557,7 +973,9 @@ def check_resolution(analysis: "GoldenAnalysis", camera: CameraConfig) -> None:
 
 def analyse_golden(image: np.ndarray, camera: CameraConfig,
                    width_mm=None, height_mm=None,
-                   min_confidence: float = 0.8) -> GoldenAnalysis:
+                   min_confidence: float = 0.8, allow_turns: bool = False,
+                   calibration: Optional[CameraCalibration] = None,
+                   design_aspect: Optional[float] = None) -> GoldenAnalysis:
     """
     Locates the board (locate_board), checks its proportions against the
     typed size and the image's detail at that size (resolve_scale,
@@ -571,11 +989,34 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     if image is None or image.ndim != 3:
         raise GoldenImageError("invalid_image", "The file could not be read as a colour image")
 
-    located = locate_board(image, min_confidence)
+    corrected = calibration is not None and calibration.image_size == image.shape[1::-1]
+    if corrected:
+        image = undistort(image, calibration)
+    if width_mm and height_mm and width_mm > 0 and height_mm > 0:
+        design_aspect = width_mm / height_mm
+    located = locate_board(image, min_confidence, expected_aspect=design_aspect,
+                           allow_turns=allow_turns)
+    if corrected:
+        # The dashboard draws the outline over the original uploaded photo.
+        k = calibration.camera_matrix
+        rays = cv2.undistortPoints(np.float64(located["corners_px"]), k, None).reshape(-1, 2)
+        raw, _ = cv2.projectPoints(np.column_stack((rays, np.ones(4))), np.zeros(3),
+                                   np.zeros(3), k, calibration.dist_coeffs)
+        located["corners_px"] = raw.reshape(-1, 2).round(2).tolist()
+    elif calibration is not None:
+        located["warnings"].append("Photo resolution differs from camera calibration. Lens correction skipped.")
     board = located["board_image"]
+    _check_sharpness(board)
     board_px = (board.shape[1], board.shape[0])
 
-    scale = resolve_scale(board_px, width_mm, height_mm)
+    try:
+        scale = resolve_scale(board_px, width_mm, height_mm)
+    except GoldenImageError as exc:
+        if not allow_turns or exc.code != "size_mismatch":
+            raise
+        # The operator may supply registered dimensions for a sideways
+        # capture. Keep measurements in photo coordinates until matching.
+        scale = resolve_scale(board_px, height_mm, width_mm)
     if scale is None:
         scale = {"width_mm": None, "height_mm": None, "px_per_mm_x": None,
                  "px_per_mm_y": None, "scale_source": None}

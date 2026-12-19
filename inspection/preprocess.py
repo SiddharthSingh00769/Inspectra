@@ -263,7 +263,7 @@ def warp(image: np.ndarray, transform: np.ndarray, size: tuple, flags: int) -> n
 
 def _homography(src, dst, method, ransacReprojThreshold):
     matrix, inliers = cv2.findHomography(src, dst, method, ransacReprojThreshold)
-    if matrix is None:
+    if matrix is None or abs(matrix[2, 2]) < 1e-9:
         return None, None
     matrix = matrix / matrix[2, 2]
     if max(abs(matrix[2, 0]), abs(matrix[2, 1])) > MAX_PERSPECTIVE:
@@ -356,8 +356,19 @@ def _align_features(
             candidate, candidate_inliers = estimate(
                 src, dst, method=cv2.RANSAC, ransacReprojThreshold=3.0
             )
-        if candidate is None or candidate_inliers is None:
+        if candidate is None or candidate_inliers is None or not np.isfinite(candidate).all():
             continue
+        support = candidate_inliers.ravel() > 0
+        if support.sum() < min_inliers:
+            continue
+        if model == "homography":
+            # A single chip can supply many matches yet say little about
+            # perspective at the opposite edge of the board.
+            h, w = reference.shape[:2]
+            if cv2.contourArea(cv2.convexHull(dst[support])) < 0.12 * w * h:
+                continue
+            if abs(candidate[2, 0]) * w + abs(candidate[2, 1]) * h > 0.12:
+                continue
         if not plausible_transform(candidate[:2] if candidate.shape == (3, 3) else candidate):
             continue
         predicted = apply_transform(src, candidate)
@@ -376,6 +387,46 @@ def _align_features(
         return None
 
     return transform, float(inlier_count)
+
+
+def match_photo_features(moving, reference, min_inliers=25):
+    """Fallback for real photographs with different focus or reflections.
+
+    Fit at a bounded scale, then map the transform back to native pixels.
+    Count only distinctive matches spread across the board.
+    """
+    h, w = reference.shape[:2]
+    if moving.shape[:2] != (h, w) or min(h, w) < 64:
+        return None
+    scale = min(1, 480 / max(w, h))
+    size = (round(w * scale), round(h * scale))
+    sift = cv2.SIFT_create(nfeatures=1200, contrastThreshold=0.02)
+    features = [sift.detectAndCompute(cv2.resize(to_gray(image), size, interpolation=cv2.INTER_AREA), None)
+                for image in (moving, reference)]
+    (kp, desc), (ref_kp, ref_desc) = features
+    if min(len(kp), len(ref_kp)) < min_inliers:
+        return None
+    pairs = cv2.BFMatcher().knnMatch(desc, ref_desc, k=2)
+    matches = [m for m, n in pairs if m.distance < 0.78 * n.distance]
+    if len(matches) < min_inliers:
+        return None
+    src = np.float32([kp[m.queryIdx].pt for m in matches])
+    dst = np.float32([ref_kp[m.trainIdx].pt for m in matches])
+    matrix, inliers = cv2.estimateAffine2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=3)
+    if matrix is None or not plausible_transform(matrix):
+        return None
+    support = np.unique(dst[inliers.ravel() > 0], axis=0)
+    if len(support) < max(min_inliers, 0.3 * len(matches)):
+        return None
+    if cv2.contourArea(cv2.convexHull(support)) < 0.18 * size[0] * size[1]:
+        return None
+    # Reject a large shift, even if a repeating connector pattern matches.
+    if np.any(np.abs(matrix[:, 2]) > np.array(size) * 0.1):
+        return None
+    sx, sy = size[0] / w, size[1] / h
+    resize = np.array([[sx, 0, (sx-1)/2], [0, sy, (sy-1)/2], [0, 0, 1]])
+    native = np.linalg.inv(resize) @ np.vstack((matrix, [0, 0, 1])) @ resize
+    return native[:2], len(support), len(matches)
 
 
 def _locate_reference_window(
@@ -447,7 +498,7 @@ def _align_ecc(
     except cv2.error:
         return None
 
-    if correlation < min_correlation:
+    if not math.isfinite(correlation) or correlation < min_correlation or not plausible_transform(warp):
         return None
 
     # ECC's warp maps reference pixels to window pixels; shift it to
@@ -497,6 +548,12 @@ def align(
     method = "features"
 
     if result is None:
+        photo = match_photo_features(moving_gray, reference_gray, min_inliers)
+        if photo is not None:
+            result = photo[:2]
+            method = "sift"
+
+    if result is None:
         result = _align_ecc(
             moving_gray,
             reference_gray,
@@ -526,6 +583,8 @@ def align(
         size,
         cv2.INTER_NEAREST
     )
+    if cv2.countNonZero(mask) < 0.90 * mask.size:
+        raise AlignmentError("Alignment leaves over 10% of the golden image uncovered")
 
     return Alignment(
         image=aligned,

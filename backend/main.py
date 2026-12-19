@@ -19,6 +19,7 @@ from pathlib import Path
 from uuid import uuid4
 import base64
 import asyncio
+import hashlib
 import logging
 import math
 import os
@@ -53,6 +54,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from inspection.board_boundary import BoundaryEstimate  # noqa: E402
+from inspection.calibration import CalibrationError, load_calibration  # noqa: E402
 from inspection.board_identifier import (  # noqa: E402
     DesignProfile,
     IdentificationSettings,
@@ -486,6 +488,60 @@ def store_file(storage_key: str, data: bytes, required: bool = True) -> bool:
 ANNOTATED_CACHE_TTL_S = 24 * 60 * 60
 ANNOTATED_CACHE_SWEEP_INTERVAL_S = 60 * 60
 _annotated_cache_lock = threading.Lock()
+_golden_cache_locks = [threading.Lock() for _ in range(16)]
+_verified_golden = {}
+
+
+def golden_file(board: dict) -> Path:
+    """Verify each registration's local copy once, including after a restart.
+
+    A deleted PCB ID can be reused with exactly the same S3 key. Neither a
+    matching path nor a matching image size proves this is the right design.
+    """
+    golden = board["golden"]
+    key = golden["board_key"]
+    path = local_path(key)
+    version = (board["created_at"], board.get("record_version"), board["width_mm"],
+               board["height_mm"], golden.get("analysis"))
+
+    def stamp():
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+
+    # Concurrent first reads of the same key share one refresh.
+    with _golden_cache_locks[hash(path) % len(_golden_cache_locks)]:
+        if path.is_file() and _verified_golden.get(path) == (version, stamp()):
+            return path
+
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        try:
+            # Single-part S3 objects commonly have an MD5 ETag. Opaque or
+            # multipart tags simply trigger a fresh download on first use.
+            client = s3_client.client()
+            metadata = client.head_object(Bucket=s3_client.BUCKET_NAME, Key=key)
+            etag = metadata["ETag"].strip('"')
+            if (not path.is_file() or path.stat().st_size != metadata["ContentLength"]
+                    or hashlib.md5(path.read_bytes(), usedforsecurity=False).hexdigest() != etag):
+                # Pin the read to the object checked above. A concurrent
+                # re-registration must not silently swap in another image.
+                obj = client.get_object(Bucket=s3_client.BUCKET_NAME, Key=key, IfMatch=metadata["ETag"])
+                with obj["Body"] as body:
+                    data = body.read()
+                if (len(data) != metadata["ContentLength"] or
+                        cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR) is None):
+                    raise ValueError("Invalid golden image in S3")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary.write_bytes(data)
+                temporary.replace(path)
+            _verified_golden[path] = (version, stamp())
+            return path
+        except Exception as exc:
+            logger.warning("Could not verify golden image %s: %s", key, exc)
+            raise HTTPException(status_code=503, detail=(
+                f"Could not verify the golden image for {board['board_id']} in S3. Retry the photo."
+            )) from exc
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def cached_file(storage_key: str) -> Path:
@@ -1234,6 +1290,11 @@ def get_stored_file(storage_key: str):
     cache or S3."""
 
     try:
+        if storage_key.startswith("boards/") and storage_key.endswith("/golden/golden_board.png"):
+            board = current_designs().get(storage_key.split("/")[1])
+            if not board or (board.get("golden") or {}).get("board_key") != storage_key:
+                raise HTTPException(status_code=404, detail="Golden reference not found")
+            return FileResponse(golden_file(board))
         return FileResponse(cached_file(storage_key))
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="File not found")
@@ -1543,7 +1604,8 @@ def golden_response(golden: Optional[dict]) -> Optional[dict]:
     }
 
 
-async def analyse_upload(file: UploadFile, width_mm, height_mm):
+async def analyse_upload(file: UploadFile, width_mm, height_mm, *, allow_turns=False,
+                         design_aspect=None):
     """(analysis, contents, extension) of an uploaded golden image or
     inspection photo. The size, when given, is validated here
     (resolve_scale): positive, finite, and matching the board's
@@ -1551,17 +1613,30 @@ async def analyse_upload(file: UploadFile, width_mm, height_mm):
 
     contents, extension = await read_and_validate_image(file)
 
+    # Large camera photos must not block the server's event loop.
+    analysis = await run_in_threadpool(_analyse_image, contents, width_mm, height_mm,
+                                       allow_turns, design_aspect)
+    return analysis, contents, extension
+
+
+def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=None):
     image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     try:
-        analysis = analyse_golden(
+        calibration = load_calibration(CONFIG_PATH.with_name("camera_calibration.yaml"))
+    except (OSError, CalibrationError) as exc:
+        raise HTTPException(status_code=503, detail=f"Camera calibration unavailable: {exc}") from exc
+
+    try:
+        return analyse_golden(
             image, CAMERA, width_mm, height_mm,
             min_confidence=OVERVIEW_SETTINGS.min_boundary_confidence,
+            allow_turns=allow_turns,
+            calibration=calibration,
+            design_aspect=design_aspect,
         )
     except GoldenImageError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-
-    return analysis, contents, extension
 
 
 def design_features(analysis: GoldenAnalysis) -> tuple[DesignProfile, dict]:
@@ -1614,6 +1689,12 @@ def image_boundary(analysis: GoldenAnalysis) -> BoundaryEstimate:
     )
 
 
+def _same_design(cached: dict, board: dict) -> bool:
+    return all(cached.get(key) == board.get(key) for key in (
+        "record_version", "created_at", "width_mm", "height_mm", "profile_source", "golden", "references"
+    ))
+
+
 def current_designs() -> dict:
     """Read current cloud designs without removing boards used by active work."""
     try:
@@ -1628,11 +1709,9 @@ def current_designs() -> dict:
     with STATE_LOCK:
         for board_id, board in current.items():
             cached = boards.get(board_id)
-            if cached and cached.get("_profile") is not None and all(
-                cached.get(key) == board.get(key)
-                for key in ("record_version", "width_mm", "height_mm", "profile_source", "golden", "references")
-            ):
+            if cached and cached.get("_profile") is not None and _same_design(cached, board):
                 board["_profile"] = cached["_profile"]
+                board["_golden_stamp"] = cached.get("_golden_stamp")
     return current
 
 
@@ -1659,6 +1738,7 @@ def similar_designs(analysis: GoldenAnalysis, exclude: Optional[str] = None) -> 
             analysis.board_image, analysis.board_px[0] / width, boundary,
             design_profile(board), ID_SETTINGS,
             boundary_size_known=analysis.measured,
+            allow_turns=True,
         )
 
         if candidate.score >= ID_SETTINGS.unknown_score:
@@ -1687,12 +1767,12 @@ def board_preview(image: np.ndarray, max_width: int = 640) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(data.tobytes()).decode()
 
 
-def golden_report(analysis: GoldenAnalysis) -> dict:
+def golden_report(analysis: GoldenAnalysis, *, registration_features: Optional[dict] = None) -> dict:
     """Everything the registration screen shows about a golden image."""
 
     report = {
         "analysis": analysis.to_dict(),
-        "board_preview": board_preview(analysis.board_image),
+        "board_preview": board_preview(analysis.board_image) if registration_features is None else None,
         # Largest board the image has detail enough for, and the largest
         # it shows in the full detail boards are compared at, [w, h] mm.
         "max_inspectable_mm": [round(v, 1) for v in analysis.max_inspectable_mm(CAMERA)],
@@ -1712,7 +1792,7 @@ def golden_report(analysis: GoldenAnalysis) -> dict:
         report["plan_error"] = str(exc)
         return report
 
-    _, report["features"] = design_features(analysis)
+    report["features"] = registration_features if registration_features is not None else design_features(analysis)[1]
     report["similar_designs"] = similar_designs(analysis)
 
     if not report["features"]["distinctive"]:
@@ -1754,7 +1834,7 @@ async def analyze_golden(
 
     analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
 
-    return golden_report(analysis)
+    return await run_in_threadpool(golden_report, analysis)
 
 
 @app.post("/boards/golden", status_code=201)
@@ -1779,15 +1859,19 @@ async def register_from_golden(
         raise HTTPException(status_code=422, detail="Enter a PCB name")
 
     analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
+    return await run_in_threadpool(_register_golden, analysis, board_name, description)
 
-    report = golden_report(analysis)
+
+def _register_golden(analysis: GoldenAnalysis, board_name: str, description: Optional[str]):
+    """Keep duplicate checks, PNG encoding and cloud writes off the API loop."""
+    if not analysis.measured or analysis.scale_source != "user_dimensions":
+        raise HTTPException(status_code=422, detail="Enter the board's width and height in mm")
+
+    profile, features = design_features(analysis)
+    report = golden_report(analysis, registration_features=features)
 
     if report["plan_error"]:
         raise HTTPException(status_code=422, detail=report["plan_error"])
-
-    if not analysis.measured or analysis.scale_source != "user_dimensions":
-        # Never reached (both sides are required), kept as the guarantee.
-        raise HTTPException(status_code=422, detail="Enter the board's width and height in mm")
 
     description = (description or "").strip() or None
     width, height = round(analysis.width_mm, 2), round(analysis.height_mm, 2)
@@ -1809,7 +1893,6 @@ async def register_from_golden(
             raise ValueError("Could not encode golden_board.png")
         store_file(f"{golden_folder}/golden_board.png", encoded.tobytes())
 
-        profile, features = design_features(analysis)
         profile.board_id = board_id
 
         with STATE_LOCK:
@@ -1889,8 +1972,14 @@ def design_profile(board: dict) -> DesignProfile:
 
     golden = board.get("golden")
 
-    if profile is None and golden and board.get("profile_source") == "golden":
+    if golden and board.get("profile_source") == "golden":
+        path = golden_file(board)
+        stamp = path.stat()
+        if board.get("_golden_stamp") != (stamp.st_mtime_ns, stamp.st_size):
+            profile = None
+        board["_golden_stamp"] = (stamp.st_mtime_ns, stamp.st_size)
 
+    if profile is None and golden and board.get("profile_source") == "golden":
         # Straight from the whole-board golden image: no stitching.
         profile = DesignProfile.from_image(
             board["board_id"], board["width_mm"], board["height_mm"],
@@ -1898,6 +1987,13 @@ def design_profile(board: dict) -> DesignProfile:
         )
 
         board["_profile"] = profile
+        # Cloud snapshots are discarded after each request. Keep the
+        # extracted features only for an unchanged working design.
+        with STATE_LOCK:
+            cached = boards.get(board["board_id"])
+            if cached is not None and cached is not board and _same_design(cached, board):
+                cached["_profile"] = profile
+                cached["_golden_stamp"] = board["_golden_stamp"]
 
     if profile is None:
 
@@ -2450,7 +2546,7 @@ def create_inspection(request: InspectionCreate):
     return _create_inspection(request)
 
 
-def _create_inspection(request: InspectionCreate, whole_board: bool = False):
+def _create_inspection(request: InspectionCreate, whole_board: bool = False, *, selected_design=None):
 
     identification = None
     board_id = request.board_id
@@ -2503,7 +2599,7 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False):
             detail="Give board_id or identification_id"
         )
 
-    board = get_board_or_404(board_id)
+    board = selected_design if selected_design is not None else get_board_or_404(board_id)
 
     plan = whole_board_plan(board["width_mm"], board["height_mm"]) if whole_board else board_plan(board)
 
@@ -2550,6 +2646,10 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False):
         # Files whose S3 upload is still to be retried (annotated images).
         "pending_files": []
     }
+    if selected_design is not None:
+        # The worker must compare against the same design used in stage 2.
+        # Private fields stay in memory and are omitted from DynamoDB.
+        inspection_data["_selected_design"] = selected_design
 
     with STATE_LOCK:
 
@@ -2704,6 +2804,12 @@ def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False
     "alignment_failures".
     """
 
+    golden_image = load_stored_image(board["golden"]["board_key"]) if whole_board else None
+    if whole_board and board.get("_golden_stamp"):
+        current = local_path(board["golden"]["board_key"]).stat()
+        if (current.st_mtime_ns, current.st_size) != board["_golden_stamp"]:
+            raise ValueError("The golden reference changed during inspection. Resubmit the photo.")
+
     return inspect_regions(
         regions=[
             {
@@ -2713,7 +2819,7 @@ def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False
                 "scan_x_mm": region["planned_x_mm"],
                 "actual_scan_x_mm": region["scan_x_mm"],
                 "image": load_stored_image(region["s3_key"]),
-                "reference": load_stored_image(board["golden"]["board_key"]) if whole_board else load_reference_image(board, region["region_no"]),
+                "reference": golden_image if whole_board else load_reference_image(board, region["region_no"]),
                 "image_px_per_mm": region["px_per_mm"],
             }
             for region in region_images
@@ -2721,6 +2827,7 @@ def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False
         canonical_px_per_mm=CAMERA.canonical_px_per_mm,
         stitch=False,
         settings=CV_SETTINGS,
+        whole_board=whole_board,
     )
 
 
@@ -3035,7 +3142,7 @@ def process_inspection(inspection_id: str):
     inspection = inspections[inspection_id]
     live_token = inspection.get("_live_token")
 
-    board = boards[inspection["board_id"]]
+    board = inspection.get("_selected_design") or boards[inspection["board_id"]]
 
     region_images = [
         inspection["regions"][region_no]
@@ -3201,7 +3308,7 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 
         # CV compares every region with its golden reference, so all
         # references must be there before the run starts.
-        board = boards[inspection["board_id"]]
+        board = inspection.get("_selected_design") or boards[inspection["board_id"]]
 
         missing = [] if inspection.get("comparison_mode") == "whole_board" else [
             region_no
@@ -3244,15 +3351,33 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 # POST /inspections/from-photo
 # ============================================================
 
-def whole_board_photo(photo: GoldenAnalysis, board: dict) -> tuple[np.ndarray, list]:
+def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None) -> tuple[np.ndarray, list]:
     """Map the complete photographed board to the registered physical size."""
 
     width, height = board["width_mm"], board["height_mm"]
+    if orientation is None:
+        # A manually selected design still needs an orientation. Compare
+        # only with that design, never substitute a different PCB.
+        orientation = score_candidate(
+            photo.board_image, photo.board_px[0] / photo.provisional_size()[0],
+            image_boundary(photo), design_profile(board), ID_SETTINGS,
+            boundary_size_known=photo.measured, allow_turns=True,
+        )
+    degrees = orientation.rotation_deg
+    if orientation.rotation_margin < ID_SETTINGS.min_margin or orientation.score < ID_SETTINGS.unknown_score:
+        raise HTTPException(status_code=422, detail=(
+            "Cannot determine board orientation reliably. Check the selected PCB, "
+            "focus and lighting, then retake the photo."
+        ))
+    oriented = np.ascontiguousarray(np.rot90(photo.board_image, -(degrees // 90)))
     mapped = replace(
         photo, width_mm=width, height_mm=height,
-        px_per_mm_x=photo.board_px[0] / width, px_per_mm_y=photo.board_px[1] / height,
+        board_image=oriented, board_px=oriented.shape[1::-1],
+        px_per_mm_x=oriented.shape[1] / width, px_per_mm_y=oriented.shape[0] / height,
         scale_source="design", warnings=[],
     )
+    if degrees:
+        mapped.warnings.append(f"Rotated photo {degrees} degrees clockwise to match the golden board")
 
     try:
         check_resolution(mapped, CAMERA)
@@ -3452,13 +3577,24 @@ async def _inspect_from_photo(
 
     started = time_module.perf_counter()
 
-    analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
     cloud_designs = current_designs()
+    supplied_size = (width_mm, height_mm)
+    design_aspect = None
+    if board_id is not None:
+        if board_id not in cloud_designs:
+            raise HTTPException(status_code=404, detail="Registered PCB not found")
+        selected = cloud_designs[board_id]
+        # A selected design can use registration geometry on the first pass.
+        # Still validate any measurements supplied with the upload.
+        if supplied_size == (None, None):
+            width_mm, height_mm = selected["width_mm"], selected["height_mm"]
+        else:
+            design_aspect = selected["width_mm"] / selected["height_mm"]
+    analysis, contents, _ = await analyse_upload(file, width_mm, height_mm, allow_turns=True,
+                                                design_aspect=design_aspect)
 
     if board_id is not None:
         # The operator chose the design: identification is skipped.
-        if board_id not in cloud_designs:
-            raise HTTPException(status_code=404, detail="Registered PCB not found")
         result = None
         result_dict = {
             "result": "SKIPPED",
@@ -3476,6 +3612,7 @@ async def _inspect_from_photo(
             [design_profile(board) for board in candidates],
             ID_SETTINGS,
             boundary_size_known=analysis.measured,
+            allow_turns=True,
         )
         result_dict = result.to_dict()
 
@@ -3513,33 +3650,15 @@ async def _inspect_from_photo(
         result.board_id if result.result == "MATCH" else None
     )
 
-    selection_warnings = []
-    if board_id is not None:
-        # Only a warning: the board's proportions in the photo against the
-        # chosen design's (either way round).
-        board = cloud_designs[board_id]
-        photo_aspect = analysis.board_px[0] / analysis.board_px[1]
-        design_aspect = board["width_mm"] / board["height_mm"]
-        difference = min(abs(photo_aspect / design_aspect - 1), abs(photo_aspect * design_aspect - 1))
-        if difference > 0.1:
-            selection_warnings.append(
-                f"The board's proportions in the photo differ from {board_id}'s by "
-                f"{100 * difference:.0f}%: check that the right PCB type is selected"
-            )
-
-    response = {
-        "board_preview": board_preview(analysis.board_image),
-        "photo": analysis.to_dict(),
-    }
-
     if chosen is None:
         set_photo_progress(progress_token, "not_identified")
         update_live_photo(progress_token, "not_identified", identification_result=result_dict.get("result"))
         return {
             **identification_response(identification),
-            **response,
+            "board_preview": board_preview(analysis.board_image),
+            "photo": analysis.to_dict(),
             "inspection_id": None,
-            "warnings": list(analysis.warnings) + selection_warnings,
+            "warnings": list(analysis.warnings),
         }
 
     board = cloud_designs[chosen]
@@ -3553,12 +3672,22 @@ async def _inspect_from_photo(
 
     set_photo_progress(progress_token, "preparing_image")
     update_live_photo(progress_token, "preparing_image", board_id=chosen, board_name=board.get("board_name"))
-    image, detail_warnings = whole_board_photo(analysis, board)
+    registered_size = (board["width_mm"], board["height_mm"])
+    orientation = result.candidates[0] if result is not None else None
+    if (width_mm, height_mm) != registered_size:
+        # The identification crop can include protruding connectors. Locate
+        # the board again on the original upload using the golden dimensions.
+        analysis = await run_in_threadpool(_analyse_image, contents, *registered_size, True)
+        orientation = None  # Verify orientation on the final crop.
+    if supplied_size != registered_size:
+        analysis.scale_source = "design"
+    image, detail_warnings = whole_board_photo(analysis, board, orientation)
 
     with STATE_LOCK:
         identification["matched_board"] = board_response(board)
 
-    created = _create_inspection(InspectionCreate(identification_id=identification_id), whole_board=True)
+    created = _create_inspection(InspectionCreate(identification_id=identification_id),
+                                 whole_board=True, selected_design=board)
     inspection = inspections[created["inspection_id"]]
     inspection["_live_token"] = progress_token
 
@@ -3577,10 +3706,11 @@ async def _inspect_from_photo(
 
     return {
         **identification_response(identification),
-        **response,
+        "board_preview": board_preview(analysis.board_image),
+        "photo": analysis.to_dict(),
         "inspection_id": created["inspection_id"],
         "board_id": chosen,
-        "warnings": list(analysis.warnings) + selection_warnings + detail_warnings,
+        "warnings": list(dict.fromkeys([*analysis.warnings, *detail_warnings])),
     }
 
 

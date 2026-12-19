@@ -1,0 +1,309 @@
+"""Exercise photo geometry and comparison without cloud writes."""
+
+import cv2
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import main
+from inspection import calibration
+from inspection.board_identifier import DesignProfile, identify
+from inspection.calibration import CameraCalibration, save_calibration
+from inspection.defect_detection import detect_defects, group_regions
+from inspection.golden_reference import GoldenImageError, analyse_golden
+from inspection.local_comparison import local_reference, structural_evidence
+
+
+@pytest.fixture
+def board():
+    rng = np.random.default_rng(19)
+    board = np.full((480, 720, 3), [40, 110, 42], np.uint8)
+    for x, y in rng.integers([25, 25], [690, 455], size=(150, 2)):
+        cv2.rectangle(board, (x, y), (x + 14, y + 8), (70, 170, 210), -1)
+    cv2.putText(board, "U1", (70, 160), cv2.FONT_HERSHEY_SIMPLEX, 2, (220, 220, 220), 3)
+    return board
+
+
+def frame(board):
+    return cv2.copyMakeBorder(board, 70, 70, 70, 70, cv2.BORDER_CONSTANT, value=(185, 185, 185))
+
+
+@pytest.fixture
+def local_photo_client(tmp_path, monkeypatch):
+    # Exercise the real routes and PNG storage without cloud services.
+    monkeypatch.setattr(main, "STORAGE_ROOT", tmp_path)
+    monkeypatch.setattr(main, "CONFIG_PATH", tmp_path / "machine.yaml")
+    for name in ("boards", "inspections", "identifications", "_live_photo", "_photo_progress"):
+        monkeypatch.setattr(main, name, {})
+    monkeypatch.setattr(main, "TAKEN_BOARD_IDS", set())
+    monkeypatch.setattr(main, "current_designs", lambda: dict(main.boards))
+    monkeypatch.setattr(main, "golden_file", lambda board: main.local_path(board["golden"]["board_key"]))
+    for name in ("create_record", "save_record", "upload_file", "upload_stitched_image", "remove_board_files"):
+        monkeypatch.setattr(main, name, lambda *args, **kwargs: True)
+    monkeypatch.setattr(main.persistence, "create", lambda *args: None)
+    monkeypatch.setattr(main.persistence, "delete", lambda *args: None)
+    monkeypatch.setattr(main.notifications, "publish", lambda *args: None)
+    monkeypatch.setattr(main.iot_mqtt.link, "publish_result", lambda inspection: None)
+    monkeypatch.setattr(main, "ai_inspect", lambda *_: pytest.fail("Unexpected AI call"))
+    return TestClient(main.app)
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_same_upload_matches_registered_pixels(board, local_photo_client, monkeypatch, automatic):
+    raw = cv2.imencode(".png", frame(board))[1].tobytes()
+    files = {"file": ("board.png", raw, "image/png")}
+    client = local_photo_client
+    registered = client.post("/boards/golden", files=files,
+                             data={"board_name": "Test", "width_mm": 18, "height_mm": 12})
+    assert registered.status_code == 201, registered.text[:300]
+    board_id = registered.json()["board_id"]
+    golden = main.load_stored_image(main.boards[board_id]["golden"]["board_key"])
+
+    analyse = main._analyse_image
+    calls = []
+
+    def track(contents, width, height, *args, **kwargs):
+        assert contents == raw
+        calls.append((width, height))
+        photo = analyse(contents, width, height, *args, **kwargs)
+        if width is None:
+            # Simulate a preliminary outline including a few background pixels.
+            photo.board_image = np.roll(photo.board_image, 4, axis=0)
+        return photo
+
+    monkeypatch.setattr(main, "_analyse_image", track)
+    data = {} if automatic else {"board_id": board_id}
+    response = client.post("/inspections/from-photo", data=data, files=files)
+    assert response.status_code == 200, response.text[:300]
+    assert calls == ([(None, None), (18, 12)] if automatic else [(18, 12)])
+    assert response.json()["photo"]["scale_source"] == "design"
+    record = main.inspections[response.json()["inspection_id"]]
+    incoming = main.load_stored_image(record["regions"][1]["s3_key"])
+    assert np.array_equal(incoming, golden)
+    assert record["decision"] == "PASS"
+    assert not record["cv_candidates"]
+
+
+@pytest.mark.parametrize("turns", [0, 1, 2, 3])
+def test_orientation_before_physical_scaling(board, turns):
+    profile = DesignProfile.from_image("A", 18, 12, board, main.ID_SETTINGS)
+    photo = analyse_golden(frame(np.rot90(board, turns)), main.CAMERA, 18, 12, allow_turns=True)
+    found = identify(main.image_boundary(photo), photo.px_per_mm, [profile], main.ID_SETTINGS, allow_turns=True)
+    assert found.result == "MATCH"
+    assert found.candidates[0].rotation_deg == 90 * turns
+    design = {"width_mm": 18, "height_mm": 12, "_profile": profile}
+    for candidate in (None, found.candidates[0]):
+        image, _ = main.whole_board_photo(photo, design, candidate)
+        assert image.shape == board.shape
+        assert np.mean(cv2.absdiff(image, board)) < 8
+
+
+def test_ambiguous_orientation_stops_before_comparison(board):
+    symmetric = np.maximum(board, cv2.rotate(board, cv2.ROTATE_180))
+    profile = DesignProfile.from_image("A", 18, 12, symmetric, main.ID_SETTINGS)
+    photo = analyse_golden(frame(symmetric), main.CAMERA, 18, 12, allow_turns=True)
+    found = identify(main.image_boundary(photo), photo.px_per_mm, [profile], main.ID_SETTINGS, allow_turns=True)
+    assert found.result == "UNCERTAIN"
+    assert found.candidates[0].rotation_margin < main.ID_SETTINGS.min_margin
+    design = {"width_mm": 18, "height_mm": 12, "_profile": profile}
+    with pytest.raises(main.HTTPException) as error:
+        main.whole_board_photo(photo, design)
+    assert error.value.status_code == 422
+    assert "orientation" in error.value.detail
+
+
+def test_perspective_and_uneven_background(board):
+    frame = np.tile(np.linspace(52, 232, 1000, dtype=np.uint8)[None, :, None], (720, 1, 3))
+    corners = np.float32([[152, 115], [845, 98], [883, 592], [119, 601]])
+    transform = cv2.getPerspectiveTransform(np.float32([[0, 0], [719, 0], [719, 479], [0, 479]]), corners)
+    cv2.warpPerspective(board, transform, (1000, 720), dst=frame, borderMode=cv2.BORDER_TRANSPARENT)
+    photo = analyse_golden(frame, main.CAMERA)
+    assert np.allclose(photo.corners_px, corners, atol=6)
+    corrected = cv2.resize(photo.board_image, (720, 480))
+    assert np.mean(cv2.absdiff(corrected, board)) < 8
+
+
+def test_bad_photos_are_rejected(board):
+    for image in (cv2.GaussianBlur(board, (0, 0), 12), np.full_like(board, 123)):
+        with pytest.raises(GoldenImageError):
+            analyse_golden(frame(image), main.CAMERA)
+    board[150:350, 200:470] = 255
+    with pytest.raises(GoldenImageError, match="highlight"):
+        analyse_golden(frame(board), main.CAMERA)
+
+
+def test_diffuse_light_and_local_defect(board):
+    x = np.linspace(-1, 1, board.shape[1], dtype=np.float32)
+    shift = 15 * x + 12 * (1 - x*x)
+    capture = np.clip(board + shift[None, :, None], 0, 255).astype(np.uint8)
+    result = detect_defects(capture, board, 40, settings=main.CV_SETTINGS)
+    assert not result.defects
+    assert max(result.reference_residual) <= main.CV_SETTINGS.max_reference_residual
+    capture[118:148, 370:400] = 255
+    capture[350:366, 500:516] = 0
+    result = detect_defects(capture, board, 40, settings=main.CV_SETTINGS)
+    assert any(x <= 508 < r and y <= 358 < b for x, y, r, b in
+               (item["bbox_px"] for item in result.defects))
+
+
+def test_whole_board_distinguishes_poor_capture_from_local_damage(board, monkeypatch):
+    images = {"golden": board}
+    monkeypatch.setattr(main, "load_stored_image", images.__getitem__)
+    region = dict(region_no=1, scan_x_mm=0, planned_x_mm=0, s3_key="incoming", px_per_mm=40)
+    design = {"golden": {"board_key": "golden"}}
+
+    def check(incoming):
+        images["incoming"] = incoming
+        result = main.cv_inspect([region], design, whole_board=True)
+        assert not result["alignment_failures"]
+        decision, reasons = main.decide([], result["defects"], [], result["reference_mismatches"])
+        return decision, reasons, result["defects"]
+
+    assert check(board.copy()) == ("PASS", [], [])
+
+    # A strong shadow on one half and glare on the other affect the whole surface.
+    shift = np.where(np.arange(board.shape[1]) < board.shape[1] // 2, -55, 55)
+    uneven = np.clip(board + shift[None, :, None], 0, 255).astype(np.uint8)
+    decision, reasons, defects = check(uneven)
+    assert decision == "REVIEW" and not defects
+    assert "retake" in reasons[0]
+
+    # A large but localized change also raises the residual check. Keep the defect.
+    damaged = board.copy()
+    damaged[100:350, 200:450] = 210
+    decision, reasons, defects = check(damaged)
+    assert decision == "FAIL" and defects
+    assert any("golden reference" in reason for reason in reasons)
+
+
+def test_protruding_connector_and_subpixel_edges(board):
+    photo = frame(board)
+    photo[250:365, 790:832] = 10
+    result = analyse_golden(photo, main.CAMERA, 18, 12)
+    assert result.board_px == (720, 480)
+    assert np.allclose(result.corners_px, [[69.5, 69.5], [789.5, 69.5],
+                                           [789.5, 549.5], [69.5, 549.5]], atol=.25)
+
+
+@pytest.mark.parametrize("left,right", [(32, 496), (304, 768), (144, 656)])
+def test_long_headers_leave_short_sections_of_substrate(board, left, right):
+    body = cv2.resize(board, (800, 540))
+    photo = cv2.copyMakeBorder(body, 160, 160, 160, 160, cv2.BORDER_CONSTANT,
+                               value=(212, 212, 212))
+    for start, stop in [(136, 198), (662, 724)]:
+        photo[start:stop, 160+left:160+right] = 10
+    registered = analyse_golden(photo, main.CAMERA, 40, 27)
+    assert np.allclose(registered.board_px, (800, 540), atol=2)
+    assert np.allclose(registered.corners_px, [[159.5, 159.5], [959.5, 159.5],
+                                               [959.5, 699.5], [159.5, 699.5]], atol=2)
+    incoming = analyse_golden(np.rot90(photo), main.CAMERA, allow_turns=True,
+                              design_aspect=40/27)
+    assert not incoming.measured
+    assert np.allclose(incoming.board_px, (540, 800), atol=2)
+    automatic = analyse_golden(photo, main.CAMERA)
+    assert automatic.board_px == registered.board_px
+    # With two plausible edges a matching design can select the other
+    # observed outline. It must still retain the native pixel dimensions.
+    other = analyse_golden(photo, main.CAMERA, allow_turns=True, design_aspect=40/29.5)
+    assert np.allclose(other.board_px, (800, 588), atol=2)
+    assert any("Several edges" in warning for warning in other.warnings)
+    with pytest.raises(GoldenImageError) as exc:
+        analyse_golden(photo, main.CAMERA, 40, 34)
+    assert exc.value.code == "size_mismatch"
+
+
+def test_dimensions_cannot_override_a_clear_outline(board):
+    with pytest.raises(GoldenImageError) as exc:
+        analyse_golden(frame(board), main.CAMERA, 18, 12.5)
+    assert exc.value.code == "size_mismatch"
+
+
+def test_calibration_from_folder_requires_distinct_views(tmp_path):
+    pattern = np.indices((7, 10)).sum(axis=0) % 2
+    target = np.kron(pattern * 255, np.ones((64, 64))).astype(np.uint8)
+    k = np.float64([[800, 0, 400], [0, 800, 300], [0, 0, 1]])
+    world = np.float32([[-50, -35, 0], [50, -35, 0], [50, 35, 0], [-50, 35, 0]])
+    pixels = np.float32([[0, 0], [639, 0], [639, 447], [0, 447]])
+    poses = [(0, 0), (.4, 0), (-.4, 0), (0, .4), (0, -.4), (.2, .3), (-.2, -.3), (.3, -.3)]
+    for index, (a, b) in enumerate(poses):
+        projected, _ = cv2.projectPoints(world, np.float64([a, b, 0]),
+                                         np.float64([0, 0, 200]), k, None)
+        transform = cv2.getPerspectiveTransform(pixels, projected)
+        view = cv2.warpPerspective(target, transform, (800, 600), borderValue=180)
+        assert cv2.imwrite(str(tmp_path / f"{index}.png"), view)
+    output = tmp_path / "camera.yaml"
+    flat = str(tmp_path / "0.png")
+    args = ["--pattern", "9x6", "--square-mm", "10", "--scale-frame", flat, "--output", str(output)]
+    assert calibration.main([str(tmp_path), *args]) == 0
+    profile = calibration.load_calibration(output)
+    assert profile.frames_used == len(poses)
+    assert profile.mm_per_px == pytest.approx(.25, abs=.005)
+    saved = output.read_bytes()
+    with pytest.raises(SystemExit):
+        calibration.main([flat] * 4 + args)
+    assert output.read_bytes() == saved
+
+
+def test_similar_coloured_textured_belt(board):
+    noise = np.random.default_rng(6).normal(0, 50, (740, 1040, 1))
+    photo = np.clip(noise + [40, 110, 42], 0, 255).astype(np.uint8)
+    with pytest.raises(GoldenImageError):
+        analyse_golden(photo, main.CAMERA)
+    photo[130:610, 160:880] = board
+    result = analyse_golden(photo, main.CAMERA, 18, 12)
+    assert result.located_by == "detected"
+    assert np.allclose(result.board_px, [720, 480], atol=5)
+
+
+def test_calibrated_upload_corrects_lens_and_preserves_preview_coordinates(board, tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "CONFIG_PATH", tmp_path / "machine.yaml")
+    k = np.array([[720., 0, 430], [0, 720., 310], [0, 0, 1.]])
+    d = np.array([-.20, .02, 0., 0., 0.])
+    calibration = CameraCalibration((860, 620), k, d, .25, None, 12)
+    save_calibration(calibration, tmp_path / "camera_calibration.yaml")
+    grid = np.indices((620, 860), dtype=np.float32)[::-1].transpose(1, 2, 0).copy()
+    sampling = cv2.undistortPoints(grid.reshape(-1, 2), k, d, P=k).reshape(grid.shape)
+    distorted = cv2.remap(frame(board), sampling, None, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    raw = cv2.imencode(".png", distorted)[1].tobytes()
+    for allow_turns in (False, True):
+        result = main._analyse_image(raw, 18, 12, allow_turns)
+        assert result.board_px == (720, 480)
+        assert np.mean(cv2.absdiff(result.board_image, board)) < 2
+        assert np.allclose(result.corners_px[0], (95, 86), atol=1)
+    other = analyse_golden(frame(board), main.CAMERA,
+                           calibration=main.replace(calibration, image_size=(800, 600)))
+    assert any("skipped" in warning for warning in other.warnings)
+
+
+def test_local_alignment_needs_coherent_motion(board):
+    y, x = np.indices(board.shape[:2], dtype=np.float32)
+    capture = cv2.remap(board, x + 1.6*np.sin(2*np.pi*y/480), y, cv2.INTER_LINEAR)
+    mask = np.full(x.shape, 255, np.uint8)
+    corrected = local_reference(capture, board, mask, 2.5)
+    assert cv2.absdiff(corrected, capture).mean() < .75 * cv2.absdiff(board, capture).mean()
+    capture = board.copy()
+    capture[150:180, 420:450] = 0
+    assert np.array_equal(local_reference(capture, board, mask, 2.5), board)
+
+
+def test_structure_supports_weak_trace_change_and_preserves_reflective_defect():
+    ref = np.full((200, 200), 100, np.uint8)
+    ref[20:80, 20:80] = 250
+    ref[126:138, 20:175] = 125
+    capture = ref.copy()
+    capture[20:80, 20:80] = 218
+    capture[40:56, 43:59] = 25
+    capture[126:138, 100:112] = 100
+    seeds, weak = structural_evidence(capture, ref, cv2.absdiff(capture, ref), 30, 30, 3)
+    assert not seeds[32, 32]
+    assert seeds[49, 50]
+    assert seeds[126:138, 100:112].any()
+    assert np.all(weak[seeds])
+
+
+def test_merge_respects_physical_gap():
+    regions = [dict(box=box, pixels=20, area=16., difference_sum=900, fragments=1)
+               for box in ([0, 0, 5, 5], [10, 0, 15, 5], [19, 9, 24, 14])]
+    groups = group_regions(regions, 5)
+    assert [group["fragments"] for group in groups] == [2, 1]
+    assert groups[0]["box"] == [0, 0, 15, 5]

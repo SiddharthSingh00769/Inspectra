@@ -43,7 +43,7 @@ import cv2
 import numpy as np
 
 from inspection.board_boundary import BoundaryEstimate
-from inspection.preprocess import resize_to_px_per_mm, structure_image
+from inspection.preprocess import match_photo_features, resize_to_px_per_mm, structure_image
 from inspection.stitch import stitch_regions
 
 APPEARANCE_WEIGHT = 0.6
@@ -297,6 +297,8 @@ class Candidate:
     # Relative difference of the proportions (width / height), when
     # checked by proportions.
     aspect_difference: Optional[float] = None
+    rotation_deg: int = 0
+    rotation_margin: float = 0.0
 
     def to_dict(self) -> dict:
         return {
@@ -306,6 +308,7 @@ class Candidate:
             "layout": round(self.layout, 4),
             "layout_features": self.layout_features,
             "rotated_180": self.rotated_180,
+            "rotation_deg": self.rotation_deg,
             "width_difference_mm": None if self.width_difference_mm is None else round(self.width_difference_mm, 3),
             "height_difference_mm": None if self.height_difference_mm is None else round(self.height_difference_mm, 3),
             "dimensions_consistent": self.dimensions_consistent,
@@ -341,9 +344,10 @@ def score_candidate(
     profile: DesignProfile,
     settings: IdentificationSettings,
     boundary_size_known: bool = True,
+    allow_turns: bool = False,
 ) -> Candidate:
     """
-    Scores one design, as loaded and turned 180 degrees. Appearance and
+    Scores one design in its plausible orientations. Appearance and
     layout are compared with both images at the design's size, so they
     do not depend on either image's scale. The size is checked in mm
     when both sizes are known (boundary_size_known: the boundary's mm
@@ -353,28 +357,55 @@ def score_candidate(
     ppm = settings.px_per_mm
     small = resize_to_px_per_mm(board, board_px_per_mm, ppm * 2, min_px_per_mm=1)
 
-    best = None
-    for rotated in (False, True):
-        image = cv2.rotate(small, cv2.ROTATE_180) if rotated else small
+    turns = (0, 2)
+    if allow_turns:
+        aspect = board.shape[1] / board.shape[0]
+        # For near-square designs the dimensions alone cannot choose an axis.
+        direct = abs(math.log(aspect / profile.aspect))
+        swapped = abs(math.log(aspect * profile.aspect))
+        turns = (0, 2, 1, 3) if abs(direct - swapped) < 0.12 else (
+            (1, 3) if swapped < direct else (0, 2)
+        )
+    scores = []
+    for turn in turns:
+        image = np.ascontiguousarray(np.rot90(small, -turn))
         appearance = appearance_score(image, profile, ppm)
         layout, features = layout_score(image, profile, ppm)
+        if allow_turns and appearance >= 0.45 and layout < 0.5:
+            # Cross-check weak ORB evidence with distributed SIFT matches.
+            # Require appearance agreement even after the geometric fit.
+            size = profile.image.shape[1::-1]
+            view = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+            match = match_photo_features(view, profile.image, MIN_MATCH_FEATURES)
+            if match is not None:
+                matrix, count, total = match
+                aligned = cv2.warpAffine(view, matrix, size, borderMode=cv2.BORDER_REPLICATE)
+                agreement = appearance_score(aligned, profile, ppm)
+                if agreement >= 0.60:
+                    appearance = max(appearance, agreement)
+                    layout = max(layout, min(1.0, count / (0.6 * total), count / 30))
+                    features = max(features, count)
         score = APPEARANCE_WEIGHT * appearance + LAYOUT_WEIGHT * layout
-        if best is None or score > best[0]:
-            best = (score, appearance, layout, features, rotated)
+        scores.append((score, appearance, layout, features, turn))
 
-    score, appearance, layout, features, rotated = best
+    scores.sort(key=lambda item: item[0], reverse=True)
+    score, appearance, layout, features, turn = scores[0]
+    width, height = boundary.width_mm, boundary.height_mm
+    ux, uy = boundary.width_uncertainty_mm, boundary.height_uncertainty_mm
+    if turn % 2:
+        width, height, ux, uy = height, width, uy, ux
 
     width_diff = height_diff = consistent = aspect_diff = None
     by_proportions = not (profile.size_known and boundary_size_known)
     if boundary.measured and not by_proportions:
-        width_diff = boundary.width_mm - profile.width_mm
-        height_diff = boundary.height_mm - profile.height_mm
+        width_diff = width - profile.width_mm
+        height_diff = height - profile.height_mm
         consistent = (
-            abs(width_diff) <= settings.dimension_tolerance_mm + 2 * (boundary.width_uncertainty_mm or 0)
-            and abs(height_diff) <= settings.dimension_tolerance_mm + 2 * (boundary.height_uncertainty_mm or 0)
+            abs(width_diff) <= settings.dimension_tolerance_mm + 2 * (ux or 0)
+            and abs(height_diff) <= settings.dimension_tolerance_mm + 2 * (uy or 0)
         )
     elif boundary.measured:
-        aspect_diff = (boundary.width_mm / boundary.height_mm) / profile.aspect - 1
+        aspect_diff = (width / height) / profile.aspect - 1
         consistent = abs(aspect_diff) <= aspect_tolerance(boundary, settings)
 
     return Candidate(
@@ -383,7 +414,9 @@ def score_candidate(
         appearance=appearance,
         layout=layout,
         layout_features=features,
-        rotated_180=rotated,
+        rotated_180=turn == 2,
+        rotation_deg=90 * turn,
+        rotation_margin=score - scores[1][0],
         width_difference_mm=width_diff,
         height_difference_mm=height_diff,
         dimensions_consistent=consistent,
@@ -410,6 +443,7 @@ def identify(
     profiles: Sequence[DesignProfile],
     settings: IdentificationSettings,
     boundary_size_known: bool = True,
+    allow_turns: bool = False,
 ) -> Identification:
     """
     Decides which registered design the measured board is. `boundary`
@@ -436,7 +470,7 @@ def identify(
 
     candidates = sorted(
         (score_candidate(boundary.board_image, board_px_per_mm, boundary, p, settings,
-                         boundary_size_known=boundary_size_known)
+                         boundary_size_known=boundary_size_known, allow_turns=allow_turns)
          for p in profiles),
         key=lambda c: c.score,
         reverse=True,
@@ -482,7 +516,10 @@ def identify(
             f"agree in a consistent placement (at least {MIN_MATCH_FEATURES} needed): "
             "not enough geometric evidence"
         )
-    if result == "MATCH" and best.rotated_180:
+    if result == "MATCH" and allow_turns and best.rotation_margin < settings.min_margin:
+        result = "UNCERTAIN"
+        reasons.append("Several orientations look alike. Check the board orientation.")
+    if result == "MATCH" and not allow_turns and best.rotated_180:
         result = "UNCERTAIN"
         reasons.append(f"The board looks like {best.board_id} turned 180 degrees: reload it")
     if result == "MATCH" and runner_up and margin < settings.min_margin:
