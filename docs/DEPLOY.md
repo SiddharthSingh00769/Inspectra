@@ -35,6 +35,11 @@ the release packages are about 35 MB each and the bucket deletes them after
   including a release you deployed by hand, becomes the "previous" release
   it keeps and rolls back to. A copy of each unit file it edits is kept in
   `/home/ubuntu/inspectra/deploy-state/systemd-backup/`.
+- **One lock for both:** the automatic deploy holds
+  `/home/ubuntu/inspectra/deploy.lock` while it runs. Take the same lock
+  for a manual deploy (see "Deploying by hand" below) so the two never
+  overlap. An automatic deploy waits up to 30 minutes for a manual one
+  to finish, then stops without changing anything.
 - **Not touched:** Nginx, environment variables, `/home/ubuntu/inspectra/storage`,
   DynamoDB, S3 data, IoT Core and MQTT settings, the security group and SSH.
 - **IAM:** setup creates one new role for GitHub and adds one AWS-managed
@@ -47,9 +52,76 @@ These commands use the AWS CLI already configured on your laptop. Run them
 in one PowerShell window, top to bottom, so the names from step 1 carry on.
 Each block prints what it did; stop and check if a command prints an error.
 
+### 0. Temporary setup permissions
+
+The setup needs a few IAM, S3, EC2 and Systems Manager permissions for one
+day only. Give them to the IAM user that runs the setup (here
+`inspectra-sid`) as an inline policy that expires by itself; no permanent
+administrator access is needed.
+
+1. Fill in the placeholders in the policy below:
+   - `ACCOUNT_ID`: your 12-digit AWS account ID (top right of the console).
+   - `INSTANCE_ROLE_NAME` and `INSTANCE_PROFILE_NAME`: on the EC2 console,
+     open the instance, **Security** tab, **IAM Role**. The role page shows
+     the instance profile ARN; its last part is the profile name (often the
+     same as the role name).
+   - `2026-12-20T18:30:00Z`: when the permissions stop working (UTC). This
+     is midnight on Dec 21 in India time; change it if you need longer.
+2. In the console: **IAM → Users → inspectra-sid → Add permissions →
+   Create inline policy → JSON**, paste the policy, **Next**, name it
+   `inspectra-setup-temporary`, **Create policy**.
+3. When the setup is done, delete that inline policy. It stops working at
+   the expiry time either way.
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid": "CheckOwnPermissions", "Effect": "Allow",
+     "Action": "iam:SimulatePrincipalPolicy",
+     "Resource": "arn:aws:iam::ACCOUNT_ID:user/inspectra-sid",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "ListOnlyAllowsStar", "Effect": "Allow",
+     "Action": ["iam:ListOpenIDConnectProviders", "ec2:DescribeInstances", "ssm:DescribeInstanceInformation"],
+     "Resource": "*",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "GitHubOidcProvider", "Effect": "Allow",
+     "Action": ["iam:GetOpenIDConnectProvider", "iam:CreateOpenIDConnectProvider"],
+     "Resource": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "DeployRole", "Effect": "Allow",
+     "Action": ["iam:CreateRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy"],
+     "Resource": "arn:aws:iam::ACCOUNT_ID:role/inspectra-github-deploy",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "ReadInstanceProfile", "Effect": "Allow",
+     "Action": "iam:GetInstanceProfile",
+     "Resource": "arn:aws:iam::ACCOUNT_ID:instance-profile/INSTANCE_PROFILE_NAME",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "AddSsmPolicyToInstanceRoleOnly", "Effect": "Allow",
+     "Action": "iam:AttachRolePolicy",
+     "Resource": "arn:aws:iam::ACCOUNT_ID:role/INSTANCE_ROLE_NAME",
+     "Condition": {
+       "ArnEquals": {"iam:PolicyARN": "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"},
+       "DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}},
+    {"Sid": "ReleaseBucket", "Effect": "Allow",
+     "Action": ["s3:CreateBucket", "s3:PutBucketPublicAccessBlock", "s3:PutLifecycleConfiguration"],
+     "Resource": "arn:aws:s3:::inspectra-deploy-ACCOUNT_ID",
+     "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-12-20T18:30:00Z"}}}
+  ]
+}
+```
+
+The policy allows only: checking your own permissions; listing OIDC
+providers, EC2 instances and Systems Manager instances (these list calls
+cannot be limited to one resource); creating the GitHub OIDC provider;
+creating the `inspectra-github-deploy` role and its inline policy; reading
+the instance profile; attaching `AmazonSSMManagedInstanceCore`, and no
+other policy, to the instance's existing role; and creating the one
+release bucket with its public-access block and cleanup rule.
+
 ### 1. Names and permission check
 
-Replace the instance ID first.
+Replace the instance ID, role and profile names first.
 
 ```powershell
 $Region     = "ap-south-1"
@@ -62,27 +134,34 @@ $MyArn     = aws sts get-caller-identity --query Arn --output text
 $Bucket    = "inspectra-deploy-$AccountId"
 "Signed in as $MyArn in account $AccountId"
 
-# Can this identity do every setup step? Each row should say "allowed".
-$Principal = $MyArn
-if ($Principal -match ':assumed-role/([^/]+)/') {
-  $Principal = aws iam get-role --role-name $Matches[1] --query Role.Arn --output text
+$InstanceRole    = "your-instance-role-name"
+$InstanceProfile = "your-instance-profile-name"
+$UserArn = "arn:aws:iam::${AccountId}:user/inspectra-sid"
+$Now     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+function Test-Perm($Actions, $Resource, $ExtraContext) {
+  $ctx = @("ContextKeyName=aws:CurrentTime,ContextKeyValues=$Now,ContextKeyType=date")
+  if ($ExtraContext) { $ctx += $ExtraContext }
+  aws iam simulate-principal-policy --policy-source-arn $UserArn `
+    --action-names $Actions --resource-arns $Resource --context-entries $ctx `
+    --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output text
 }
-if ($Principal -like '*:root') {
-  "Root user: it can do every step."
-} else {
-  aws iam simulate-principal-policy --policy-source-arn $Principal `
-    --action-names iam:ListOpenIDConnectProviders iam:CreateOpenIDConnectProvider `
-      iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy iam:GetInstanceProfile `
-      s3:CreateBucket s3:PutBucketPublicAccessBlock s3:PutLifecycleConfiguration `
-      ec2:DescribeInstances ssm:DescribeInstanceInformation `
-    --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output table
-}
+
+Test-Perm @("iam:SimulatePrincipalPolicy") $UserArn
+Test-Perm @("iam:ListOpenIDConnectProviders","ec2:DescribeInstances","ssm:DescribeInstanceInformation") "*"
+Test-Perm @("iam:GetOpenIDConnectProvider","iam:CreateOpenIDConnectProvider") "arn:aws:iam::${AccountId}:oidc-provider/token.actions.githubusercontent.com"
+Test-Perm @("iam:CreateRole","iam:GetRole","iam:PutRolePolicy","iam:GetRolePolicy") "arn:aws:iam::${AccountId}:role/$RoleName"
+Test-Perm @("iam:GetInstanceProfile") "arn:aws:iam::${AccountId}:instance-profile/$InstanceProfile"
+Test-Perm @("iam:AttachRolePolicy") "arn:aws:iam::${AccountId}:role/$InstanceRole" `
+  @("ContextKeyName=iam:PolicyARN,ContextKeyValues=arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore,ContextKeyType=string")
+Test-Perm @("s3:CreateBucket","s3:PutBucketPublicAccessBlock","s3:PutLifecycleConfiguration") "arn:aws:s3:::$Bucket"
 ```
 
-If a row says `implicitDeny` or `explicitDeny`, that step will fail with
-this identity: use an identity with IAM admin rights for the setup. If the
-check itself says `AccessDenied`, the identity may still have the rights;
-the steps below will say so if it does not.
+Every line should end in `allowed`. Each check uses the exact resource and
+the current time, and the attach check passes the `iam:PolicyARN` of
+`AmazonSSMManagedInstanceCore`, so it matches the conditions in the
+policy. If a line says `implicitDeny`, compare that resource name with the
+policy before going on.
 
 ### 2. GitHub sign-in, release bucket and deploy role
 
@@ -169,7 +248,9 @@ aws iam attach-role-policy --role-name $InstanceRole `
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 ```
 
-If `$ProfileArn` prints `None`, the instance has no IAM role attached.
+If `$ProfileArn` prints `None`, the instance has no IAM role attached. The
+printed instance role should be the `INSTANCE_ROLE_NAME` in your temporary
+policy; if it is not, the attach command is refused.
 
 ### 4. Check the instance over SSH, as today
 
@@ -242,6 +323,8 @@ FRONTEND_SERVICE=inspectra-frontend
 NGINX_CHECK_PATHS="/overview /boards /inspections?limit=1"
 MIN_FREE_MB_FRONTEND=2048
 BUSY_WAIT_SECONDS=600
+RECEIVING_WINDOW_MINUTES=15
+LOCK_WAIT_SECONDS=1800
 HEALTH_TIMEOUT_SECONDS=180
 ```
 
@@ -249,12 +332,44 @@ The full list is at the top of `deploy/ec2-deploy.sh`.
 
 ## While an inspection is running
 
-Before restarting the backend the script waits up to 10 minutes while
-`/photo-progress/live/current` shows a photo being processed or a recent
-inspection has status `inspecting`, then gives up without changing
-anything. Run the workflow again later, or tick **skip busy check**.
+Before restarting the backend the script waits up to 10 minutes while any
+of these is true, then stops without changing anything:
+
+- `/photo-progress/live/current` shows a photo being processed;
+- a recent inspection has status `inspecting`;
+- an inspection created in the last 15 minutes still has status
+  `receiving` (its region photos are being uploaded). Older `receiving`
+  inspections are treated as abandoned.
+
+Run the workflow again later, or tick **skip busy check**. The 15 minutes
+can be changed with `RECEIVING_WINDOW_MINUTES` in `deploy.env`.
 Identifications (overview sweeps) are not checked, because the backend has
 no endpoint that lists them.
+
+## If a deploy fails
+
+Nothing is switched until the new release has built and passed its checks
+(imports, ONNX model, dashboard build). From the first edit of an override
+file on, any failure (editing a unit file, `daemon-reload`, restarting a
+service or a health check) rolls back by itself: the script copies the
+unit files back, runs `daemon-reload`, restarts the previous release and
+checks it. The workflow run is then marked failed, with the instance's
+output in its log.
+
+## Deploying by hand
+
+Your manual SSH deploy works as before. To keep it from overlapping with an
+automatic deploy, run it inside a shell that holds the deploy lock:
+
+```bash
+flock --verbose /home/ubuntu/inspectra/deploy.lock bash
+# ... your usual manual deploy steps ...
+exit   # releases the lock
+```
+
+If an automatic deploy is running, `flock` waits until it ends. The lock
+file is created by the first automatic deploy; before that, `flock`
+creates it.
 
 ## Rolling back by hand
 

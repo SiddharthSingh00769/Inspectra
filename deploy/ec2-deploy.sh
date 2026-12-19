@@ -5,7 +5,8 @@
 # docs/DEPLOY.md). It never touches DynamoDB, S3 data, IoT settings, Nginx,
 # IAM or SSH. What it does:
 #
-#   1. Takes a lock so two deploys never overlap.
+#   1. Takes the deploy lock ($LOCK_FILE) so two deploys never overlap.
+#      A manual SSH deploy can take the same lock (docs/DEPLOY.md).
 #   2. Works out what changed (backend, frontend or both) against what is
 #      live, from the tree hashes the workflow sends.
 #   3. Checks free disk space, and waits while an inspection is running.
@@ -21,8 +22,10 @@
 #   8. Points the services' existing systemd override lines at the new
 #      release (the same lines you change when you deploy by hand),
 #      restarts only the services that changed and runs the health checks.
-#   9. If anything fails after the switch, puts the override files back,
-#      restarts again and exits with an error.
+#   9. If anything fails from the first override edit on (editing,
+#      daemon-reload, restart or health checks), puts the override files
+#      back, reloads systemd, restarts the previous release, checks it and
+#      exits with an error.
 #  10. Keeps the previous release and deletes older ones it made.
 #
 # Your manual SSH deploy keeps working: it edits the same override lines,
@@ -58,6 +61,11 @@ PYTHON_BIN=${PYTHON_BIN:-python3.11}
 MIN_FREE_MB_BACKEND=${MIN_FREE_MB_BACKEND:-1024}
 MIN_FREE_MB_FRONTEND=${MIN_FREE_MB_FRONTEND:-2048}
 BUSY_WAIT_SECONDS=${BUSY_WAIT_SECONDS:-600}
+# An inspection still "receiving" region photos counts as busy when it was
+# created this recently (older ones are treated as abandoned).
+RECEIVING_WINDOW_MINUTES=${RECEIVING_WINDOW_MINUTES:-15}
+LOCK_FILE=${LOCK_FILE:-$BASE_DIR/deploy.lock}
+LOCK_WAIT_SECONDS=${LOCK_WAIT_SECONDS:-1800}
 HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
 # Files and folders that exist only on the server, copied from the live
 # backend release into the new one when the package does not have them.
@@ -150,13 +158,14 @@ backup_unit() {
 }
 
 restore_units() {
-  local file
-  if [[ -f $backup_dir/files ]]; then
-    while read -r file; do
-      cp -p "$backup_dir/$(echo "$file" | tr '/' '_')" "$file"
-    done < "$backup_dir/files"
-  fi
-  systemctl daemon-reload
+  local file copy status=0
+  [[ -f $backup_dir/files ]] || return 0
+  while read -r file; do
+    copy=$backup_dir/$(echo "$file" | tr '/' '_')
+    cmp -s "$copy" "$file" && continue  # never changed
+    cp -p "$copy" "$file" || status=1
+  done < "$backup_dir/files"
+  return $status
 }
 
 # Points a service at a new directory (and, for the backend, a new venv).
@@ -165,16 +174,16 @@ switch_service() {
   local wd_file exec_file exec_line
   wd_file=$(defining_file "$service" WorkingDirectory)
   exec_file=$(defining_file "$service" ExecStart)
-  backup_unit "$wd_file"
-  backup_unit "$exec_file"
-  edit_unit "$wd_file" WorkingDirectory set "$new_dir"
+  backup_unit "$wd_file" || die "could not back up $wd_file"
+  backup_unit "$exec_file" || die "could not back up $exec_file"
+  edit_unit "$wd_file" WorkingDirectory set "$new_dir" || die "could not edit $wd_file"
   exec_line=$(unit_value "$exec_file" ExecStart)
   if [[ -n $old_venv && $old_venv != "$new_venv" ]]; then
-    edit_unit "$exec_file" ExecStart replace "$old_venv" "$new_venv"
+    edit_unit "$exec_file" ExecStart replace "$old_venv" "$new_venv" || die "could not edit $exec_file"
     exec_line=$(unit_value "$exec_file" ExecStart)
   fi
   if [[ $exec_line == *"$old_dir"* ]]; then
-    edit_unit "$exec_file" ExecStart replace "$old_dir" "$new_dir"
+    edit_unit "$exec_file" ExecStart replace "$old_dir" "$new_dir" || die "could not edit $exec_file"
   fi
 }
 
@@ -205,17 +214,30 @@ backend_busy() {
     || { echo "could not read the live photo progress"; return 0; }
   list=$(curl -fsS -m 30 "$BACKEND_LOCAL_URL/inspections?limit=25") \
     || { echo "could not read recent inspections"; return 0; }
-  LIVE="$live" LIST="$list" python3 - <<'PY'
+  LIVE="$live" LIST="$list" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
 import json, os, sys
+from datetime import datetime, timedelta, timezone
 live = json.loads(os.environ["LIVE"])
 idle = {"idle", "done", "error", "upload_failed", "not_identified"}
 if live.get("phase", "idle") not in idle:
     print(f"a photo is being processed (phase {live.get('phase')})")
     sys.exit(0)
-running = [i["inspection_id"] for i in json.loads(os.environ["LIST"]).get("inspections", [])
-           if i.get("status") == "inspecting"]
+recent = datetime.now(timezone.utc) - timedelta(minutes=int(os.environ["WINDOW"]))
+running, receiving = [], []
+for item in json.loads(os.environ["LIST"]).get("inspections", []):
+    if item.get("status") == "inspecting":
+        running.append(item["inspection_id"])
+    elif item.get("status") == "receiving":
+        created = datetime.fromisoformat(str(item.get("created_at", "")).replace("Z", "+00:00"))
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if created >= recent:
+            receiving.append(item["inspection_id"])
 if running:
     print("inspection running: " + ", ".join(running))
+    sys.exit(0)
+if receiving:
+    print("inspection receiving photos: " + ", ".join(receiving))
     sys.exit(0)
 sys.exit(1)
 PY
@@ -272,19 +294,24 @@ health_checks() {
 }
 
 restart_changed() {
-  [[ $deploy_backend == true ]] && systemctl restart "$BACKEND_SERVICE"
-  [[ $deploy_frontend == true ]] && systemctl restart "$FRONTEND_SERVICE"
+  if [[ $deploy_backend == true ]]; then systemctl restart "$BACKEND_SERVICE" || return 1; fi
+  if [[ $deploy_frontend == true ]]; then systemctl restart "$FRONTEND_SERVICE" || return 1; fi
   return 0
 }
 
+# Puts back the unit files, reloads systemd, restarts the previous release
+# and checks it. Runs with errexit off so every step is tried.
 rollback() {
-  log "rolling back"
-  restore_units
-  restart_changed
+  set +e
+  log "rolling back to the previous release"
+  journalctl -u "$BACKEND_SERVICE" -u "$FRONTEND_SERVICE" -n 40 --no-pager
+  restore_units || log "could not restore every unit file; copies are in $backup_dir"
+  systemctl daemon-reload || log "systemctl daemon-reload failed"
+  restart_changed || log "restarting the previous release failed"
   if health_checks; then
-    log "rolled back to the previous release; it is healthy"
+    log "rolled back; the previous release is healthy"
   else
-    log "rolled back to the previous release, but its health checks fail too"
+    log "rolled back, but the previous release's health checks fail too; check the services by hand"
   fi
 }
 
@@ -334,8 +361,14 @@ live_venv() { readlink -f "$(live_venv_raw)"; }
 
 [[ $EUID -eq 0 ]] || die "run as root (Systems Manager does)"
 mkdir -p "$STATE_DIR" "$RELEASES_DIR"
-exec 9> "$STATE_DIR/deploy.lock"
-flock -w 1800 9 || die "another deploy is still running"
+# The lock is shared with manual deploys: the app user can take it too.
+touch "$LOCK_FILE"
+chown "$APP_USER:$APP_GROUP" "$LOCK_FILE"
+exec 9>> "$LOCK_FILE"
+if ! flock -n 9; then
+  log "waiting for the deploy lock ($LOCK_FILE): another deploy, maybe a manual one, holds it"
+  flock -w "$LOCK_WAIT_SECONDS" 9 || die "the deploy lock was still held after ${LOCK_WAIT_SECONDS}s; nothing was changed"
+fi
 
 log "commit $DEPLOY_SHA, components: $DEPLOY_COMPONENTS"
 
@@ -389,7 +422,18 @@ log "disk: ${have_mb} MB free"
 incoming=$STATE_DIR/incoming
 rm -rf "$incoming"
 mkdir -p "$incoming"
-trap 'rm -rf "$incoming"' EXIT
+switch_started=false
+switch_done=false
+on_exit() {
+  local status=$?
+  rm -rf "$incoming"
+  if [[ $switch_started == true && $switch_done != true ]]; then
+    rollback
+    status=1
+  fi
+  exit "$status"
+}
+trap on_exit EXIT
 fetch() {
   curl -fsSL --retry 3 -o "$incoming/$1" "$2"
   echo "$3  $incoming/$1" | sha256sum -c --quiet - || die "$1: SHA-256 does not match"
@@ -502,24 +546,23 @@ if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
   done
 fi
 
-# Switch: edit the override lines, keeping copies for rollback.
+# Switch: edit the override lines, keeping copies for rollback. From here
+# on any failure (edit, daemon-reload, restart, health check) ends in
+# on_exit, which rolls back.
 backup_dir=$STATE_DIR/systemd-backup/$(date -u +%Y%m%dT%H%M%SZ)
 mkdir -p "$backup_dir"
+switch_started=true
 if [[ $deploy_backend == true ]]; then
   switch_service "$BACKEND_SERVICE" "$prev_backend_raw" "$release/app" "$prev_venv_raw" "$new_venv"
 fi
 if [[ $deploy_frontend == true ]]; then
   switch_service "$FRONTEND_SERVICE" "$prev_frontend_raw" "$release/app/dashboard"
 fi
-systemctl daemon-reload
+systemctl daemon-reload || die "systemctl daemon-reload failed"
 log "switched; restarting"
-restart_changed
-
-if ! health_checks; then
-  journalctl -u "$BACKEND_SERVICE" -u "$FRONTEND_SERVICE" -n 40 --no-pager || true
-  rollback
-  die "the new release failed its health checks and was rolled back"
-fi
+restart_changed || die "restarting the new release failed"
+health_checks || die "the new release failed its health checks"
+switch_done=true
 
 # Record what is live and what to roll back to by hand.
 if [[ $deploy_backend == true ]]; then
