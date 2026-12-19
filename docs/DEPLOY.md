@@ -9,26 +9,282 @@ Every push to `main` that touches the app runs `.github/workflows/deploy.yml`:
    IAM role. No AWS keys and no SSH key are stored in GitHub.
 4. **Upload** the packages to an S3 bucket, then ask **AWS Systems Manager**
    (Run Command) to run `deploy/ec2-deploy.sh` on the instance as root. SSH
-   stays limited to your own IP.
+   stays limited to your own IP; no inbound port is opened.
 5. **On the instance** the script deploys only what changed (backend,
    frontend or both), waits while an inspection is running, builds the new
-   release next to the live one, switches to it, runs the health checks
-   and rolls back by itself if they fail. Details are at the top of
-   `deploy/ec2-deploy.sh`.
+   release next to the live one, points the services' existing systemd
+   override lines at it, runs the health checks and rolls back by itself
+   if they fail. Details are at the top of `deploy/ec2-deploy.sh`.
 
 You can also run it by hand: **Actions → Deploy to EC2 → Run workflow**
 (choose `auto`, `backend`, `frontend` or `both`).
+
+Your laptop is needed only for the one-time setup below. After that,
+deploys run from GitHub whenever code is merged into `main`.
 
 Everything here fits the AWS free tier: Run Command and OIDC cost nothing,
 the release packages are about 35 MB each and the bucket deletes them after
 7 days. GitHub Actions minutes are free for public repositories.
 
-## One-time setup
+## What stays as it is
 
-Run steps 1 to 3 in **AWS CloudShell** (the `>_` icon in the AWS console,
-region **Asia Pacific (Mumbai) ap-south-1**). Replace the instance ID first.
+- **Manual SSH deploy:** keeps working. The automatic deploy edits the same
+  `WorkingDirectory` (and, when `requirements.txt` changes, the virtualenv
+  path in `ExecStart`) lines in your existing override files that you edit
+  by hand. It adds no new systemd files. Whatever is live when it runs,
+  including a release you deployed by hand, becomes the "previous" release
+  it keeps and rolls back to. A copy of each unit file it edits is kept in
+  `/home/ubuntu/inspectra/deploy-state/systemd-backup/`.
+- **Not touched:** Nginx, environment variables, `/home/ubuntu/inspectra/storage`,
+  DynamoDB, S3 data, IoT Core and MQTT settings, the security group and SSH.
+- **IAM:** setup creates one new role for GitHub and adds one AWS-managed
+  policy (`AmazonSSMManagedInstanceCore`) to the instance's existing role.
+  Nothing is removed from any existing role or user.
 
-### 1. Names used below
+## One-time setup from Windows PowerShell
+
+These commands use the AWS CLI already configured on your laptop. Run them
+in one PowerShell window, top to bottom, so the names from step 1 carry on.
+Each block prints what it did; stop and check if a command prints an error.
+
+### 1. Names and permission check
+
+Replace the instance ID first.
+
+```powershell
+$Region     = "ap-south-1"
+$InstanceId = "i-0123456789abcdef0"      # your EC2 instance ID
+$Repo       = "SiddharthSingh00769/Inspectra"
+$RoleName   = "inspectra-github-deploy"
+
+$AccountId = aws sts get-caller-identity --query Account --output text
+$MyArn     = aws sts get-caller-identity --query Arn --output text
+$Bucket    = "inspectra-deploy-$AccountId"
+"Signed in as $MyArn in account $AccountId"
+
+# Can this identity do every setup step? Each row should say "allowed".
+$Principal = $MyArn
+if ($Principal -match ':assumed-role/([^/]+)/') {
+  $Principal = aws iam get-role --role-name $Matches[1] --query Role.Arn --output text
+}
+if ($Principal -like '*:root') {
+  "Root user: it can do every step."
+} else {
+  aws iam simulate-principal-policy --policy-source-arn $Principal `
+    --action-names iam:ListOpenIDConnectProviders iam:CreateOpenIDConnectProvider `
+      iam:CreateRole iam:PutRolePolicy iam:AttachRolePolicy iam:GetInstanceProfile `
+      s3:CreateBucket s3:PutBucketPublicAccessBlock s3:PutLifecycleConfiguration `
+      ec2:DescribeInstances ssm:DescribeInstanceInformation `
+    --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output table
+}
+```
+
+If a row says `implicitDeny` or `explicitDeny`, that step will fail with
+this identity: use an identity with IAM admin rights for the setup. If the
+check itself says `AccessDenied`, the identity may still have the rights;
+the steps below will say so if it does not.
+
+### 2. GitHub sign-in, release bucket and deploy role
+
+```powershell
+# GitHub's OIDC identity provider (once per AWS account).
+$OidcArn  = "arn:aws:iam::${AccountId}:oidc-provider/token.actions.githubusercontent.com"
+$Existing = aws iam list-open-id-connect-providers --query "OpenIDConnectProviderList[].Arn" --output text
+if ("$Existing" -like "*$OidcArn*") {
+  "GitHub OIDC provider already exists"
+} else {
+  aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com `
+    --client-id-list sts.amazonaws.com
+}
+# If the CLI asks for a thumbprint, run the create command again with:
+#   --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1
+
+# Private bucket for release packages, deleted after 7 days.
+aws s3api create-bucket --bucket $Bucket --region $Region `
+  --create-bucket-configuration LocationConstraint=$Region
+aws s3api put-public-access-block --bucket $Bucket --region $Region `
+  --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
+@'
+{"Rules":[{"ID":"expire-releases","Status":"Enabled","Filter":{"Prefix":"releases/"},"Expiration":{"Days":7}}]}
+'@ | Set-Content -Encoding ascii lifecycle.json
+aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $Region `
+  --lifecycle-configuration file://lifecycle.json
+
+# Role that only workflows on this repository's main branch can use.
+@"
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": {"Federated": "$OidcArn"},
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": {"StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": "repo:${Repo}:ref:refs/heads/main"
+    }}
+  }]
+}
+"@ | Set-Content -Encoding ascii trust.json
+aws iam create-role --role-name $RoleName --assume-role-policy-document file://trust.json
+
+# What the role may do: write and read release packages, run a command on
+# this one instance with the standard shell document, and read the result.
+@"
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid": "ReleasePackages", "Effect": "Allow",
+     "Action": ["s3:PutObject", "s3:GetObject"],
+     "Resource": "arn:aws:s3:::$Bucket/releases/*"},
+    {"Sid": "RunDeployOnInstance", "Effect": "Allow",
+     "Action": "ssm:SendCommand",
+     "Resource": ["arn:aws:ec2:${Region}:${AccountId}:instance/$InstanceId",
+                  "arn:aws:ssm:${Region}::document/AWS-RunShellScript"]},
+    {"Sid": "ReadDeployStatus", "Effect": "Allow",
+     "Action": ["ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation"],
+     "Resource": "*"}
+  ]
+}
+"@ | Set-Content -Encoding ascii permissions.json
+aws iam put-role-policy --role-name $RoleName --policy-name inspectra-deploy `
+  --policy-document file://permissions.json
+```
+
+The repository name in the role's condition is case-sensitive; keep
+`SiddharthSingh00769/Inspectra` as GitHub shows it.
+
+### 3. Let Systems Manager reach the instance
+
+This adds one AWS-managed policy to the instance's existing IAM role and
+changes nothing else in it.
+
+```powershell
+$ProfileArn = aws ec2 describe-instances --instance-ids $InstanceId --region $Region `
+  --query "Reservations[0].Instances[0].IamInstanceProfile.Arn" --output text
+$ProfileName  = $ProfileArn.Split('/')[-1]
+$InstanceRole = aws iam get-instance-profile --instance-profile-name $ProfileName `
+  --query "InstanceProfile.Roles[0].RoleName" --output text
+"Instance role: $InstanceRole"
+aws iam attach-role-policy --role-name $InstanceRole `
+  --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+```
+
+If `$ProfileArn` prints `None`, the instance has no IAM role attached.
+
+### 4. Check the instance over SSH, as today
+
+Use the same key and Elastic IP as your manual deploy.
+
+```powershell
+$KeyPath = "C:\path\to\your-key.pem"     # your existing SSH key
+$Ec2Host = "your-elastic-ip"
+ssh -i $KeyPath "ubuntu@$Ec2Host" "sudo snap restart amazon-ssm-agent && echo agent-restarted; ls /opt/nodejs/bin/node; python3.11 -m venv --help >/dev/null && echo python-venv-ok; df -h /home/ubuntu/inspectra"
+```
+
+- `agent-restarted`: the SSM agent (included in Ubuntu AMIs) picked up the
+  new policy. If it says the snap is not installed, run
+  `sudo snap install amazon-ssm-agent --classic` on the instance.
+- `/opt/nodejs/bin/node`: the Node used for the build.
+- `python-venv-ok`: only needed when `requirements.txt` changes. If it is
+  missing, run `sudo apt install python3.11-venv` on the instance.
+- About 2 GB free under `/home/ubuntu/inspectra` for a frontend build.
+
+Then, back on the laptop, the instance should show `Online` within a few
+minutes:
+
+```powershell
+aws ssm describe-instance-information --region $Region `
+  --query "InstanceInformationList[].[InstanceId,PingStatus]" --output table
+```
+
+The instance needs outbound HTTPS, which the default security group
+allows. No inbound rule changes are needed.
+
+### 5. GitHub repository variables
+
+Print the values:
+
+```powershell
+"AWS_DEPLOY_ROLE_ARN = arn:aws:iam::${AccountId}:role/$RoleName"
+"DEPLOY_S3_BUCKET    = $Bucket"
+"EC2_INSTANCE_ID     = $InstanceId"
+```
+
+In GitHub: **Settings → Secrets and variables → Actions → Variables →
+New repository variable**, and add those three. They are not secrets; no
+secrets are needed. `AWS_REGION` is optional and defaults to `ap-south-1`.
+
+You can delete `lifecycle.json`, `trust.json` and `permissions.json`
+afterwards.
+
+### 6. First deploy
+
+Merge the pull request (that starts a deploy), or run **Actions → Deploy to
+EC2 → Run workflow** with `both`. The first run builds both parts, because
+it has no record of what is live yet. It creates
+`/home/ubuntu/inspectra/updates/main-<commit>/app`, copies over server-only
+files from the live release (`config/camera_calibration.yaml`, `.env`,
+`inspection/references/`), reuses the live virtualenv when it already
+satisfies `requirements.txt`, builds the dashboard, switches and checks.
+Later runs deploy only the part that changed.
+
+## Settings that only the instance knows
+
+The script's defaults match the current setup. To change one, put it in
+`/home/ubuntu/inspectra/deploy.env` (read as root by the script), for
+example:
+
+```bash
+NODE_BIN_DIR=/opt/nodejs/bin
+PYTHON_BIN=python3.11
+BACKEND_SERVICE=inspectra-backend
+FRONTEND_SERVICE=inspectra-frontend
+NGINX_CHECK_PATHS="/overview /boards /inspections?limit=1"
+MIN_FREE_MB_FRONTEND=2048
+BUSY_WAIT_SECONDS=600
+HEALTH_TIMEOUT_SECONDS=180
+```
+
+The full list is at the top of `deploy/ec2-deploy.sh`.
+
+## While an inspection is running
+
+Before restarting the backend the script waits up to 10 minutes while
+`/photo-progress/live/current` shows a photo being processed or a recent
+inspection has status `inspecting`, then gives up without changing
+anything. Run the workflow again later, or tick **skip busy check**.
+Identifications (overview sweeps) are not checked, because the backend has
+no endpoint that lists them.
+
+## Rolling back by hand
+
+Deploy the older release the way you do today: point `WorkingDirectory`
+in the override file at it and restart. The previous release's path is in
+`/home/ubuntu/inspectra/deploy-state/previous-backend` and
+`previous-frontend` (and `previous-venv`). Or copy back the unit files from
+the newest folder in `deploy-state/systemd-backup/`, then run
+`sudo systemctl daemon-reload` and restart. `deploy-state/history.log`
+lists every deploy. The next automatic run notices that a different
+release is live and deploys `main` again.
+
+## Turning it off
+
+- Stop deploys: disable the workflow under **Actions**, or delete the three
+  repository variables (runs then fail at the first step).
+- In AWS: delete the `inspectra-github-deploy` role, the bucket, and
+  detach `AmazonSSMManagedInstanceCore` from the instance role.
+
+Your systemd files keep pointing at the last deployed release, and your
+manual deploy carries on from there.
+
+Anyone who can push to `main` can run code on the instance through this
+workflow, the same as with the manual deploy. Keep `main` protected.
+
+## Appendix: the same setup from a Linux shell or AWS CloudShell
+
+Steps 1 to 3 in bash. Steps 4 to 6 are the same as above.
+
+#### 1. Names used below
 
 ```bash
 REGION=ap-south-1
@@ -39,7 +295,7 @@ REPO=SiddharthSingh00769/Inspectra
 ROLE_NAME=inspectra-github-deploy
 ```
 
-### 2. GitHub sign-in, release bucket and deploy role
+#### 2. GitHub sign-in, release bucket and deploy role
 
 ```bash
 # GitHub's OIDC identity provider (once per AWS account; skip if it exists).
@@ -106,7 +362,7 @@ echo "EC2_INSTANCE_ID     = $INSTANCE_ID"
 The repository name in the role's condition is case-sensitive; keep
 `SiddharthSingh00769/Inspectra` as GitHub shows it.
 
-### 3. Let Systems Manager reach the instance
+#### 3. Let Systems Manager reach the instance
 
 This adds one AWS-managed policy to the instance's existing IAM role and
 changes nothing else in it.
@@ -120,117 +376,3 @@ aws iam attach-role-policy --role-name "$INSTANCE_ROLE" \
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 ```
 
-### 4. Check the instance (over SSH, as today)
-
-```bash
-# The SSM agent ships with Ubuntu AMIs as a snap. Restart it so it picks up
-# the new policy now (install it with the second line if it is missing).
-sudo snap restart amazon-ssm-agent
-# sudo snap install amazon-ssm-agent --classic
-
-# The deploy script expects these; each line should print a path or version.
-ls /opt/nodejs/bin/node          # Node used for npm ci and the build
-python3.11 -m venv --help >/dev/null && echo "python3.11 venv ok"   # only used when requirements.txt changes
-df -h /home/ubuntu/inspectra     # needs about 2 GB free for a frontend build
-```
-
-If `python3.11 -m venv` fails, run `sudo apt install python3.11-venv`.
-
-Back in CloudShell, the instance should show `Online` within a few minutes:
-
-```bash
-aws ssm describe-instance-information \
-  --query 'InstanceInformationList[].[InstanceId,PingStatus]' --output table
-```
-
-The instance needs outbound HTTPS (the default security group allows it).
-No inbound rule changes are needed.
-
-### 5. GitHub repository variables
-
-In GitHub: **Settings → Secrets and variables → Actions → Variables →
-New repository variable**. These are not secrets; no secrets are needed.
-
-| Variable | Value |
-|---|---|
-| `AWS_DEPLOY_ROLE_ARN` | printed at the end of step 2 |
-| `DEPLOY_S3_BUCKET` | printed at the end of step 2 |
-| `EC2_INSTANCE_ID` | your instance ID |
-| `AWS_REGION` | optional, defaults to `ap-south-1` |
-
-### 6. First deploy
-
-Run **Actions → Deploy to EC2 → Run workflow** with `both`. The first run:
-
-- adds `zz-github-deploy.conf` to
-  `/etc/systemd/system/inspectra-backend.service.d/` and
-  `/etc/systemd/system/inspectra-frontend.service.d/`. It is written from
-  the services' current settings with only the paths swapped for
-  `/home/ubuntu/inspectra/current-backend`, `current-frontend` and
-  `current-venv`. Your own override files, environment variables, Nginx,
-  IAM role, DynamoDB, S3, IoT and `/home/ubuntu/inspectra/storage` are not
-  touched.
-- creates `/home/ubuntu/inspectra/updates/main-<commit>/app`, copies over
-  server-only files from the live release (`config/camera_calibration.yaml`,
-  `.env`, `inspection/references/`), reuses the live virtualenv when it
-  already satisfies `requirements.txt`, builds the dashboard and switches.
-
-Later runs deploy only the part that changed.
-
-## Settings that only the instance knows
-
-The script's defaults match the current setup. To change one, put it in
-`/home/ubuntu/inspectra/deploy.env` (read as root by the script), for
-example:
-
-```bash
-NODE_BIN_DIR=/opt/nodejs/bin
-PYTHON_BIN=python3.11
-BACKEND_SERVICE=inspectra-backend
-FRONTEND_SERVICE=inspectra-frontend
-NGINX_CHECK_PATHS="/overview /boards /inspections?limit=1"
-MIN_FREE_MB_FRONTEND=2048
-BUSY_WAIT_SECONDS=600
-HEALTH_TIMEOUT_SECONDS=180
-```
-
-The full list is at the top of `deploy/ec2-deploy.sh`.
-
-## While an inspection is running
-
-Before restarting the backend the script waits up to 10 minutes while
-`/photo-progress/live/current` shows a photo being processed or a recent
-inspection has status `inspecting`, then gives up without changing
-anything. Run the workflow again later, or tick **skip busy check**.
-Identifications (overview sweeps) are not checked, because the backend has
-no endpoint that lists them.
-
-## Rolling back by hand
-
-Each successful deploy keeps the previous release and records it in
-`/home/ubuntu/inspectra/deploy-state/`:
-
-```bash
-cd /home/ubuntu/inspectra
-sudo ln -sfn "$(cat deploy-state/previous-backend)" current-backend
-sudo ln -sfn "$(cat deploy-state/previous-venv)" current-venv
-sudo ln -sfn "$(cat deploy-state/previous-frontend)" current-frontend
-sudo systemctl restart inspectra-backend inspectra-frontend
-```
-
-Then delete `deploy-state/backend.hash` and `deploy-state/frontend.hash`
-so the next run deploys both again. `deploy-state/history.log` lists every
-deploy.
-
-## Turning it off
-
-- Stop deploys: delete the three repository variables (runs then fail at
-  the first step), or disable the workflow under **Actions**.
-- Go back to your own systemd paths: delete the two `zz-github-deploy.conf`
-  files and run `sudo systemctl daemon-reload`, then restart the services.
-  Each file lists the old `WorkingDirectory` and `ExecStart` it replaced.
-- In AWS: delete the `inspectra-github-deploy` role, the bucket, and
-  detach `AmazonSSMManagedInstanceCore` from the instance role.
-
-Anyone who can push to `main` can run code on the instance through this
-workflow, the same as with the manual deploy. Keep `main` protected.

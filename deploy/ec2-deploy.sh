@@ -2,8 +2,8 @@
 # Inspectra: deploy one commit on the EC2 instance.
 #
 # Run as root by AWS Systems Manager (see .github/workflows/deploy.yml and
-# docs/DEPLOY.md). It never touches DynamoDB, S3 data, IoT settings, Nginx
-# or your own systemd override files. What it does:
+# docs/DEPLOY.md). It never touches DynamoDB, S3 data, IoT settings, Nginx,
+# IAM or SSH. What it does:
 #
 #   1. Takes a lock so two deploys never overlap.
 #   2. Works out what changed (backend, frontend or both) against what is
@@ -18,18 +18,17 @@
 #      builds a new one, then checks that backend.main imports and that
 #      the ONNX model loads.
 #   7. Frontend: npm ci and npm run build with the production variables.
-#   8. Switches the "current" symlinks to the new release, restarts only
-#      the services that changed and runs the health checks.
-#   9. If anything fails after the switch, switches the links back,
+#   8. Points the services' existing systemd override lines at the new
+#      release (the same lines you change when you deploy by hand),
+#      restarts only the services that changed and runs the health checks.
+#   9. If anything fails after the switch, puts the override files back,
 #      restarts again and exits with an error.
 #  10. Keeps the previous release and deletes older ones it made.
 #
-# The first run adds one systemd drop-in per service
-# (/etc/systemd/system/<service>.service.d/zz-github-deploy.conf) so that
-# the services run from the "current" symlinks. It is written from the
-# services' own settings, with the live paths swapped for the links, so
-# the first run changes nothing until the links move. Delete those two
-# files and run "systemctl daemon-reload" to undo it.
+# Your manual SSH deploy keeps working: it edits the same override lines,
+# and the next run of this script treats whatever is live as the previous
+# release. Before each change the script copies the unit files it edits to
+# $STATE_DIR/systemd-backup/<time>/.
 #
 # Settings that only the instance knows can go in $BASE_DIR/deploy.env
 # (shell syntax, read as root); every variable below has a default.
@@ -75,10 +74,6 @@ DEPLOY_FRONTEND_URL=${DEPLOY_FRONTEND_URL:?DEPLOY_FRONTEND_URL is required}
 DEPLOY_FRONTEND_SHA256=${DEPLOY_FRONTEND_SHA256:?DEPLOY_FRONTEND_SHA256 is required}
 DEPLOY_FRONTEND_HASH=${DEPLOY_FRONTEND_HASH:?DEPLOY_FRONTEND_HASH is required}
 
-CURRENT_BACKEND_LINK=$BASE_DIR/current-backend
-CURRENT_FRONTEND_LINK=$BASE_DIR/current-frontend
-CURRENT_VENV_LINK=$BASE_DIR/current-venv
-DROPIN_NAME=zz-github-deploy.conf
 MARKER=.deployed-by-github
 APP_HOME=$(getent passwd "$APP_USER" | cut -d: -f6)
 APP_GROUP=$(id -gn "$APP_USER")
@@ -92,21 +87,95 @@ as_app() {
     PATH="$NODE_BIN_DIR:/usr/local/bin:/usr/bin:/bin" "$@"
 }
 
-# Points a symlink at a target in one atomic rename.
-set_link() {
-  ln -sfn "$2" "$1.tmp"
-  mv -Tf "$1.tmp" "$1"
-  chown -h "$APP_USER:$APP_GROUP" "$1"
+# ------------------------------------------------------- systemd units
+
+# Unit files of a service, in the order systemd applies them.
+unit_files() {
+  systemctl show -p FragmentPath --value "$1"
+  systemctl show -p DropInPaths --value "$1" | tr ' ' '\n'
 }
 
-# The effective ExecStart line of a service, as written in its unit files.
-last_execstart() {
+# The last unit file that sets KEY to a non-empty value.
+defining_file() {
+  local file found=""
+  while read -r file; do
+    [[ -n $file && -f $file ]] || continue
+    if grep -Eq "^[[:space:]]*$2=[^[:space:]]" "$file"; then found=$file; fi
+  done < <(unit_files "$1")
+  [[ -n $found ]] || die "$1: no unit file sets $2"
+  [[ $found == /etc/systemd/system/* ]] || die "$1: $2 is set in $found, outside /etc/systemd/system"
+  printf '%s' "$found"
+}
+
+# The value of the last KEY= line in a unit file.
+unit_value() {
   local line
-  line=$(systemctl cat "$1" | grep -E '^[[:space:]]*ExecStart=[^[:space:]]' | tail -n 1 || true)
-  [[ -n $line ]] || die "$1: no ExecStart found"
-  [[ $line != *\\ ]] || die "$1: ExecStart continues on the next line; set the drop-in up by hand (docs/DEPLOY.md)"
-  line=${line#*ExecStart=}
+  line=$(grep -E "^[[:space:]]*$2=[^[:space:]]" "$1" | tail -n 1)
+  [[ $line != *\\ ]] || die "$1: $2 continues on the next line; this script cannot edit it"
+  line=${line#*"$2"=}
   printf '%s' "$line"
+}
+
+# Edits the last KEY= line of a unit file. "set VALUE" replaces its value;
+# "replace OLD NEW" replaces text inside it.
+edit_unit() {
+  python3 - "$@" <<'PY'
+import re, sys
+path, key, mode = sys.argv[1:4]
+with open(path) as f:
+    lines = f.read().split("\n")
+hits = [i for i, line in enumerate(lines) if re.match(r"\s*" + re.escape(key) + r"=\S", line)]
+if not hits:
+    sys.exit(f"{path}: no {key}= line")
+i = hits[-1]
+if mode == "set":
+    lines[i] = f"{key}={sys.argv[4]}"
+else:
+    old, new = sys.argv[4], sys.argv[5]
+    if old not in lines[i]:
+        sys.exit(f"{path}: {old!r} is not in its {key}= line")
+    lines[i] = lines[i].replace(old, new)
+with open(path, "w") as f:
+    f.write("\n".join(lines))
+PY
+}
+
+# Copies a unit file aside once per run, so a failed deploy can put it back.
+backup_unit() {
+  local copy
+  copy=$backup_dir/$(echo "$1" | tr '/' '_')
+  [[ -e $copy ]] && return 0
+  cp -p "$1" "$copy"
+  echo "$1" >> "$backup_dir/files"
+}
+
+restore_units() {
+  local file
+  if [[ -f $backup_dir/files ]]; then
+    while read -r file; do
+      cp -p "$backup_dir/$(echo "$file" | tr '/' '_')" "$file"
+    done < "$backup_dir/files"
+  fi
+  systemctl daemon-reload
+}
+
+# Points a service at a new directory (and, for the backend, a new venv).
+switch_service() {
+  local service=$1 old_dir=$2 new_dir=$3 old_venv=${4:-} new_venv=${5:-}
+  local wd_file exec_file exec_line
+  wd_file=$(defining_file "$service" WorkingDirectory)
+  exec_file=$(defining_file "$service" ExecStart)
+  backup_unit "$wd_file"
+  backup_unit "$exec_file"
+  edit_unit "$wd_file" WorkingDirectory set "$new_dir"
+  exec_line=$(unit_value "$exec_file" ExecStart)
+  if [[ -n $old_venv && $old_venv != "$new_venv" ]]; then
+    edit_unit "$exec_file" ExecStart replace "$old_venv" "$new_venv"
+    exec_line=$(unit_value "$exec_file" ExecStart)
+  fi
+  if [[ $exec_line == *"$old_dir"* ]]; then
+    edit_unit "$exec_file" ExecStart replace "$old_dir" "$new_dir"
+  fi
 }
 
 # A variable from a service's Environment= or EnvironmentFile= settings.
@@ -124,50 +193,7 @@ service_env() {
   printf '%s' "$value"
 }
 
-# First run only: make a service start from the "current" symlinks.
-bootstrap_service() {
-  local service=$1 link=$2 kind=$3
-  local dropin_dir=/etc/systemd/system/$service.service.d
-  local dropin=$dropin_dir/$DROPIN_NAME
-  [[ -f $dropin ]] && return 0
-
-  local old_wd exec_line new_exec
-  old_wd=$(systemctl show -p WorkingDirectory --value "$service")
-  old_wd=${old_wd#-}
-  [[ -n $old_wd && -d $old_wd ]] || die "$service: WorkingDirectory '$old_wd' not found"
-  exec_line=$(last_execstart "$service")
-  new_exec=$exec_line
-
-  set_link "$link" "$(readlink -f "$old_wd")"
-
-  if [[ $kind == backend ]]; then
-    local exe old_venv
-    exe=${exec_line%% *}
-    exe=${exe##[-@:+!]}
-    old_venv=$(dirname "$(dirname "$exe")")
-    [[ -f $old_venv/pyvenv.cfg ]] || die "$service: cannot find the virtualenv from ExecStart '$exec_line'"
-    set_link "$CURRENT_VENV_LINK" "$(readlink -f "$old_venv")"
-    new_exec=${new_exec//"$old_venv"/"$CURRENT_VENV_LINK"}
-  fi
-  new_exec=${new_exec//"$old_wd"/"$link"}
-
-  mkdir -p "$dropin_dir"
-  {
-    echo "# Added by Inspectra's GitHub deploy (deploy/ec2-deploy.sh) on $(date -u +%F)."
-    echo "# Runs the service from the release that is live now. To undo: delete"
-    echo "# this file and run: sudo systemctl daemon-reload"
-    echo "# Before: WorkingDirectory=$old_wd"
-    echo "# Before: ExecStart=$exec_line"
-    echo "[Service]"
-    echo "WorkingDirectory=$link"
-    if [[ $new_exec != "$exec_line" ]]; then
-      echo "ExecStart="
-      echo "ExecStart=$new_exec"
-    fi
-  } > "$dropin"
-  log "$service: added $dropin (no change until the links move)"
-  systemctl daemon-reload
-}
+# ------------------------------------------------------------- checks
 
 free_mb() { df -Pm "$BASE_DIR" | awk 'NR==2 {print $4}'; }
 
@@ -253,11 +279,7 @@ restart_changed() {
 
 rollback() {
   log "rolling back"
-  if [[ $deploy_backend == true ]]; then
-    set_link "$CURRENT_BACKEND_LINK" "$prev_backend"
-    set_link "$CURRENT_VENV_LINK" "$prev_venv"
-  fi
-  [[ $deploy_frontend == true ]] && set_link "$CURRENT_FRONTEND_LINK" "$prev_frontend"
+  restore_units
   restart_changed
   if health_checks; then
     log "rolled back to the previous release; it is healthy"
@@ -266,12 +288,12 @@ rollback() {
   fi
 }
 
-# A release or venv still in use by the live or previous setup.
+# A release or venv that the live or previous setup still uses.
 is_protected() {
   local dir path
   dir=$(readlink -f "$1")
-  for path in "$CURRENT_BACKEND_LINK" "$CURRENT_FRONTEND_LINK" "$CURRENT_VENV_LINK" \
-              "$CURRENT_BACKEND_LINK/storage" \
+  for path in "$(live_dir "$BACKEND_SERVICE")" "$(live_dir "$FRONTEND_SERVICE")" \
+              "$(live_venv)" "$(live_dir "$BACKEND_SERVICE")/storage" \
               "$(cat "$STATE_DIR/previous-backend" 2>/dev/null)" \
               "$(cat "$STATE_DIR/previous-frontend" 2>/dev/null)" \
               "$(cat "$STATE_DIR/previous-venv" 2>/dev/null)"; do
@@ -292,6 +314,22 @@ prune() {
   done
 }
 
+# Live directory and venv, as written in the unit files.
+live_dir_raw() {
+  local dir
+  dir=$(unit_value "$(defining_file "$1" WorkingDirectory)" WorkingDirectory)
+  printf '%s' "${dir#-}"
+}
+live_dir() { readlink -f "$(live_dir_raw "$1")"; }
+live_venv_raw() {
+  local exe
+  exe=$(unit_value "$(defining_file "$BACKEND_SERVICE" ExecStart)" ExecStart)
+  exe=${exe%% *}
+  exe=${exe##[-@:+!]}
+  dirname "$(dirname "$exe")"
+}
+live_venv() { readlink -f "$(live_venv_raw)"; }
+
 # ---------------------------------------------------------------- start
 
 [[ $EUID -eq 0 ]] || die "run as root (Systems Manager does)"
@@ -301,12 +339,18 @@ flock -w 1800 9 || die "another deploy is still running"
 
 log "commit $DEPLOY_SHA, components: $DEPLOY_COMPONENTS"
 
-bootstrap_service "$BACKEND_SERVICE" "$CURRENT_BACKEND_LINK" backend
-bootstrap_service "$FRONTEND_SERVICE" "$CURRENT_FRONTEND_LINK" frontend
-
-prev_backend=$(readlink -f "$CURRENT_BACKEND_LINK")
-prev_frontend=$(readlink -f "$CURRENT_FRONTEND_LINK")
-prev_venv=$(readlink -f "$CURRENT_VENV_LINK")
+# What is live now, from the unit files (also after a manual deploy).
+prev_backend_raw=$(live_dir_raw "$BACKEND_SERVICE")
+prev_frontend_raw=$(live_dir_raw "$FRONTEND_SERVICE")
+prev_venv_raw=$(live_venv_raw)
+prev_backend=$(readlink -f "$prev_backend_raw")
+prev_frontend=$(readlink -f "$prev_frontend_raw")
+prev_venv=$(readlink -f "$prev_venv_raw")
+[[ -d $prev_backend ]] || die "$BACKEND_SERVICE: live directory $prev_backend_raw not found"
+[[ -d $prev_frontend ]] || die "$FRONTEND_SERVICE: live directory $prev_frontend_raw not found"
+[[ -f $prev_venv/pyvenv.cfg ]] || die "$BACKEND_SERVICE: no virtualenv found from ExecStart ($prev_venv_raw)"
+log "live backend: $prev_backend_raw"
+log "live frontend: $prev_frontend_raw"
 
 deploy_backend=false
 deploy_frontend=false
@@ -315,8 +359,11 @@ case $DEPLOY_COMPONENTS in
   backend) deploy_backend=true ;;
   frontend) deploy_frontend=true ;;
   auto)
-    [[ $(cat "$STATE_DIR/backend.hash" 2>/dev/null) == "$DEPLOY_BACKEND_HASH" ]] || deploy_backend=true
-    [[ $(cat "$STATE_DIR/frontend.hash" 2>/dev/null) == "$DEPLOY_FRONTEND_HASH" ]] || deploy_frontend=true
+    # Changed code, or something else (such as a manual deploy) is live.
+    [[ $(cat "$STATE_DIR/backend.hash" 2>/dev/null) == "$DEPLOY_BACKEND_HASH" &&
+       $(cat "$STATE_DIR/backend.release" 2>/dev/null) == "$prev_backend" ]] || deploy_backend=true
+    [[ $(cat "$STATE_DIR/frontend.hash" 2>/dev/null) == "$DEPLOY_FRONTEND_HASH" &&
+       $(cat "$STATE_DIR/frontend.release" 2>/dev/null) == "$prev_frontend" ]] || deploy_frontend=true
     ;;
   *) die "unknown DEPLOY_COMPONENTS '$DEPLOY_COMPONENTS'" ;;
 esac
@@ -325,6 +372,12 @@ if [[ $deploy_backend == false && $deploy_frontend == false ]]; then
   exit 0
 fi
 log "deploying backend: $deploy_backend, frontend: $deploy_frontend"
+
+# Fail now, not after the build, if the unit files cannot be edited.
+for service in "$BACKEND_SERVICE" "$FRONTEND_SERVICE"; do
+  defining_file "$service" WorkingDirectory > /dev/null
+  defining_file "$service" ExecStart > /dev/null
+done
 
 need_mb=$MIN_FREE_MB_BACKEND
 [[ $deploy_frontend == true ]] && need_mb=$MIN_FREE_MB_FRONTEND
@@ -360,7 +413,7 @@ log "release directory: $release"
 [[ $deploy_backend == true ]] && as_app tar -xzf "$incoming/backend.tar.gz" -C "$release/app"
 [[ $deploy_frontend == true ]] && as_app tar -xzf "$incoming/frontend.tar.gz" -C "$release/app"
 
-new_venv=$prev_venv
+new_venv=$prev_venv_raw
 if [[ $deploy_backend == true ]]; then
   app=$release/app
 
@@ -389,7 +442,7 @@ if [[ $deploy_backend == true ]]; then
   # Virtualenv: reuse the live one if it already has everything.
   if dry_run=$(as_app "$prev_venv/bin/python" -m pip install --dry-run --no-input --disable-pip-version-check \
                  -r "$app/requirements.txt" 2>&1) && ! grep -q '^Would install' <<< "$dry_run"; then
-    log "virtualenv: reusing $prev_venv"
+    log "virtualenv: reusing $prev_venv_raw"
   else
     req_hash=$(sha256sum "$app/requirements.txt" | cut -c1-12)
     new_venv=$VENVS_DIR/py-$req_hash
@@ -437,7 +490,6 @@ if [[ $deploy_frontend == true ]]; then
   log "frontend build passed"
 fi
 
-# Note what was live before the switch, for rollback and pruning.
 iot_was_connected=false
 if [[ $deploy_backend == true ]] && iot_connected; then iot_was_connected=true; fi
 
@@ -450,12 +502,16 @@ if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
   done
 fi
 
-# Switch.
+# Switch: edit the override lines, keeping copies for rollback.
+backup_dir=$STATE_DIR/systemd-backup/$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$backup_dir"
 if [[ $deploy_backend == true ]]; then
-  set_link "$CURRENT_BACKEND_LINK" "$release/app"
-  set_link "$CURRENT_VENV_LINK" "$new_venv"
+  switch_service "$BACKEND_SERVICE" "$prev_backend_raw" "$release/app" "$prev_venv_raw" "$new_venv"
 fi
-[[ $deploy_frontend == true ]] && set_link "$CURRENT_FRONTEND_LINK" "$release/app/dashboard"
+if [[ $deploy_frontend == true ]]; then
+  switch_service "$FRONTEND_SERVICE" "$prev_frontend_raw" "$release/app/dashboard"
+fi
+systemctl daemon-reload
 log "switched; restarting"
 restart_changed
 
@@ -468,14 +524,19 @@ fi
 # Record what is live and what to roll back to by hand.
 if [[ $deploy_backend == true ]]; then
   echo "$DEPLOY_BACKEND_HASH" > "$STATE_DIR/backend.hash"
+  readlink -f "$release/app" > "$STATE_DIR/backend.release"
   echo "$prev_backend" > "$STATE_DIR/previous-backend"
   echo "$prev_venv" > "$STATE_DIR/previous-venv"
 fi
 if [[ $deploy_frontend == true ]]; then
   echo "$DEPLOY_FRONTEND_HASH" > "$STATE_DIR/frontend.hash"
+  readlink -f "$release/app/dashboard" > "$STATE_DIR/frontend.release"
   echo "$prev_frontend" > "$STATE_DIR/previous-frontend"
 fi
-echo "$(date -u +%FT%TZ) $DEPLOY_SHA backend=$deploy_backend frontend=$deploy_frontend $release" >> "$STATE_DIR/history.log"
+echo "$(date -u +%FT%TZ) $DEPLOY_SHA backend=$deploy_backend frontend=$deploy_frontend $release (backup: $backup_dir)" >> "$STATE_DIR/history.log"
+
+# Keep the five newest backups of the unit files.
+find "$STATE_DIR/systemd-backup" -mindepth 1 -maxdepth 1 -type d | sort | head -n -5 | xargs -r rm -rf --
 
 prune
 log "done: $DEPLOY_SHA is live (free disk: $(free_mb) MB)"
