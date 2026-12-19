@@ -64,6 +64,9 @@ BUSY_WAIT_SECONDS=${BUSY_WAIT_SECONDS:-600}
 # An inspection still "receiving" region photos counts as busy when it was
 # created this recently (older ones are treated as abandoned).
 RECEIVING_WINDOW_MINUTES=${RECEIVING_WINDOW_MINUTES:-15}
+# A browser photo batch that has not completed counts as busy until it has
+# made no progress for this long (a failed photo never completes it).
+BATCH_STALL_SECONDS=${BATCH_STALL_SECONDS:-300}
 LOCK_FILE=${LOCK_FILE:-$BASE_DIR/deploy.lock}
 LOCK_WAIT_SECONDS=${LOCK_WAIT_SECONDS:-1800}
 HEALTH_TIMEOUT_SECONDS=${HEALTH_TIMEOUT_SECONDS:-180}
@@ -207,21 +210,35 @@ service_env() {
 free_mb() { df -Pm "$BASE_DIR" | awk 'NR==2 {print $4}'; }
 
 # Prints why the backend is busy and returns 0, or returns 1 when idle.
+# A line starting with "batch " is a browser photo batch that is not
+# complete yet; the caller decides whether it is still moving.
 backend_busy() {
-  curl -fsS -m 10 "$BACKEND_LOCAL_URL/health" > /dev/null 2>&1 || return 1  # down: nothing is running
-  local live list
+  local health live list batch
+  health=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/health" 2> /dev/null) || return 1  # down: nothing is running
   live=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/photo-progress/live/current") \
     || { echo "could not read the live photo progress"; return 0; }
   list=$(curl -fsS -m 30 "$BACKEND_LOCAL_URL/inspections?limit=25") \
     || { echo "could not read recent inspections"; return 0; }
-  LIVE="$live" LIST="$list" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
+  batch=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/photo-progress/batches/current") \
+    || { echo "could not read the photo batch progress"; return 0; }
+  HEALTH="$health" LIVE="$live" LIST="$list" BATCH="$batch" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
 import json, os, sys
 from datetime import datetime, timedelta, timezone
+
+def busy(message):
+    print(message)
+    sys.exit(0)
+
+# Record changes not yet written to DynamoDB live only in memory.
+unsaved = json.loads(os.environ["HEALTH"]).get("storage", {}).get("unsaved_changes") or 0
+if unsaved:
+    busy(f"{unsaved} record change(s) not yet saved to DynamoDB")
+
 live = json.loads(os.environ["LIVE"])
 idle = {"idle", "done", "error", "upload_failed", "not_identified"}
 if live.get("phase", "idle") not in idle:
-    print(f"a photo is being processed (phase {live.get('phase')})")
-    sys.exit(0)
+    busy(f"a photo is being processed or uploaded (phase {live.get('phase')})")
+
 recent = datetime.now(timezone.utc) - timedelta(minutes=int(os.environ["WINDOW"]))
 running, receiving = [], []
 for item in json.loads(os.environ["LIST"]).get("inspections", []):
@@ -234,11 +251,13 @@ for item in json.loads(os.environ["LIST"]).get("inspections", []):
         if created >= recent:
             receiving.append(item["inspection_id"])
 if running:
-    print("inspection running: " + ", ".join(running))
-    sys.exit(0)
+    busy("inspection running: " + ", ".join(running))
 if receiving:
-    print("inspection receiving photos: " + ", ".join(receiving))
-    sys.exit(0)
+    busy("inspection receiving photos: " + ", ".join(receiving))
+
+batch = json.loads(os.environ["BATCH"])
+if batch.get("batch_id") and batch.get("completed", 0) < batch.get("total", 0):
+    busy(f"batch {batch['batch_id']} {batch['completed']}/{batch['total']}")
 sys.exit(1)
 PY
 }
@@ -539,7 +558,21 @@ if [[ $deploy_backend == true ]] && iot_connected; then iot_was_connected=true; 
 
 if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
   deadline=$((SECONDS + BUSY_WAIT_SECONDS))
+  batch_seen=""
+  batch_since=$SECONDS
   while reason=$(backend_busy); do
+    if [[ $reason == batch\ * ]]; then
+      # A batch counts only while it moves: a failed or skipped photo never
+      # completes, so one that stands still this long is treated as stopped.
+      if [[ $reason != "$batch_seen" ]]; then
+        batch_seen=$reason
+        batch_since=$SECONDS
+      elif (( SECONDS - batch_since >= BATCH_STALL_SECONDS )); then
+        log "photo batch ${reason#batch } has not moved for ${BATCH_STALL_SECONDS}s and nothing else is running; treating it as stopped"
+        break
+      fi
+      reason="photo batch ${reason#batch } done"
+    fi
     (( SECONDS < deadline )) || die "still busy after ${BUSY_WAIT_SECONDS}s ($reason); nothing was switched. Run the workflow again later."
     log "waiting: $reason"
     sleep 15
