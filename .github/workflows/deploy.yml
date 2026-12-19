@@ -21,6 +21,10 @@ on:
       - dashboard/**
       - deploy/**
       - .github/workflows/deploy.yml
+  # Pull requests run the tests only, so branch protection can require them.
+  # No path filter here: a required check must run on every pull request.
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       components:
@@ -29,14 +33,9 @@ on:
         options: [auto, backend, frontend, both]
         default: auto
       skip_busy_check:
-        description: Restart the backend even while an inspection is running
+        description: Restart the backend even while it looks busy or cannot be read
         type: boolean
         default: false
-
-# One deploy at a time; a newer push waits for the running one to finish.
-concurrency:
-  group: deploy-ec2
-  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -79,7 +78,11 @@ jobs:
   deploy:
     name: Deploy
     needs: test
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # One deploy at a time; a newer push waits for the running one to finish.
+    concurrency:
+      group: deploy-ec2
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

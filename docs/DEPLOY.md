@@ -52,7 +52,11 @@ the release packages are about 35 MB each and the bucket deletes them after
 
 These commands use the AWS CLI already configured on your laptop. Run them
 in one PowerShell window, top to bottom, so the names from step 1 carry on.
-Each block prints what it did; stop and check if a command prints an error.
+Each block prints what it did. The first block sets PowerShell to stop at
+the first failed command, so a later command never runs on top of a
+failure. After fixing a failure, run the failed block again from the
+command that failed; commands before it already succeeded and some (such
+as creating the role) cannot be repeated.
 
 ### 0. Temporary setup permissions
 
@@ -115,13 +119,23 @@ permissions boundary, editing the boundary policy, or deleting anything.
 Replace the instance ID, role and profile names first.
 
 ```powershell
+# Stop at the first error, including a failed AWS CLI or ssh command.
+$ErrorActionPreference = "Stop"
+$PSNativeCommandUseErrorActionPreference = $true   # PowerShell 7.3 and later
+function Invoke-Aws {
+  $out = & aws @args
+  if ($LASTEXITCODE -ne 0) { throw "aws $($args -join ' ') failed (exit code $LASTEXITCODE). Fix it, then run this block again." }
+  $out
+}
+
 $Region     = "ap-south-1"
 $InstanceId = "i-0123456789abcdef0"      # your EC2 instance ID
-$Repo       = "SiddharthSingh00769/Inspectra"
+# GitHub's ID-based subject for this repository: owner@owner-id/repo@repo-id
+$RepoSub    = "SiddharthSingh00769@144914078/Inspectra@1483756825"
 $RoleName   = "inspectra-github-deploy"
 
-$AccountId = aws sts get-caller-identity --query Account --output text
-$MyArn     = aws sts get-caller-identity --query Arn --output text
+$AccountId = Invoke-Aws sts get-caller-identity --query Account --output text
+$MyArn     = Invoke-Aws sts get-caller-identity --query Arn --output text
 $Bucket    = "inspectra-deploy-$AccountId"
 "Signed in as $MyArn in account $AccountId"
 
@@ -134,9 +148,10 @@ $Now         = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 function Test-Perm($Actions, $Resource, $ExtraContext) {
   $ctx = @("ContextKeyName=aws:CurrentTime,ContextKeyValues=$Now,ContextKeyType=date")
   if ($ExtraContext) { $ctx += $ExtraContext }
-  aws iam simulate-principal-policy --policy-source-arn $UserArn `
-    --action-names $Actions --resource-arns $Resource --context-entries $ctx `
-    --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output text
+  $cmd = @("iam", "simulate-principal-policy", "--policy-source-arn", $UserArn, "--action-names") + $Actions +
+         @("--resource-arns", $Resource, "--context-entries") + $ctx +
+         @("--query", "EvaluationResults[].[EvalActionName,EvalDecision]", "--output", "text")
+  Invoke-Aws @cmd
 }
 
 Test-Perm @("iam:SimulatePrincipalPolicy") $UserArn
@@ -168,25 +183,25 @@ resource name with the policy before going on.
 ```powershell
 # GitHub's OIDC identity provider (once per AWS account).
 $OidcArn  = "arn:aws:iam::${AccountId}:oidc-provider/token.actions.githubusercontent.com"
-$Existing = aws iam list-open-id-connect-providers --query "OpenIDConnectProviderList[].Arn" --output text
+$Existing = Invoke-Aws iam list-open-id-connect-providers --query "OpenIDConnectProviderList[].Arn" --output text
 if ("$Existing" -like "*$OidcArn*") {
   "GitHub OIDC provider already exists"
 } else {
-  aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com `
+  Invoke-Aws iam create-open-id-connect-provider --url https://token.actions.githubusercontent.com `
     --client-id-list sts.amazonaws.com
 }
 # If the CLI asks for a thumbprint, run the create command again with:
 #   --thumbprint-list 6938fd4d98bab03faadb97b34396831e3780aea1
 
 # Private bucket for release packages, deleted after 7 days.
-aws s3api create-bucket --bucket $Bucket --region $Region `
+Invoke-Aws s3api create-bucket --bucket $Bucket --region $Region `
   --create-bucket-configuration LocationConstraint=$Region
-aws s3api put-public-access-block --bucket $Bucket --region $Region `
+Invoke-Aws s3api put-public-access-block --bucket $Bucket --region $Region `
   --public-access-block-configuration "BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true"
 @'
 {"Rules":[{"ID":"expire-releases","Status":"Enabled","Filter":{"Prefix":"releases/"},"Expiration":{"Days":7}}]}
 '@ | Set-Content -Encoding ascii lifecycle.json
-aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $Region `
+Invoke-Aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $Region `
   --lifecycle-configuration file://lifecycle.json
 
 # Role that only workflows on this repository's main branch can use.
@@ -199,7 +214,7 @@ aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $Region `
     "Action": "sts:AssumeRoleWithWebIdentity",
     "Condition": {"StringEquals": {
       "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-      "token.actions.githubusercontent.com:sub": "repo:${Repo}:ref:refs/heads/main"
+      "token.actions.githubusercontent.com:sub": "repo:${RepoSub}:ref:refs/heads/main"
     }}
   }]
 }
@@ -227,17 +242,24 @@ aws s3api put-bucket-lifecycle-configuration --bucket $Bucket --region $Region `
 "@ | Set-Content -Encoding ascii permissions.json
 
 $BoundaryArn = "arn:aws:iam::${AccountId}:policy/inspectra-deploy-boundary"
-aws iam create-policy --policy-name inspectra-deploy-boundary `
+Invoke-Aws iam create-policy --policy-name inspectra-deploy-boundary `
   --description "Most the Inspectra GitHub deploy role can ever do" `
   --policy-document file://permissions.json
-aws iam create-role --role-name $RoleName --assume-role-policy-document file://trust.json `
+Invoke-Aws iam create-role --role-name $RoleName --assume-role-policy-document file://trust.json `
   --permissions-boundary $BoundaryArn
-aws iam put-role-policy --role-name $RoleName --policy-name inspectra-deploy `
+Invoke-Aws iam put-role-policy --role-name $RoleName --policy-name inspectra-deploy `
   --policy-document file://permissions.json
 ```
 
-The repository name in the role's condition is case-sensitive; keep
-`SiddharthSingh00769/Inspectra` as GitHub shows it.
+The role trusts exactly `repo:SiddharthSingh00769@144914078/Inspectra@1483756825:ref:refs/heads/main`.
+GitHub gives repositories created after July 15, 2026 an immutable subject
+that adds the owner and repository IDs (`repo:OWNER@OWNER-ID/REPO@REPO-ID:ref:refs/heads/BRANCH`),
+and this repository was created on Dec 4, 2026. The IDs come from GitHub's
+API (owner 144914078, repository 1483756825). Because the IDs are part of
+the subject, a different repository that later takes the same name cannot
+use the role. If you rename or transfer the repository, update the names in
+this condition. Source: GitHub's OpenID Connect reference,
+https://docs.github.com/actions/reference/openid-connect-reference
 
 Because of the boundary, even if someone later adds a broader policy to
 `inspectra-github-deploy`, it still cannot do more than the four
@@ -249,13 +271,13 @@ This adds one AWS-managed policy to the instance's existing IAM role and
 changes nothing else in it.
 
 ```powershell
-$ProfileArn = aws ec2 describe-instances --instance-ids $InstanceId --region $Region `
+$ProfileArn = Invoke-Aws ec2 describe-instances --instance-ids $InstanceId --region $Region `
   --query "Reservations[0].Instances[0].IamInstanceProfile.Arn" --output text
 $ProfileName  = $ProfileArn.Split('/')[-1]
-$InstanceRole = aws iam get-instance-profile --instance-profile-name $ProfileName `
+$InstanceRole = Invoke-Aws iam get-instance-profile --instance-profile-name $ProfileName `
   --query "InstanceProfile.Roles[0].RoleName" --output text
 "Instance role: $InstanceRole"
-aws iam attach-role-policy --role-name $InstanceRole `
+Invoke-Aws iam attach-role-policy --role-name $InstanceRole `
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 ```
 
@@ -271,6 +293,7 @@ Use the same key and Elastic IP as your manual deploy.
 $KeyPath = "C:\path\to\your-key.pem"     # your existing SSH key
 $Ec2Host = "your-elastic-ip"
 ssh -i $KeyPath "ubuntu@$Ec2Host" "sudo snap restart amazon-ssm-agent && echo agent-restarted; ls /opt/nodejs/bin/node; python3.11 -m venv --help >/dev/null && echo python-venv-ok; df -h /home/ubuntu/inspectra"
+if ($LASTEXITCODE -ne 0) { throw "ssh check failed (exit code $LASTEXITCODE)" }
 ```
 
 - `agent-restarted`: the SSM agent (included in Ubuntu AMIs) picked up the
@@ -285,7 +308,7 @@ Then, back on the laptop, the instance should show `Online` within a few
 minutes:
 
 ```powershell
-aws ssm describe-instance-information --region $Region `
+Invoke-Aws ssm describe-instance-information --region $Region `
   --query "InstanceInformationList[].[InstanceId,PingStatus]" --output table
 ```
 
@@ -346,7 +369,10 @@ The full list is at the top of `deploy/ec2-deploy.sh`.
 ## While an inspection is running
 
 Before restarting the backend the script waits up to 10 minutes while any
-of these is true, then stops without changing anything:
+of these is true, then stops without changing anything. It fails safe: if
+the backend or any of these endpoints cannot be read or returns an error,
+that counts as busy too. It reads every inspection, page by page, not only
+the newest ones.
 
 - `/health` shows record changes not yet saved to DynamoDB
   (`unsaved_changes`), which exist only in memory;
@@ -355,13 +381,14 @@ of these is true, then stops without changing anything:
 - a recent inspection has status `inspecting`;
 - an inspection created in the last 15 minutes still has status
   `receiving` (its region photos are being uploaded). Older `receiving`
-  inspections are treated as abandoned;
+  inspections are treated as abandoned, and the deploy log lists them;
 - `/photo-progress/batches/current` shows a browser photo batch that is not
   complete and is still moving. A batch whose count has not changed for 5
   minutes, with nothing else running, is treated as stopped, because a
   photo that fails or is not identified never completes its batch.
 
-Run the workflow again later, or tick **skip busy check**. The limits can
+Run the workflow again later, or tick **skip busy check** (for example
+when the backend is down and this deploy is the fix). The limits can
 be changed in `deploy.env` (`RECEIVING_WINDOW_MINUTES`,
 `BATCH_STALL_SECONDS`, `BUSY_WAIT_SECONDS`).
 
@@ -384,17 +411,28 @@ output in its log.
 ## Deploying by hand
 
 Your manual SSH deploy works as before. To keep it from overlapping with an
-automatic deploy, run it inside a shell that holds the deploy lock:
+automatic deploy, run it inside a shell that holds the same deploy lock
+(`/home/ubuntu/inspectra/deploy.lock`). Every automatic deploy installs a
+small helper for that at `/home/ubuntu/inspectra/deploy-lock`:
 
 ```bash
-flock --verbose /home/ubuntu/inspectra/deploy.lock bash
+/home/ubuntu/inspectra/deploy-lock
+# "Holding the deploy lock..." then a shell opens:
 # ... your usual manual deploy steps ...
 exit   # releases the lock
 ```
 
-If an automatic deploy is running, `flock` waits until it ends. The lock
-file is created by the first automatic deploy; before that, `flock`
-creates it.
+Or for a single command: `/home/ubuntu/inspectra/deploy-lock sudo systemctl restart inspectra-backend`.
+If an automatic deploy is running, the helper says so and waits for it to
+finish. While you hold the lock, an automatic deploy waits up to 30
+minutes, then stops without changing anything.
+
+Before the first automatic deploy the helper does not exist yet; this one
+line takes the same lock:
+
+```bash
+flock /home/ubuntu/inspectra/deploy.lock bash
+```
 
 ## Rolling back by hand
 
@@ -418,8 +456,48 @@ release is live and deploys `main` again.
 Your systemd files keep pointing at the last deployed release, and your
 manual deploy carries on from there.
 
-Anyone who can push to `main` can run code on the instance through this
-workflow, the same as with the manual deploy. Keep `main` protected.
+## Who can run code on the instance
+
+Systems Manager runs `deploy/ec2-deploy.sh` on the instance as **root**,
+through AWS's `AWS-RunShellScript` document. The deploy role can only run
+commands on this one instance and cannot read or change anything else in
+AWS, but on that instance a command runs with full root rights. So anyone
+who can get code onto `main` can run any command as root on the EC2
+(through the workflow file, the deploy script, or code the deploy builds
+and starts). That is the same trust you give your laptop and SSH key
+today; it moves to whoever can change `main`.
+
+To keep that to you, set these in GitHub under **Settings → Branches →
+Add branch ruleset** (or **Branch protection rules**) for `main`:
+
+- **Require a pull request before merging.** Nobody, including you, pushes
+  straight to `main`; every change shows up as a pull request first.
+- **Require status checks to pass:** pick the **Tests** check (the
+  workflow runs it on every pull request).
+- **Block force pushes** and **restrict deletions**, so history and the
+  branch cannot be rewritten or removed.
+- **Keep the collaborator list short** (**Settings → Collaborators**). On
+  a personal repository only you and the collaborators you add can push,
+  so each collaborator can reach root on the instance through `main`.
+- **Require approvals** only once someone else can review: GitHub does not
+  let you approve your own pull request, so on a one-person repository
+  this blocks every merge. With a second maintainer, require one approval
+  and add a `.github/CODEOWNERS` file such as
+  `/.github/ @SiddharthSingh00769` and `/deploy/ @SiddharthSingh00769`,
+  with **Require review from Code Owners** on.
+- Keep **Settings → Actions → General → Fork pull request workflows**
+  at its default (approval required for outside contributors). Pull
+  requests from forks never get AWS access: the role only trusts runs on
+  `main` of this repository.
+
+Optional, for a deliberate click before each deploy: create a GitHub
+environment (**Settings → Environments → New environment**, for example
+`production`) with **Required reviewers** set to you, and add
+`environment: production` to the `deploy` job. Environments with required
+reviewers are free on public repositories. This changes the subject GitHub
+sends to `repo:SiddharthSingh00769@144914078/Inspectra@1483756825:environment:production`,
+so the role's trust condition must be changed to that value at the same
+time, or deploys are refused.
 
 ## Appendix: the same setup from a Linux shell or AWS CloudShell
 
@@ -428,11 +506,12 @@ Steps 1 to 3 in bash. Steps 4 to 6 are the same as above.
 #### 1. Names used below
 
 ```bash
+set -euo pipefail
 REGION=ap-south-1
 INSTANCE_ID=i-0123456789abcdef0   # your EC2 instance ID
 ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
 BUCKET=inspectra-deploy-$ACCOUNT_ID
-REPO=SiddharthSingh00769/Inspectra
+REPO_SUB=SiddharthSingh00769@144914078/Inspectra@1483756825   # owner@owner-id/repo@repo-id
 ROLE_NAME=inspectra-github-deploy
 ```
 
@@ -466,7 +545,7 @@ cat > trust.json <<EOF
     "Action": "sts:AssumeRoleWithWebIdentity",
     "Condition": {"StringEquals": {
       "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-      "token.actions.githubusercontent.com:sub": "repo:$REPO:ref:refs/heads/main"
+      "token.actions.githubusercontent.com:sub": "repo:$REPO_SUB:ref:refs/heads/main"
     }}
   }]
 }

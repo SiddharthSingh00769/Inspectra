@@ -209,56 +209,90 @@ service_env() {
 
 free_mb() { df -Pm "$BASE_DIR" | awk 'NR==2 {print $4}'; }
 
-# Prints why the backend is busy and returns 0, or returns 1 when idle.
-# A line starting with "batch " is a browser photo batch that is not
-# complete yet; the caller decides whether it is still moving.
+# Prints why a backend restart must wait and returns 0, or returns 1 when
+# nothing is running. It fails safe: if the backend or any status endpoint
+# cannot be read, that counts as busy, so nothing is switched. A line that
+# starts with "batch " is a browser photo batch that is not complete yet;
+# the caller decides whether it is still moving.
 backend_busy() {
-  local health live list batch
-  health=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/health" 2> /dev/null) || return 1  # down: nothing is running
-  live=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/photo-progress/live/current") \
-    || { echo "could not read the live photo progress"; return 0; }
-  list=$(curl -fsS -m 30 "$BACKEND_LOCAL_URL/inspections?limit=25") \
-    || { echo "could not read recent inspections"; return 0; }
-  batch=$(curl -fsS -m 10 "$BACKEND_LOCAL_URL/photo-progress/batches/current") \
-    || { echo "could not read the photo batch progress"; return 0; }
-  HEALTH="$health" LIVE="$live" LIST="$list" BATCH="$batch" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
-import json, os, sys
+  BACKEND="$BACKEND_LOCAL_URL" WINDOW="$RECEIVING_WINDOW_MINUTES" python3 - <<'PY'
+import json, os, sys, urllib.request
 from datetime import datetime, timedelta, timezone
+
+base = os.environ["BACKEND"].rstrip("/")
 
 def busy(message):
     print(message)
     sys.exit(0)
 
-# Record changes not yet written to DynamoDB live only in memory.
-unsaved = json.loads(os.environ["HEALTH"]).get("storage", {}).get("unsaved_changes") or 0
-if unsaved:
-    busy(f"{unsaved} record change(s) not yet saved to DynamoDB")
+def get(path, timeout=30):
+    try:
+        with urllib.request.urlopen(base + path, timeout=timeout) as response:
+            return json.load(response)
+    except Exception as exc:  # unreachable, HTTP error or not JSON: fail safe
+        busy(f"could not read {path} ({exc.__class__.__name__}: {exc})")
 
-live = json.loads(os.environ["LIVE"])
-idle = {"idle", "done", "error", "upload_failed", "not_identified"}
-if live.get("phase", "idle") not in idle:
-    busy(f"a photo is being processed or uploaded (phase {live.get('phase')})")
+def main():
+    check()
 
-recent = datetime.now(timezone.utc) - timedelta(minutes=int(os.environ["WINDOW"]))
-running, receiving = [], []
-for item in json.loads(os.environ["LIST"]).get("inspections", []):
-    if item.get("status") == "inspecting":
-        running.append(item["inspection_id"])
-    elif item.get("status") == "receiving":
-        created = datetime.fromisoformat(str(item.get("created_at", "")).replace("Z", "+00:00"))
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-        if created >= recent:
-            receiving.append(item["inspection_id"])
-if running:
-    busy("inspection running: " + ", ".join(running))
-if receiving:
-    busy("inspection receiving photos: " + ", ".join(receiving))
+def check():
+    health = get("/health", timeout=10)
+    if health.get("status") != "healthy":
+        busy(f"/health says {health.get('status')!r}")
 
-batch = json.loads(os.environ["BATCH"])
-if batch.get("batch_id") and batch.get("completed", 0) < batch.get("total", 0):
-    busy(f"batch {batch['batch_id']} {batch['completed']}/{batch['total']}")
-sys.exit(1)
+    # Record changes not yet written to DynamoDB live only in memory.
+    unsaved = (health.get("storage") or {}).get("unsaved_changes") or 0
+    if unsaved:
+        busy(f"{unsaved} record change(s) not yet saved to DynamoDB")
+
+    live = get("/photo-progress/live/current", timeout=10)
+    if live.get("phase", "idle") not in {"idle", "done", "error", "upload_failed", "not_identified"}:
+        busy(f"a photo is being processed or uploaded (phase {live.get('phase')})")
+
+    # Every inspection, page by page (the API returns at most 1000 at a time).
+    items, offset = [], 0
+    while True:
+        page = get(f"/inspections?limit=1000&offset={offset}", timeout=120)
+        batch_items = page.get("inspections") or []
+        items += batch_items
+        offset += len(batch_items)
+        if not batch_items or offset >= int(page.get("total", 0)):
+            break
+
+    recent = datetime.now(timezone.utc) - timedelta(minutes=int(os.environ["WINDOW"]))
+    running, receiving, stale = [], [], []
+    for item in items:
+        if item.get("status") == "inspecting":
+            running.append(item["inspection_id"])
+        elif item.get("status") == "receiving":
+            try:
+                created = datetime.fromisoformat(str(item.get("created_at")).replace("Z", "+00:00"))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+            except ValueError:
+                busy(f"inspection {item['inspection_id']} is receiving and has no readable created_at")
+            (receiving if created >= recent else stale).append(item["inspection_id"])
+    if running:
+        busy("inspection running: " + ", ".join(running))
+    if receiving:
+        busy("inspection receiving photos: " + ", ".join(receiving))
+    if stale:
+        # Not silent: these show in the deploy log for you to look at.
+        print(f"note: {len(stale)} inspection(s) still 'receiving' but created more than "
+              f"{os.environ['WINDOW']} min ago are treated as abandoned: " + ", ".join(stale[:20]),
+              file=sys.stderr)
+
+    batch = get("/photo-progress/batches/current", timeout=10)
+    if batch.get("batch_id") and batch.get("completed", 0) < batch.get("total", 0):
+        busy(f"batch {batch['batch_id']} {batch['completed']}/{batch['total']}")
+    sys.exit(1)
+
+try:
+    main()
+except SystemExit:
+    raise
+except Exception as exc:  # any surprise in the answers: fail safe
+    busy(f"could not check whether the backend is busy ({exc.__class__.__name__}: {exc})")
 PY
 }
 
@@ -388,6 +422,23 @@ if ! flock -n 9; then
   log "waiting for the deploy lock ($LOCK_FILE): another deploy, maybe a manual one, holds it"
   flock -w "$LOCK_WAIT_SECONDS" 9 || die "the deploy lock was still held after ${LOCK_WAIT_SECONDS}s; nothing was changed"
 fi
+
+# Install the helper that manual SSH deploys use to take the same lock.
+install -m 0755 -o "$APP_USER" -g "$APP_GROUP" /dev/stdin "$BASE_DIR/deploy-lock" <<EOF
+#!/usr/bin/env bash
+# Holds the Inspectra deploy lock while you deploy by hand, so an automatic
+# deploy from GitHub waits until you finish. Installed by ec2-deploy.sh.
+#   $BASE_DIR/deploy-lock             opens a shell; type exit when done
+#   $BASE_DIR/deploy-lock COMMAND...  runs one command, then releases
+set -eu
+exec 9>> "$LOCK_FILE"
+if ! flock -n 9; then
+  echo "An automatic deploy is running; waiting for it to finish..."
+  flock 9
+fi
+echo "Holding the deploy lock ($LOCK_FILE). Automatic deploys wait until you exit."
+if [ "\$#" -gt 0 ]; then "\$@"; else bash -i; fi
+EOF
 
 log "commit $DEPLOY_SHA, components: $DEPLOY_COMPONENTS"
 
@@ -573,7 +624,7 @@ if [[ $deploy_backend == true && $DEPLOY_SKIP_BUSY_CHECK != true ]]; then
       fi
       reason="photo batch ${reason#batch } done"
     fi
-    (( SECONDS < deadline )) || die "still busy after ${BUSY_WAIT_SECONDS}s ($reason); nothing was switched. Run the workflow again later."
+    (( SECONDS < deadline )) || die "still busy after ${BUSY_WAIT_SECONDS}s ($reason); nothing was switched. Run the workflow again later, or with skip busy check if the backend is down and this deploy is the fix."
     log "waiting: $reason"
     sleep 15
   done
