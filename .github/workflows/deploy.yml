@@ -1,0 +1,224 @@
+# Tests every push to main, then deploys it to the EC2 instance.
+#
+# GitHub signs in to AWS with OIDC (no AWS keys stored in GitHub), uploads
+# the release packages to S3 and asks AWS Systems Manager to run
+# deploy/ec2-deploy.sh on the instance, so SSH stays limited to your IP.
+# One-time AWS and GitHub setup: docs/DEPLOY.md.
+
+name: Deploy to EC2
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - backend/**
+      - inspection/**
+      - config/**
+      - contracts/**
+      - sim/**
+      - models/**
+      - requirements.txt
+      - dashboard/**
+      - deploy/**
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+    inputs:
+      components:
+        description: What to deploy (auto deploys only what changed since the live release)
+        type: choice
+        options: [auto, backend, frontend, both]
+        default: auto
+      skip_busy_check:
+        description: Restart the backend even while an inspection is running
+        type: boolean
+        default: false
+
+# One deploy at a time; a newer push waits for the running one to finish.
+concurrency:
+  group: deploy-ec2
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Backend tests
+        env:
+          # Keep the tests off any real AWS account.
+          AWS_EC2_METADATA_DISABLED: "true"
+        run: |
+          pip install -r requirements.txt pytest
+          python -m pytest -q backend/tests
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Dashboard lint and tests
+        working-directory: dashboard
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          node --test tests/*.test.cjs
+
+  deploy:
+    name: Deploy
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write # lets the job sign in to AWS with OIDC
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'ap-south-1' }}
+      ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      BUCKET: ${{ vars.DEPLOY_S3_BUCKET }}
+      INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+    steps:
+      - name: Check the deploy settings
+        run: |
+          missing=""
+          [ -n "$ROLE_ARN" ] || missing="$missing AWS_DEPLOY_ROLE_ARN"
+          [ -n "$BUCKET" ] || missing="$missing DEPLOY_S3_BUCKET"
+          [ -n "$INSTANCE_ID" ] || missing="$missing EC2_INSTANCE_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::Deploy is not set up yet. Add these repository variables:$missing (see docs/DEPLOY.md)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - name: Package the release
+        id: package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          git archive --format=tar.gz --output=dist/backend.tar.gz HEAD \
+            backend inspection config contracts sim models requirements.txt \
+            ':(exclude)backend/tests'
+          # contracts/ is needed by the dashboard's sync-mocks step before the build.
+          git archive --format=tar.gz --output=dist/frontend.tar.gz HEAD dashboard contracts
+          cp deploy/ec2-deploy.sh dist/ec2-deploy.sh
+
+          # Tree hashes: the instance compares them with what is live to
+          # decide whether the backend, the frontend or both changed.
+          backend_hash=$(git rev-parse HEAD:backend HEAD:inspection HEAD:config HEAD:contracts \
+            HEAD:sim HEAD:models HEAD:requirements.txt | sha256sum | cut -c1-40)
+          frontend_hash=$(git rev-parse HEAD:dashboard HEAD:contracts | sha256sum | cut -c1-40)
+          {
+            echo "backend_hash=$backend_hash"
+            echo "frontend_hash=$frontend_hash"
+            echo "backend_sha256=$(sha256sum dist/backend.tar.gz | cut -d' ' -f1)"
+            echo "frontend_sha256=$(sha256sum dist/frontend.tar.gz | cut -d' ' -f1)"
+            echo "script_sha256=$(sha256sum dist/ec2-deploy.sh | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+          ls -l dist
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: inspectra-deploy-${{ github.run_id }}
+
+      - name: Check that the instance is online in Systems Manager
+        run: |
+          status=$(aws ssm describe-instance-information \
+            --filters "Key=InstanceIds,Values=$INSTANCE_ID" \
+            --query 'InstanceInformationList[0].PingStatus' --output text)
+          if [ "$status" != "Online" ]; then
+            echo "::error::Instance $INSTANCE_ID is not online in Systems Manager (status: $status). See docs/DEPLOY.md, step 4."
+            exit 1
+          fi
+
+      - name: Upload to S3
+        id: upload
+        run: |
+          set -euo pipefail
+          prefix="releases/${GITHUB_SHA}"
+          for f in backend.tar.gz frontend.tar.gz ec2-deploy.sh; do
+            aws s3 cp --only-show-errors "dist/$f" "s3://$BUCKET/$prefix/$f"
+          done
+          # Short-lived download links, so the instance needs no access to the bucket.
+          for pair in backend:backend.tar.gz frontend:frontend.tar.gz script:ec2-deploy.sh; do
+            url=$(aws s3 presign "s3://$BUCKET/$prefix/${pair#*:}" --expires-in 3600)
+            echo "::add-mask::$url"
+            echo "${pair%%:*}_url=$url" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Deploy on the instance
+        env:
+          COMPONENTS: ${{ inputs.components || 'auto' }}
+          SKIP_BUSY_CHECK: ${{ inputs.skip_busy_check || false }}
+          BACKEND_URL: ${{ steps.upload.outputs.backend_url }}
+          FRONTEND_URL: ${{ steps.upload.outputs.frontend_url }}
+          SCRIPT_URL: ${{ steps.upload.outputs.script_url }}
+          BACKEND_SHA256: ${{ steps.package.outputs.backend_sha256 }}
+          FRONTEND_SHA256: ${{ steps.package.outputs.frontend_sha256 }}
+          SCRIPT_SHA256: ${{ steps.package.outputs.script_sha256 }}
+          BACKEND_HASH: ${{ steps.package.outputs.backend_hash }}
+          FRONTEND_HASH: ${{ steps.package.outputs.frontend_hash }}
+        run: |
+          set -euo pipefail
+          script=/root/inspectra-deploy-${GITHUB_SHA}.sh
+          # The commands run as root on the instance. Every value is a
+          # commit SHA, a hash, a fixed word or an S3 link (no quotes in any).
+          commands=$(jq -n \
+            --arg script "$script" \
+            --arg script_url "$SCRIPT_URL" --arg script_sha "$SCRIPT_SHA256" \
+            --arg env "DEPLOY_SHA='$GITHUB_SHA' DEPLOY_COMPONENTS='$COMPONENTS' DEPLOY_SKIP_BUSY_CHECK='$SKIP_BUSY_CHECK' DEPLOY_BACKEND_URL='$BACKEND_URL' DEPLOY_BACKEND_SHA256='$BACKEND_SHA256' DEPLOY_BACKEND_HASH='$BACKEND_HASH' DEPLOY_FRONTEND_URL='$FRONTEND_URL' DEPLOY_FRONTEND_SHA256='$FRONTEND_SHA256' DEPLOY_FRONTEND_HASH='$FRONTEND_HASH'" \
+            '{commands: [
+                "set -eu",
+                "curl -fsSL --retry 3 -o \($script) '\''\($script_url)'\''",
+                "echo \"\($script_sha)  \($script)\" | sha256sum -c --quiet -",
+                "status=0; env \($env) bash \($script) || status=$?",
+                "rm -f \($script)",
+                "exit $status"
+              ], executionTimeout: ["2400"]}')
+
+          command_id=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "Inspectra deploy ${GITHUB_SHA:0:7}" \
+            --timeout-seconds 600 \
+            --parameters "$commands" \
+            --query Command.CommandId --output text)
+          echo "Systems Manager command: $command_id"
+
+          # Wait up to 40 minutes (frontend builds on a small instance are slow).
+          status=Pending
+          for _ in $(seq 1 240); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$command_id" \
+              --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+
+          echo "----- instance output -----"
+          aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+            --query StandardOutputContent --output text || true
+          echo "----- instance errors -----"
+          aws ssm get-command-invocation --command-id "$command_id" --instance-id "$INSTANCE_ID" \
+            --query StandardErrorContent --output text || true
+
+          if [ "$status" != "Success" ]; then
+            echo "::error::Deploy on the instance ended with status $status. The live release was kept or rolled back; see the output above."
+            exit 1
+          fi
+          echo "Deployed ${GITHUB_SHA:0:7}."
