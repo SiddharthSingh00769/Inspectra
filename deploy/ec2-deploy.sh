@@ -235,42 +235,68 @@ def get(path, timeout=30):
 def main():
     check()
 
+def expect(condition, what):
+    """Anything but the expected answer counts as busy."""
+    if not condition:
+        busy(f"unexpected answer from {what}")
+
 def check():
     health = get("/health", timeout=10)
+    expect(isinstance(health, dict) and isinstance(health.get("storage"), dict), "/health")
+    storage = health["storage"]
     if health.get("status") != "healthy":
-        busy(f"/health says {health.get('status')!r}")
-
-    # Record changes not yet written to DynamoDB live only in memory.
-    unsaved = (health.get("storage") or {}).get("unsaved_changes") or 0
+        busy(f"/health says status {health.get('status')!r}")
+    if storage.get("records_loaded") is not True:
+        busy("/health says the records are not loaded from DynamoDB (records_loaded is not true)")
+    if storage.get("error"):
+        busy(f"/health reports a storage error: {storage['error']}")
+    unsaved = storage.get("unsaved_changes")
+    expect(isinstance(unsaved, int), "/health (storage.unsaved_changes)")
     if unsaved:
+        # Record changes not yet written to DynamoDB live only in memory.
         busy(f"{unsaved} record change(s) not yet saved to DynamoDB")
+    if storage.get("memory_only"):
+        # Kinds without a DynamoDB table by design; noted, not blocking.
+        print(f"note: kept in memory only (no DynamoDB table): {storage['memory_only']}", file=sys.stderr)
 
     live = get("/photo-progress/live/current", timeout=10)
-    if live.get("phase", "idle") not in {"idle", "done", "error", "upload_failed", "not_identified"}:
-        busy(f"a photo is being processed or uploaded (phase {live.get('phase')})")
+    expect(isinstance(live, dict) and isinstance(live.get("phase"), str), "/photo-progress/live/current")
+    if live["phase"] not in {"idle", "done", "error", "upload_failed", "not_identified"}:
+        busy(f"a photo is being processed or uploaded (phase {live['phase']})")
 
     # Every inspection, page by page (the API returns at most 1000 at a time).
-    items, offset = [], 0
+    items, offset, total = [], 0, None
     while True:
         page = get(f"/inspections?limit=1000&offset={offset}", timeout=120)
-        batch_items = page.get("inspections") or []
-        items += batch_items
-        offset += len(batch_items)
-        if not batch_items or offset >= int(page.get("total", 0)):
+        expect(isinstance(page, dict) and isinstance(page.get("inspections"), list)
+               and isinstance(page.get("total"), int) and not isinstance(page.get("total"), bool),
+               "/inspections (needs an inspections list and a total)")
+        if total is None:
+            total = page["total"]
+        expect(page["total"] == total, "/inspections (the total changed while paging)")
+        for item in page["inspections"]:
+            expect(isinstance(item, dict) and all(isinstance(item.get(key), str)
+                   for key in ("inspection_id", "status", "created_at")),
+                   "/inspections (an entry lacks inspection_id, status or created_at)")
+        items += page["inspections"]
+        offset += len(page["inspections"])
+        if offset >= total:
             break
+        expect(page["inspections"], "/inspections (an empty page before the total was reached)")
+    expect(len(items) == total, "/inspections (fewer entries than its total)")
 
     recent = datetime.now(timezone.utc) - timedelta(minutes=int(os.environ["WINDOW"]))
     running, receiving, stale = [], [], []
     for item in items:
-        if item.get("status") == "inspecting":
+        if item["status"] == "inspecting":
             running.append(item["inspection_id"])
-        elif item.get("status") == "receiving":
+        elif item["status"] == "receiving":
             try:
-                created = datetime.fromisoformat(str(item.get("created_at")).replace("Z", "+00:00"))
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
+                created = datetime.fromisoformat(item["created_at"].replace("Z", "+00:00"))
             except ValueError:
-                busy(f"inspection {item['inspection_id']} is receiving and has no readable created_at")
+                busy(f"inspection {item['inspection_id']} is receiving and its created_at cannot be read")
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
             (receiving if created >= recent else stale).append(item["inspection_id"])
     if running:
         busy("inspection running: " + ", ".join(running))
@@ -283,7 +309,10 @@ def check():
               file=sys.stderr)
 
     batch = get("/photo-progress/batches/current", timeout=10)
-    if batch.get("batch_id") and batch.get("completed", 0) < batch.get("total", 0):
+    expect(isinstance(batch, dict) and "batch_id" in batch
+           and isinstance(batch.get("total"), int) and isinstance(batch.get("completed"), int),
+           "/photo-progress/batches/current")
+    if batch["batch_id"] and batch["completed"] < batch["total"]:
         busy(f"batch {batch['batch_id']} {batch['completed']}/{batch['total']}")
     sys.exit(1)
 
@@ -302,7 +331,9 @@ backend_healthy() {
   BODY="$body" python3 -c '
 import json, os, sys
 d = json.loads(os.environ["BODY"])
-sys.exit(0 if d.get("status") == "healthy" and d.get("storage", {}).get("records_loaded") else 1)'
+st = d.get("storage") if isinstance(d, dict) else None
+ok = isinstance(st, dict) and d.get("status") == "healthy" and st.get("records_loaded") is True and not st.get("error")
+sys.exit(0 if ok else 1)'
 }
 
 iot_connected() {
@@ -331,7 +362,7 @@ url_ok() { curl -fsS -m 15 -o /dev/null "$1"; }
 
 health_checks() {
   if [[ $deploy_backend == true ]]; then
-    wait_for "backend /health healthy with cloud records loaded" backend_healthy || return 1
+    wait_for "backend /health healthy, cloud records loaded, no storage error" backend_healthy || return 1
     if [[ $iot_was_connected == true ]]; then
       wait_for "MQTT enabled and connected (/iot/status)" iot_connected || return 1
     fi

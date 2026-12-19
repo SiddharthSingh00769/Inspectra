@@ -287,22 +287,31 @@ policy; if it is not, the attach command is refused.
 
 ### 4. Check the instance over SSH, as today
 
-Use the same key and Elastic IP as your manual deploy.
+Use the same key and Elastic IP as your manual deploy. The commands run
+on the instance under `set -euo pipefail`, so the first one that fails
+stops the rest, and PowerShell then stops too.
 
 ```powershell
 $KeyPath = "C:\path\to\your-key.pem"     # your existing SSH key
 $Ec2Host = "your-elastic-ip"
-ssh -i $KeyPath "ubuntu@$Ec2Host" "sudo snap restart amazon-ssm-agent && echo agent-restarted; ls /opt/nodejs/bin/node; python3.11 -m venv --help >/dev/null && echo python-venv-ok; df -h /home/ubuntu/inspectra"
-if ($LASTEXITCODE -ne 0) { throw "ssh check failed (exit code $LASTEXITCODE)" }
+# One line, sent to "bash -s" on the instance. The # at the end keeps the
+# line ending Windows adds out of the last command.
+$Remote = 'set -euo pipefail; sudo snap restart amazon-ssm-agent; echo "ok: SSM agent restarted"; sudo snap services amazon-ssm-agent | grep -q " active"; echo "ok: SSM agent running"; /opt/nodejs/bin/node --version; echo "ok: Node found"; python3.11 -c "import venv, ensurepip"; echo "ok: python3.11 can make virtualenvs"; command -v flock curl runuser > /dev/null; echo "ok: flock, curl and runuser present"; free_mb=$(df -Pm /home/ubuntu/inspectra | awk "NR==2 {print \$4}"); test "$free_mb" -ge 2048; echo "ok: $free_mb MB free" #'
+$Remote | ssh -i $KeyPath "ubuntu@$Ec2Host" "bash -s"
+if ($LASTEXITCODE -ne 0) { throw "The instance check stopped at the first failed command above (exit code $LASTEXITCODE)." }
 ```
 
-- `agent-restarted`: the SSM agent (included in Ubuntu AMIs) picked up the
-  new policy. If it says the snap is not installed, run
-  `sudo snap install amazon-ssm-agent --classic` on the instance.
-- `/opt/nodejs/bin/node`: the Node used for the build.
-- `python-venv-ok`: only needed when `requirements.txt` changes. If it is
-  missing, run `sudo apt install python3.11-venv` on the instance.
-- About 2 GB free under `/home/ubuntu/inspectra` for a frontend build.
+Each check prints `ok: ...` when it passes. If it stops:
+
+- at the SSM agent: the agent (included in Ubuntu AMIs as a snap) is
+  missing; run `sudo snap install amazon-ssm-agent --classic` on the
+  instance, then run this block again;
+- at Node: Node is not at `/opt/nodejs/bin`; set `NODE_BIN_DIR` in
+  `/home/ubuntu/inspectra/deploy.env` (see below);
+- at python3.11: run `sudo apt install python3.11-venv` (needed only when
+  `requirements.txt` changes, but checked now so a later deploy does not
+  fail);
+- at free space: free at least 2 GB under `/home/ubuntu/inspectra`.
 
 Then, back on the laptop, the instance should show `Online` within a few
 minutes:
