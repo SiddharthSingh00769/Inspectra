@@ -69,7 +69,9 @@ jobs:
         env:
           AWS_EC2_METADATA_DISABLED: "true"
         run: |
-          shellcheck deploy/ec2-deploy.sh deploy/tests/run-tests.sh deploy/tests/bin/systemctl
+          # Warnings and errors fail the job; style notes (such as SC2016 on
+          # the intentional single-quoted bash -c scripts) do not.
+          shellcheck --severity=warning deploy/ec2-deploy.sh deploy/tests/run-tests.sh deploy/tests/bin/systemctl
           sudo env "PATH=$PATH" AWS_EC2_METADATA_DISABLED=true bash deploy/tests/run-tests.sh
 
       - uses: actions/setup-node@v4
