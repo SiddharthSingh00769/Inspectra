@@ -32,7 +32,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   if (!role || !allowed) return null;
   return (
     <QueryProvider>
-      <Sidebar />
+      <Sidebar showBackend={pathname !== "/opencv"} />
       <div className="min-h-screen md:pl-64">
         <Header />
         <main className="mx-auto w-full max-w-[1400px] p-4 animate-in fade-in slide-in-from-bottom-2 duration-500 sm:p-6 lg:p-8">

@@ -77,19 +77,26 @@ def _edges(gray):
                          cv2.Sobel(gray, cv2.CV_32F, 0, 1, scale=.25))
 
 
-def structural_evidence(capture, reference, difference, threshold, minimum, tolerance):
+def coarse_support(a, b, minimum, loss_fn=_ssim_loss):
+    """Keep the half-resolution sampling grid anchored to the whole board."""
+    h, w = a.shape
+    small = (max(1, w//2), max(1, h//2))
+    x, y = (cv2.resize(img, small, interpolation=cv2.INTER_AREA) for img in (a, b))
+    coarse = loss_fn(x, y)
+    broad = (coarse > .22) & (cv2.absdiff(x, y) >= minimum * .65)
+    return cv2.resize(broad.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+
+
+def structural_evidence(capture, reference, difference, threshold, minimum, tolerance,
+                        *, support=None):
     """Combine two scales before labelling, so both scales produce one box.
 
     A weak change needs intensity, altered structure and a new or missing
     edge. Never let SSIM alone report a change in a flat or noisy patch.
     """
     a, b = to_gray(capture), to_gray(reference)
-    h, w = a.shape
-    small = (max(1, w//2), max(1, h//2))
-    x, y = (cv2.resize(img, small, interpolation=cv2.INTER_AREA) for img in (a, b))
-    coarse = _ssim_loss(x, y)
-    broad = (coarse > .22) & (cv2.absdiff(x, y) >= minimum * .65)
-    support = cv2.resize(broad.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    if support is None:
+        support = coarse_support(a, b, minimum)
     # Large smooth changes can have strong structural evidence only at
     # their perimeter. Grow into them through the lower pixel threshold.
     fine = _ssim_loss(a, b)

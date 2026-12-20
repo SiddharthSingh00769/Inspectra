@@ -52,7 +52,8 @@ def test_registration_saves_only_straightened_image():
     analysis_data = {"board_px": [400, 200], "px_per_mm_x": 40, "px_per_mm_y": 40}
     analysis = SimpleNamespace(
         measured=True, scale_source="user_dimensions", width_mm=10, height_mm=5,
-        to_dict=lambda: analysis_data,
+        to_dict=lambda: analysis_data, px_per_mm=40, source_jpeg=False, background_hint=None,
+        board_image=np.zeros((200, 400, 3), dtype=np.uint8),
     )
     report = {"plan_error": None, "max_inspectable_mm": [10, 5],
               "full_detail_mm": [10, 5], "similar_designs": [], "warnings": []}
@@ -61,7 +62,6 @@ def test_registration_saves_only_straightened_image():
     with patch.object(main, "analyse_upload", new_callable=AsyncMock, return_value=(analysis, b"original", ".png")), \
          patch.object(main, "golden_report", return_value=report), \
          patch.object(main, "add_board", return_value=board), \
-         patch.object(main, "board_at", return_value=np.zeros((20, 40, 3), dtype=np.uint8)), \
          patch.object(main, "design_features", return_value=(profile, {})), \
          patch.object(main, "save_record"), \
          patch.object(main, "board_response", side_effect=lambda item: {"golden": main.golden_response(item["golden"])}), \

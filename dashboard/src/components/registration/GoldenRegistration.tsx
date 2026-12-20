@@ -33,7 +33,7 @@ export interface Registered {
   warnings: string[];
 }
 
-/** The backend's minimum image detail (processing.min_px_per_mm). */
+/** The backend's recommended image detail (processing.min_px_per_mm). */
 const MIN_PX_PER_MM = 20;
 const MAX_DESCRIPTION = 500;
 
@@ -84,7 +84,7 @@ function useObjectUrl(file: File | null): string | null {
  * physical width and height in mm. The image is analysed as soon as the
  * size is valid: the backend finds the board (its outline is drawn on the
  * image), checks its proportions against the size (3 % allowed) and its
- * detail (20 px/mm). The operator confirms the outline before the design
+ * detail (20 px/mm recommended). The operator confirms the outline before the design
  * is registered; the PCB ID is assigned by the backend.
  */
 export function GoldenRegistration({
@@ -299,7 +299,7 @@ export function GoldenRegistration({
         />
         <FieldDescription>
           The whole defect-free board, photographed straight on, on a plain
-          contrasting background or cropped to its outline. It must show at
+          contrasting background or cropped to its outline. Aim for at
           least {MIN_PX_PER_MM} px per mm: a 68.6 mm wide board at least{" "}
           {Math.ceil(68.6 * MIN_PX_PER_MM)} px wide.
         </FieldDescription>
@@ -569,7 +569,7 @@ function Checks({ analysis }: { analysis: GoldenAnalysis }) {
           {analysis.px_per_mm_x?.toFixed(1)} × {analysis.px_per_mm_y?.toFixed(1)} px/mm
         </dd>
         <dd className="text-muted-foreground">
-          width × height, at least {MIN_PX_PER_MM} px/mm needed
+          width × height, {MIN_PX_PER_MM} px/mm recommended
         </dd>
       </div>
     </dl>

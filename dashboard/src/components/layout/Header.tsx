@@ -38,8 +38,8 @@ function LiveClock() {
 
 export function Header() {
   const [menuOpen, setMenuOpen] = useState(false);
-  const { data: online, isLoading } = useHealth();
   const pathname = usePathname();
+  const { data: online, isLoading } = useHealth(pathname !== "/opencv");
   const page = navigation.find(
     (item) => pathname === item.href || pathname.startsWith(`${item.href}/`) ||
       (item.href === "/history" && (pathname === "/results" || pathname.startsWith("/results/")))
@@ -103,7 +103,9 @@ export function Header() {
       <div className="flex shrink-0 items-center gap-1 sm:gap-2.5">
         <ThemeToggle />
         <LiveClock />
-        {isLoading ? (
+        {pathname === "/opencv" ? (
+          <StatusPill tone="idle">Local lab</StatusPill>
+        ) : isLoading ? (
           <StatusPill tone="idle">Checking…</StatusPill>
         ) : (
           <MachineStatus status={online ? "ONLINE" : "OFFLINE"} compact />

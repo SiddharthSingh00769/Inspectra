@@ -96,6 +96,9 @@ class GoldenAnalysis:
     # design's registered size) | None
     scale_source: Optional[str]
     warnings: list[str] = field(default_factory=list)
+    # Capture details used after lossless storage of the rectified crop.
+    background_hint: Optional[list] = None
+    source_jpeg: bool = False
 
     @property
     def measured(self) -> bool:
@@ -936,7 +939,7 @@ def full_detail_px_per_mm(camera: CameraConfig) -> float:
     return min(camera.native_px_per_mm, camera.canonical_px_per_mm)
 
 
-def check_resolution(analysis: "GoldenAnalysis", camera: CameraConfig) -> None:
+def check_resolution(analysis: "GoldenAnalysis", camera: CameraConfig, *, warn_only=False) -> None:
     """
     Raises GoldenImageError("low_resolution") when the image has too
     little detail, at the board's size, for golden references; warns
@@ -948,6 +951,13 @@ def check_resolution(analysis: "GoldenAnalysis", camera: CameraConfig) -> None:
     # 1 % slack: a board measured from the image itself lands on the
     # threshold within rounding.
     if analysis.px_per_mm >= 0.99 * full:
+        return
+
+    if warn_only and analysis.px_per_mm < camera.min_px_per_mm:
+        analysis.warnings.append(
+            f"{analysis.px_per_mm:.2f} px/mm is below the recommended "
+            f"{camera.min_px_per_mm:g} px/mm. Small defects may be missed."
+        )
         return
 
     if analysis.px_per_mm >= camera.min_px_per_mm:
@@ -975,7 +985,7 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
                    width_mm=None, height_mm=None,
                    min_confidence: float = 0.8, allow_turns: bool = False,
                    calibration: Optional[CameraCalibration] = None,
-                   design_aspect: Optional[float] = None) -> GoldenAnalysis:
+                   design_aspect: Optional[float] = None, *, warn_only=False) -> GoldenAnalysis:
     """
     Locates the board (locate_board), checks its proportions against the
     typed size and the image's detail at that size (resolve_scale,
@@ -1034,7 +1044,7 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     )
 
     if analysis.measured:
-        check_resolution(analysis, camera)
+        check_resolution(analysis, camera, warn_only=warn_only)
 
     if abs(analysis.angle_deg) > 0.2:
         analysis.warnings.append(
@@ -1050,8 +1060,12 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
 def board_at(analysis: GoldenAnalysis, px_per_mm: float) -> np.ndarray:
     """The board resampled to px_per_mm (square pixels)."""
 
-    size = (max(1, int(round(analysis.width_mm * px_per_mm))),
-            max(1, int(round(analysis.height_mm * px_per_mm))))
-    shrinking = size[0] * size[1] < analysis.board_px[0] * analysis.board_px[1]
-    return cv2.resize(analysis.board_image, size,
-                      interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC)
+    return resize_board(analysis.board_image, analysis.width_mm, analysis.height_mm, px_per_mm)
+
+
+def resize_board(image, width_mm, height_mm, px_per_mm):
+    size = (max(1, round(width_mm * px_per_mm)), max(1, round(height_mm * px_per_mm)))
+    if size == image.shape[1::-1]:
+        return image
+    shrinking = size[0] * size[1] < image.shape[0] * image.shape[1]
+    return cv2.resize(image, size, interpolation=cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC)

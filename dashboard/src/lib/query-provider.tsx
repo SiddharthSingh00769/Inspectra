@@ -2,6 +2,7 @@
 
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
+import { usePathname } from "next/navigation";
 
 import { API_URL, getCurrentPhotoBatch, USE_MOCKS } from "@/lib/api";
 
@@ -21,6 +22,7 @@ export function QueryProvider({
 }: {
   children: React.ReactNode;
 }) {
+  const lab = usePathname() === "/opencv";
   const [queryClient] = useState(
     () =>
       new QueryClient({
@@ -35,7 +37,7 @@ export function QueryProvider({
   );
 
   useEffect(() => {
-    if (USE_MOCKS) return;
+    if (USE_MOCKS || lab) return;
 
     const source = new EventSource(`${API_URL}/events/inspections`);
     const refresh = () => {
@@ -58,11 +60,11 @@ export function QueryProvider({
     source.addEventListener("open", refreshBatch);
     source.addEventListener("open", refreshLivePhoto);
     return () => source.close();
-  }, [queryClient]);
+  }, [queryClient, lab]);
 
   return (
     <QueryClientProvider client={queryClient}>
-      <PhotoBatchWatcher />
+      {!lab && <PhotoBatchWatcher />}
       {children}
     </QueryClientProvider>
   );
