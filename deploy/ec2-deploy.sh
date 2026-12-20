@@ -644,7 +644,10 @@ if [[ $deploy_frontend == true ]]; then
     bash -c 'cd "$1" && npm run build' _ "$dash" > "$STATE_DIR/last-frontend-build.log" 2>&1 \
     || { tail -n 40 "$STATE_DIR/last-frontend-build.log"; die "frontend build failed; nothing was switched"; }
   [[ -f $dash/.next/BUILD_ID ]] || die "frontend build left no .next/BUILD_ID; nothing was switched"
-  log "frontend build passed"
+  # next start does not read the build cache, so leaving it out keeps each
+  # release smaller. (Image resizing recreates .next/cache/images if needed.)
+  rm -rf --one-file-system -- "$dash/.next/cache"
+  log "frontend build passed ($(du -sm "$dash" | cut -f1) MB)"
 fi
 
 iot_was_connected=false
