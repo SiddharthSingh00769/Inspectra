@@ -53,6 +53,8 @@ def inspect_regions(
     refine_stitching: bool = True,
     settings: Optional[DetectionSettings] = None,
     whole_board: bool = False,
+    diagnostics=None,
+    comparison=None,
 ) -> dict:
     """
     Process captured PCB regions against golden references.
@@ -136,6 +138,8 @@ def inspect_regions(
                 canonical_px_per_mm=canonical_px_per_mm,
                 min_blob_area=min_blob_area,
                 settings=settings,
+                **({"diagnostics": diagnostics} if diagnostics is not None else {}),
+                **({"comparison": comparison} if comparison is not None else {}),
             )
 
         except (AlignmentError, ValueError) as exc:

@@ -128,7 +128,7 @@ export default function InspectPage() {
           <CardTitle className="text-base">Photos to inspect</CardTitle>
           <p className="text-xs text-muted-foreground">
             The whole board, photographed straight on, on a plain contrasting
-            background, with at least 20 px per mm of board (a 68.6 mm wide
+            background. Aim for 20 px per mm of board (a 68.6 mm wide
             board at least 1372 px across). JPG, PNG or WEBP, up to 15 MB each.
           </p>
         </CardHeader>

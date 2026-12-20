@@ -319,6 +319,8 @@ def detect_defects(
     min_difference: Optional[float] = None,
     blur_kernel_size: Optional[int] = None,
     settings: Optional[DetectionSettings] = None,
+    diagnostics=None,
+    comparison=None,
 ) -> DefectDetectionResult:
     """
     Detect visual differences between one inspection region and its
@@ -366,12 +368,16 @@ def detect_defects(
         raise ValueError("Morphology kernel size must be positive")
 
     # 1. Normalize and align inspection image to golden reference.
-    alignment = prepare_region(
+    prepare = prepare_region if comparison is None else comparison.prepare
+    alignment = prepare(
         image=inspection_image,
         image_px_per_mm=image_px_per_mm,
         reference=reference_image,
         canonical_px_per_mm=canonical_px_per_mm,
     )
+
+    if diagnostics is not None:
+        diagnostics("Alignment", reference_image, alignment.image, alignment.mask)
 
     reference_view = reference_image
     aligned_view = alignment.image
@@ -400,8 +406,12 @@ def detect_defects(
         reference_view = cv2.GaussianBlur(reference_view, blur, 0)
         aligned_view = cv2.GaussianBlur(aligned_view, blur, 0)
 
+    if diagnostics is not None:
+        diagnostics("Pre-processing", reference_view, aligned_view, alignment.mask)
+
     # 2. Calculate absolute pixel differences.
-    difference = difference_map(
+    compute_difference = difference_map if comparison is None else comparison.difference
+    difference = compute_difference(
         aligned_view, reference_view, settings.colour_difference,
         settings.edge_tolerance_px,
     )
@@ -447,8 +457,9 @@ def detect_defects(
     # 4. Keep weak pixels connected to a strong seed. Skip the structural
     # pass when even the largest difference is below its evidence floor.
     if settings.structural_comparison and valid_pixels.max() >= .65 * min_difference:
-        strong, weak = structural_evidence(aligned_view, reference_view, difference,
-                                           threshold, min_difference, settings.edge_tolerance_px)
+        evidence = structural_evidence if comparison is None else comparison.evidence
+        strong, weak = evidence(aligned_view, reference_view, difference,
+                                threshold, min_difference, settings.edge_tolerance_px)
     else:
         strong, weak = difference >= threshold, difference >= min_difference
     strong &= valid_mask > 0

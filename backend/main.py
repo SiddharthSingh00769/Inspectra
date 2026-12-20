@@ -53,6 +53,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from backend.whole_board_cv import locate_photo, inspect_photo_grid  # noqa: E402
+from backend.lab_refinement import background_hint  # noqa: E402
+from backend.lab_tiles import comparison_scale  # noqa: E402
 from inspection.board_boundary import BoundaryEstimate  # noqa: E402
 from inspection.calibration import CalibrationError, load_calibration  # noqa: E402
 from inspection.board_identifier import (  # noqa: E402
@@ -65,7 +68,7 @@ from inspection.board_identifier import (  # noqa: E402
 from inspection.golden_reference import (  # noqa: E402
     GoldenAnalysis,
     GoldenImageError,
-    analyse_golden,
+    resize_board,
     board_at,
     check_resolution,
 )
@@ -961,7 +964,7 @@ def validate_region_upload(
     region_no: int,
     scan_x_mm: Optional[float],
     contents: bytes,
-    uploaded: Optional[dict] = None
+    uploaded: Optional[dict] = None, *, photo_grid=False
 ) -> dict:
     """
     Checks a region image against the board's scan plan and returns
@@ -1007,7 +1010,7 @@ def validate_region_upload(
 
     width_px, height_px = dimensions
 
-    if width_px < region.min_width_px or height_px < region.min_height_px:
+    if not photo_grid and (width_px < region.min_width_px or height_px < region.min_height_px):
 
         raise HTTPException(
             status_code=422,
@@ -1183,7 +1186,7 @@ class CVCandidate(BaseModel):
     )
 
     # [x1, y1, x2, y2] in pixels of the region aligned to its reference,
-    # at processing.px_per_mm (NOT pixels of the uploaded image).
+    # at the comparison scale, which can vary between whole-board photos.
     bbox_px: list[float] = Field(min_length=4, max_length=4)
 
     # [x1, y1, x2, y2] on the board in mm.
@@ -1590,8 +1593,7 @@ def golden_response(golden: Optional[dict]) -> Optional[dict]:
         "board_image_url": file_url(golden["board_key"]),
         "analysis": golden["analysis"],
         "features": golden["features"],
-        # Largest board this image has detail enough for (golden
-        # references need camera.min_px_per_mm), [width, height] mm.
+        # Largest board at the recommended detail, [width, height] mm.
         "max_inspectable_mm": golden.get("max_inspectable_mm"),
         "full_detail_mm": golden.get("full_detail_mm"),
         # The board as found in the image, [width, height] px, and the
@@ -1628,13 +1630,14 @@ def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=Non
         raise HTTPException(status_code=503, detail=f"Camera calibration unavailable: {exc}") from exc
 
     try:
-        return analyse_golden(
-            image, CAMERA, width_mm, height_mm,
-            min_confidence=OVERVIEW_SETTINGS.min_boundary_confidence,
-            allow_turns=allow_turns,
-            calibration=calibration,
-            design_aspect=design_aspect,
-        )
+        analysis = locate_photo(image, CAMERA, width_mm, height_mm,
+                                OVERVIEW_SETTINGS.min_boundary_confidence,
+                                calibration, allow_turns, design_aspect)
+        hint = background_hint(image, analysis)
+        if hint is not None:
+            analysis.background_hint = [hint[0].tolist(), float(hint[1])]
+        analysis.source_jpeg = contents[:2] == b"\xff\xd8"
+        return analysis
     except GoldenImageError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
@@ -1825,7 +1828,7 @@ async def analyze_golden(
     checks it against the operator's width and height, without
     registering anything: the board's outline (corners in the image) and
     pixel size, its proportions against the typed size (3 % allowed),
-    its px/mm along each axis (20 px/mm needed), the scan plan, the
+    its px/mm along each axis (20 px/mm recommended), the scan plan, the
     features identification will use, and registered designs it
     resembles. A problem with the image or the size is a 422 with what
     to fix; the registration screen shows the rest for the operator to
@@ -1849,7 +1852,7 @@ async def register_from_golden(
     Registers a PCB design from one whole-board golden image and its
     width and height in mm, after the same checks as
     /boards/golden/analyze. The golden board is stored straightened at
-    the canonical resolution, and the identification profile is extracted.
+    its native resolution, and the identification profile is extracted.
     Nothing is stored when any step fails.
     """
 
@@ -1886,9 +1889,8 @@ def _register_golden(analysis: GoldenAnalysis, board_name: str, description: Opt
     golden_folder = f"boards/{board_id}/golden"
 
     try:
-        # The straightened board, normalised to the canonical resolution
-        # every comparison runs at (a 100 x 50 mm board: 4000 x 2000 px).
-        ok, encoded = cv2.imencode(".png", board_at(analysis, CAMERA.canonical_px_per_mm))
+        # Save the native rectified crop, avoiding a second resample during comparison.
+        ok, encoded = cv2.imencode(".png", analysis.board_image)
         if not ok:
             raise ValueError("Could not encode golden_board.png")
         store_file(f"{golden_folder}/golden_board.png", encoded.tobytes())
@@ -1899,6 +1901,9 @@ def _register_golden(analysis: GoldenAnalysis, board_name: str, description: Opt
             board["golden"] = {
                 "board_key": f"{golden_folder}/golden_board.png",
                 "analysis": analysis.to_dict(),
+                "background_hint": analysis.background_hint,
+                "source_jpeg": analysis.source_jpeg,
+                "native_ppm": analysis.px_per_mm,
                 "features": features,
                 "max_inspectable_mm": report["max_inspectable_mm"],
                 "full_detail_mm": report["full_detail_mm"],
@@ -2741,7 +2746,8 @@ async def upload_region(
 
 
 def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float],
-                     contents: bytes, extension: str, upload_start: float) -> tuple[dict, int]:
+                     contents: bytes, extension: str, upload_start: float, *,
+                     photo_metadata=None) -> tuple[dict, int]:
     """Validates and stores one region image of an inspection; returns
     its record and how many regions have arrived."""
 
@@ -2749,8 +2755,10 @@ def add_region_image(inspection: dict, region_no: int, scan_x_mm: Optional[float
 
     geometry = validate_region_upload(
         inspection["plan"], region_no, scan_x_mm, contents,
-        uploaded=dict(inspection["regions"])
+        uploaded=dict(inspection["regions"]), photo_grid=bool(photo_metadata)
     )
+    if photo_metadata:
+        geometry.update(photo_metadata, px_per_mm=photo_metadata["comparison_ppm"])
 
     # In S3 before it is recorded (503 otherwise: send it again).
     storage_key = save_region_file(
@@ -2809,6 +2817,13 @@ def cv_inspect(region_images: list[dict], board: dict, whole_board: bool = False
         current = local_path(board["golden"]["board_key"]).stat()
         if (current.st_mtime_ns, current.st_size) != board["_golden_stamp"]:
             raise ValueError("The golden reference changed during inspection. Resubmit the photo.")
+
+    if whole_board and "comparison_ppm" in region_images[0]:
+        photo = region_images[0]
+        reference = resize_board(golden_image, board["width_mm"], board["height_mm"],
+                                 photo["comparison_ppm"])
+        return inspect_photo_grid(reference, load_stored_image(photo["s3_key"]),
+                                  board["golden"], photo, CAMERA.canonical_px_per_mm, CV_SETTINGS)
 
     return inspect_regions(
         regions=[
@@ -2871,7 +2886,7 @@ def create_annotated_image(
 
     # Convert AI boxes from native pixels to canonical pixels,
     # then apply the geometric alignment transformation.
-    scale = CAMERA.canonical_px_per_mm / region["px_per_mm"]
+    scale = region.get("comparison_ppm", CAMERA.canonical_px_per_mm) / region["px_per_mm"]
 
     for defect in ai_defects:
         if defect["region_no"] != region["region_no"]:
@@ -2924,7 +2939,7 @@ def save_annotated_images(
     """
     Saves the whole-board annotation directly to the final local image;
     legacy region inspections retain their per-region image layout. A
-    failed alignment is saved unannotated at canonical scale.
+    failed alignment is saved unannotated at the comparison scale.
     """
 
     keys = []
@@ -2943,6 +2958,8 @@ def save_annotated_images(
                 cv_candidates=cv_candidates,
                 ai_defects=ai_defects,
             )
+        elif "comparison_ppm" in region:
+            annotated = load_stored_image(region["s3_key"])
         else:
             annotated = resize_to_px_per_mm(
                 load_stored_image(region["s3_key"]),
@@ -3025,13 +3042,13 @@ def aligned_ai_for_matching(ai_defects: list, regions: dict, cv_regions: list) -
         if not aligned:
             continue
         x1, y1, x2, y2 = defect["bbox"]
-        scale = CAMERA.canonical_px_per_mm / region["px_per_mm"]
+        scale = region.get("comparison_ppm", CAMERA.canonical_px_per_mm) / region["px_per_mm"]
         corners = np.array([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32) * scale
         transformed = apply_transform(corners, aligned["alignment_transform"])
         bbox = [transformed[:, 0].min(), transformed[:, 1].min(),
                 transformed[:, 0].max(), transformed[:, 1].max()]
         matched_coordinates.append((defect, {**defect, "bbox_mm": region_bbox_to_board_mm(
-            bbox, region["planned_x_mm"], CAMERA.canonical_px_per_mm,
+            bbox, region["planned_x_mm"], region.get("comparison_ppm", CAMERA.canonical_px_per_mm),
         )}))
     return matched_coordinates
 
@@ -3170,14 +3187,15 @@ def process_inspection(inspection_id: str):
         ai_ms = 0
         ai_defects = []
         matching_ai = []
-        if cv_candidates:
+        ai_evidence = cv_result.get("raw_candidates", cv_candidates)
+        if ai_evidence:
             ai_start = time_module.perf_counter()
             ai_result = ai_inspect(region_images)
             ai_ms = int((time_module.perf_counter() - ai_start) * 1000)
             located = locate_defects(ai_result["defects"], inspection["regions"])
             aligned = aligned_ai_for_matching(located, inspection["regions"], cv_result["regions"])
             for original, aligned_defect in aligned:
-                if any(cv_ai_match(candidate, aligned_defect) for candidate in cv_candidates):
+                if any(cv_ai_match(candidate, aligned_defect) for candidate in ai_evidence):
                     ai_defects.append(original)
                     matching_ai.append(aligned_defect)
 
@@ -3351,7 +3369,7 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 # POST /inspections/from-photo
 # ============================================================
 
-def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None) -> tuple[np.ndarray, list]:
+def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None, *, metadata=None) -> tuple[np.ndarray, list]:
     """Map the complete photographed board to the registered physical size."""
 
     width, height = board["width_mm"], board["height_mm"]
@@ -3379,15 +3397,17 @@ def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None) -> t
     if degrees:
         mapped.warnings.append(f"Rotated photo {degrees} degrees clockwise to match the golden board")
 
-    try:
-        check_resolution(mapped, CAMERA)
-    except GoldenImageError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"The photo has too little detail to inspect {board['board_id']}: {exc}",
-        )
-
-    return board_at(mapped, CAMERA.canonical_px_per_mm), mapped.warnings
+    check_resolution(mapped, CAMERA, warn_only=True)
+    golden = board.get("golden") or {}
+    # Legacy PNGs are already resampled to the canonical grid. Preserve that
+    # grid so an identical upload takes the same single interpolation step.
+    native = golden.get("native_ppm")
+    ppm = comparison_scale(native or CAMERA.canonical_px_per_mm, mapped.px_per_mm,
+                           CAMERA.canonical_px_per_mm)
+    if metadata is not None:
+        metadata.update(comparison_ppm=ppm, source_jpeg=photo.source_jpeg,
+                        background_hint=photo.background_hint)
+    return board_at(mapped, ppm), mapped.warnings
 
 
 _photo_progress = {}
@@ -3681,7 +3701,8 @@ async def _inspect_from_photo(
         orientation = None  # Verify orientation on the final crop.
     if supplied_size != registered_size:
         analysis.scale_source = "design"
-    image, detail_warnings = whole_board_photo(analysis, board, orientation)
+    photo_metadata = {}
+    image, detail_warnings = whole_board_photo(analysis, board, orientation, metadata=photo_metadata)
 
     with STATE_LOCK:
         identification["matched_board"] = board_response(board)
@@ -3696,7 +3717,7 @@ async def _inspect_from_photo(
         raise HTTPException(status_code=500, detail="Could not encode the board image")
     add_region_image(
         inspection, 1, 0, encoded.tobytes(), ".png",
-        time_module.perf_counter(),
+        time_module.perf_counter(), photo_metadata=photo_metadata,
     )
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=created["inspection_id"])

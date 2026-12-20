@@ -313,7 +313,7 @@ const GOLDEN_NEEDS_BACKEND =
 /**
  * POST /boards/golden/analyze: finds the board in a whole-board golden
  * image of any pixel size, checks its proportions against the typed width
- * and height (3 %) and its detail (20 px/mm), and extracts its features.
+ * and height (3 %) and its detail (20 px/mm recommended), and extracts its features.
  * Registers nothing; a problem is an ApiError with what to fix.
  */
 export async function analyzeGolden(upload: GoldenUpload): Promise<GoldenReport> {

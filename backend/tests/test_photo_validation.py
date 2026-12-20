@@ -307,3 +307,61 @@ def test_merge_respects_physical_gap():
     groups = group_regions(regions, 5)
     assert [group["fragments"] for group in groups] == [2, 1]
     assert groups[0]["box"] == [0, 0, 15, 5]
+
+
+def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_client, monkeypatch):
+    def upload(image):
+        return {"file": ("photo.jpg", cv2.imencode(".jpg", frame(image))[1].tobytes(), "image/jpeg")}
+
+    client = local_photo_client
+    registered = client.post("/boards/golden", files=upload(board),
+                             data={"board_name": "Low detail", "width_mm": 72, "height_mm": 48})
+    assert registered.status_code == 201, registered.text[:300]
+    board_id = registered.json()["board_id"]
+    golden = main.boards[board_id]["golden"]
+    assert golden["source_jpeg"] and golden["background_hint"] is not None
+    assert any("below the recommended" in w for w in golden["analysis"]["warnings"])
+
+    def inspect(image):
+        response = client.post("/inspections/from-photo", data={"board_id": board_id}, files=upload(image))
+        assert response.status_code == 200, response.text[:300]
+        assert any("below the recommended" in w for w in response.json()["warnings"])
+        record = main.inspections[response.json()["inspection_id"]]
+        assert record["regions"][1]["px_per_mm"] == pytest.approx(10, abs=.1)
+        assert record["regions"][1]["source_jpeg"]
+        return record
+
+    assert inspect(board)["decision"] == "PASS"
+    marked = board.copy()
+    cv2.rectangle(marked, (320, 225), (365, 255), (240, 240, 240), -1)
+    monkeypatch.setattr(main, "ai_inspect", lambda *_: {"defects": [], "model_version": None})
+    result = inspect(marked)
+    assert result["decision"] == "FAIL"
+    assert any(np.allclose(c["bbox_mm"], [32, 22.5, 36.5, 25.5], atol=.6)
+               for c in result["cv_candidates"])
+
+    # A second pass that cannot confirm any change must not clear the board.
+    monkeypatch.setattr("backend.whole_board_cv.confirm_changes", lambda *_: [])
+    assert inspect(marked)["decision"] == "REVIEW"
+    monkeypatch.setattr(main, "ai_inspect", lambda *_: {
+        "defects": [{"class": "missing_hole", "confidence": .99, "source": "AI",
+                     "bbox": [320, 225, 365, 255], "region_no": 1}], "model_version": "test"})
+    assert inspect(marked)["decision"] == "FAIL"
+
+
+def test_legacy_canonical_golden_matches_original_photo(board, local_photo_client):
+    raw = cv2.imencode(".png", frame(board))[1].tobytes()
+    files = {"file": ("board.png", raw, "image/png")}
+    reg = local_photo_client.post("/boards/golden", files=files,
+                                  data={"board_name": "Legacy", "width_mm": 24, "height_mm": 16})
+    board_id = reg.json()["board_id"]
+    golden = main.boards[board_id]["golden"]
+    for key in ("native_ppm", "background_hint", "source_jpeg"):
+        golden.pop(key)
+    path = main.local_path(golden["board_key"])
+    canonical = main.board_at(main._analyse_image(raw, 24, 16, False), main.CAMERA.canonical_px_per_mm)
+    path.write_bytes(cv2.imencode(".png", canonical)[1].tobytes())
+    result = local_photo_client.post("/inspections/from-photo", files=files, data={"board_id": board_id})
+    record = main.inspections[result.json()["inspection_id"]]
+    assert record["decision"] == "PASS"
+    assert record["regions"][1]["comparison_ppm"] == main.CAMERA.canonical_px_per_mm

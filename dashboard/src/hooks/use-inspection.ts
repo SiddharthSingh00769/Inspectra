@@ -23,8 +23,9 @@ export const REFRESH_INTERVAL_MS = 3_000;
 const liveRefresh = { staleTime: 0, refetchInterval: REFRESH_INTERVAL_MS, refetchIntervalInBackground: true };
 const dashboardRefresh = { staleTime: 0, refetchInterval: 60_000, refetchIntervalInBackground: true };
 
-export function useHealth() {
+export function useHealth(enabled = true) {
   return useQuery({
+    enabled,
     queryKey: ["health"],
     queryFn: getHealth,
     refetchInterval: 10_000,
