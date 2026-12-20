@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Stand-in for systemctl, used only by deploy/tests/run-tests.sh. Reads the
+# unit files under $SYSTEMD_DIR; "restart" records the working directory
+# the service would start in. Failures are switched on by files in $STATE.
+set -u
+dropins() { find "$SYSTEMD_DIR/$1.service.d" -name '*.conf' 2> /dev/null | sort; }
+files() { echo "$SYSTEMD_DIR/$1.service"; dropins "$1"; }
+value() { files "$1" | xargs cat | sed -n "s/^$2=//p" | tail -n 1; }
+case $1 in
+  show)
+    prop=$3 svc=$5
+    case $prop in
+      FragmentPath) echo "$SYSTEMD_DIR/$svc.service" ;;
+      DropInPaths) dropins "$svc" | tr '\n' ' ' ;;
+      WorkingDirectory) value "$svc" WorkingDirectory ;;
+      Environment) files "$svc" | xargs cat | sed -n 's/^Environment=//p' | tr '\n' ' ' ;;
+      EnvironmentFiles) echo ;;
+    esac ;;
+  daemon-reload)
+    if [[ -f $STATE/fail-reload ]]; then rm -f "$STATE/fail-reload"; echo "reload failed" >&2; exit 1; fi ;;
+  restart)
+    wd=$(value "$2" WorkingDirectory)
+    if [[ -f $STATE/fail-restart && $wd == "$(cat "$STATE/fail-restart")" ]]; then exit 1; fi
+    echo "$wd" > "$STATE/live-${2#inspectra-}"
+    echo "restart $2 $wd" >> "$STATE/systemctl.log" ;;
+esac
