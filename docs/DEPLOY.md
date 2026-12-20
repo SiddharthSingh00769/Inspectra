@@ -510,6 +510,23 @@ the newest folder in `deploy-state/systemd-backup/`, then run
 lists every deploy. The next automatic run notices that a different
 release is live and deploys `main` again.
 
+## Disk space
+
+Each automatic deploy keeps only the live release and the previous one.
+After a successful deploy it removes older releases and virtualenvs that it
+made itself (they carry a `.deployed-by-github` file), so its own releases
+stay at two, plus a third while a deploy is building. It drops the
+dashboard's build cache (`.next/cache`) from each release, and it reuses
+the virtualenv when `requirements.txt` has not changed.
+
+It never removes a folder you made by hand, so a manual deploy is never
+pulled out from under you. Folders from manual deploys stay until you
+delete them. Before deleting one, check that it is not live, not in
+`deploy-state/previous-*`, not the target of a `storage` link, and holds
+no `.env`, model or storage data you still need. A deploy that changes the
+dashboard needs 2,048 MB free and stops before changing anything if there
+is less (`MIN_FREE_MB_FRONTEND` in `deploy.env`).
+
 ## Turning it off
 
 - Stop deploys: disable the workflow under **Actions**, or delete the three
