@@ -1,6 +1,5 @@
 import { Cpu } from "lucide-react";
 import { NavLinks } from "@/components/layout/NavLinks";
-import { BackendCard } from "@/components/layout/BackendCard";
 import { SessionControl } from "@/components/layout/SessionControl";
 
 export function Brand({ compact = false }: { compact?: boolean }) {
@@ -20,7 +19,7 @@ export function Brand({ compact = false }: { compact?: boolean }) {
 }
 
 /** Desktop sidebar. On small screens the Header shows a menu button instead. */
-export function Sidebar({ showBackend = true }: { showBackend?: boolean }) {
+export function Sidebar() {
   return (
     <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-sidebar-border bg-sidebar/95 backdrop-blur-xl md:flex">
       <div className="flex h-16 items-center px-5">
@@ -31,9 +30,8 @@ export function Sidebar({ showBackend = true }: { showBackend?: boolean }) {
         <NavLinks />
       </div>
 
-      <div className="space-y-3 p-4">
+      <div className="p-4">
         <SessionControl />
-        {showBackend && <BackendCard />}
       </div>
     </aside>
   );
