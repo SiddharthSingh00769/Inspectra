@@ -1,5 +1,6 @@
 from fastapi import (
     BackgroundTasks,
+    Depends,
     FastAPI,
     File,
     Form,
@@ -23,6 +24,8 @@ import hashlib
 import logging
 import math
 import os
+import re
+from contextlib import contextmanager
 import struct
 import sys
 import threading
@@ -31,7 +34,7 @@ import time as time_module
 import cv2
 import numpy as np
 import yaml
-from backend.aws import s3_client
+from backend.aws import dynamodb_client, s3_client
 from backend.aws.dynamodb_client import AlreadyExists
 from backend.aws.s3_client import upload_file
 from backend.services import persistence
@@ -289,6 +292,38 @@ identifications = {}
 # since sync endpoints and background tasks run in a thread pool.
 # Reentrant: records are copied for DynamoDB under it.
 STATE_LOCK = threading.RLock()
+
+# Let normal requests run concurrently, but never remove reference files
+# during identification, registration or the start/retry of an inspection.
+_board_users = 0
+_deleting_board = False
+
+
+def board_access():
+    global _board_users
+    with STATE_LOCK:
+        if _deleting_board:
+            raise HTTPException(409, "PCB deletion in progress. Please retry shortly.")
+        _board_users += 1
+    try:
+        yield
+    finally:
+        with STATE_LOCK:
+            _board_users -= 1
+
+
+@contextmanager
+def exclusive_board_access():
+    global _deleting_board
+    with STATE_LOCK:
+        if _deleting_board or _board_users:
+            raise HTTPException(409, "A board operation is in progress. Please retry shortly.")
+        _deleting_board = True
+    try:
+        yield
+    finally:
+        with STATE_LOCK:
+            _deleting_board = False
 
 persistence.configure(STATE_LOCK)
 
@@ -1325,7 +1360,7 @@ def preview_scan_plan(
 # POST /boards
 # ============================================================
 
-@app.post("/boards", status_code=201)
+@app.post("/boards", status_code=201, dependencies=[Depends(board_access)])
 def create_board(board: BoardCreate):
 
     plan = scan_plan_or_422(board.width_mm, board.height_mm)
@@ -1395,8 +1430,8 @@ def add_board(board_id: Optional[str], board_name: str, width_mm: float,
         with STATE_LOCK:
             if automatic:
                 board_id = generate_board_id()
-            elif board_id in boards:
-                raise HTTPException(status_code=409, detail="Board already registered")
+            elif board_id in boards or board_id in TAKEN_BOARD_IDS:
+                raise HTTPException(status_code=409, detail="Board ID already in use")
             record = new_record(board_id)
 
         try:
@@ -1438,6 +1473,7 @@ def board_response(board: dict) -> dict:
     return {
         "board_id": board["board_id"],
         "board_name": board["board_name"],
+        "record_version": board.get("record_version"),
         "description": board.get("description"),
         # The operator's physical size, always known.
         "width_mm": board["width_mm"],
@@ -1489,6 +1525,112 @@ def get_board(board_id: str):
     return board_response(get_board_or_404(board_id))
 
 
+class DeleteBoard(BaseModel):
+    board_name: str = Field(min_length=1)
+    created_at: str = Field(min_length=1)
+    record_version: int | None
+
+
+def registration_files(board_id: str):
+    """Inventory only files owned by the design, never arbitrary reference URLs."""
+    keys, paths = [], []
+    root = STORAGE_ROOT.resolve()
+    for folder in ("golden", "references", "record"):
+        prefix = f"boards/{board_id}/{folder}/"
+        directory = root / prefix
+        if directory.resolve() != directory:
+            raise OSError("Unexpected board cache location")
+        if directory.exists():
+            for path in directory.iterdir():
+                if path.is_symlink() or not path.is_file():
+                    raise OSError("Unexpected board cache entry")
+                paths.append(path)
+        for key in s3_client.list_files(prefix):
+            if not key.startswith(prefix):
+                raise OSError("Unexpected board object")
+            keys.append(key)
+    return keys, paths
+
+
+def check_deletion_origin(request: Request):
+    """Limit browser requests to the dashboard. Origin is not user authentication."""
+    origins = request.headers.getlist("origin")
+    host = request.headers.get("host", "")
+    local = (request.client and request.client.host in {"127.0.0.1", "::1"}
+             and request.url.hostname in {"localhost", "127.0.0.1", "::1"}
+             and not any(h in request.headers for h in
+                         ("forwarded", "x-forwarded-for", "x-forwarded-proto", "x-real-ip")))
+    if len(origins) != 1 or not (
+        (local and origins[0] in LOCAL_ORIGINS)
+        or (host and origins[0] == f"{request.url.scheme}://{host}")
+    ):
+        raise HTTPException(403, "Delete a PCB from the Inspectra dashboard.")
+
+
+@app.delete("/boards/{board_id}", dependencies=[Depends(check_deletion_origin)])
+def delete_board(board_id: str, confirmation: DeleteBoard):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", board_id):
+        raise HTTPException(422, "Invalid PCB ID.")
+
+    with exclusive_board_access():
+        if not STORAGE_STATUS["loaded"] or persistence.dirty_count():
+            raise HTTPException(409, "Wait for storage to finish loading and saving before deleting.")
+        try:
+            board = dynamodb_client.get_record(
+                dynamodb_client.BOARDS_TABLE, {"board_id": board_id}, consistent_read=True
+            )
+            if not board:
+                raise HTTPException(404, "PCB no longer registered.")
+            if any(board.get(k) != v for k, v in confirmation.model_dump().items()):
+                raise HTTPException(409, "PCB details changed. Refresh and confirm again.")
+            with STATE_LOCK:
+                local = list(inspections.values())
+                cached = boards.get(board_id) or {}
+                if cached.get("pending_files") or board.get("pending_files"):
+                    raise HTTPException(409, "Reference uploads are still pending.")
+            def busy(rows):
+                return any(row.get("board_id") == board_id and row.get("status") not in
+                           ("done", "error") for row in rows)
+
+            if busy(local) or busy(persistence.cloud_inspections().values()):
+                raise HTTPException(409, "This PCB has an unfinished inspection. Finish it before deleting.")
+            keys, paths = registration_files(board_id)
+            # Remove the registration conditionally before its files. A failed
+            # database check must leave the current design completely intact.
+            dynamodb_client.delete_registration(
+                board_id, confirmation.board_name, confirmation.created_at, confirmation.record_version
+            )
+        except AlreadyExists as exc:
+            raise HTTPException(409, "Registration changed. Refresh and confirm again.") from exc
+        except (OSError, RuntimeError) as exc:
+            logger.exception("Could not delete PCB %s", board_id)
+            raise HTTPException(503, "Storage check or deletion failed. Refresh to verify the PCB.") from exc
+
+        with STATE_LOCK:
+            TAKEN_BOARD_IDS.add(board_id)
+            boards.pop(board_id, None)
+            for row in local:
+                if row.get("board_id") == board_id:
+                    row.pop("_selected_design", None)
+        persistence.forget("board", board_id)
+        failed = 0
+        for key in keys:
+            try:
+                s3_client.delete_file(key)
+            except RuntimeError:
+                failed += 1
+                logger.exception("Could not remove PCB object %s", key)
+        for path in paths:
+            try:
+                path.unlink(missing_ok=True)
+                _verified_golden.pop(path, None)
+            except OSError:
+                failed += 1
+                logger.exception("Could not remove PCB cache file %s", path)
+        logger.info("Deleted PCB %s, file cleanup failures: %d", board_id, failed)
+        return {"board_id": board_id, "files_failed": failed}
+
+
 @app.get("/boards/{board_id}/scan-plan")
 def get_board_scan_plan(board_id: str):
 
@@ -1500,7 +1642,7 @@ def get_board_scan_plan(board_id: str):
 # POST /boards/{board_id}/references
 # ============================================================
 
-@app.post("/boards/{board_id}/references", status_code=201)
+@app.post("/boards/{board_id}/references", status_code=201, dependencies=[Depends(board_access)])
 async def upload_reference(
 
     board_id: str,
@@ -1816,7 +1958,7 @@ def golden_report(analysis: GoldenAnalysis, *, registration_features: Optional[d
     return report
 
 
-@app.post("/boards/golden/analyze")
+@app.post("/boards/golden/analyze", dependencies=[Depends(board_access)])
 async def analyze_golden(
     file: UploadFile = File(...),
     # The board's physical size: required (pixels have no size).
@@ -1840,7 +1982,7 @@ async def analyze_golden(
     return await run_in_threadpool(golden_report, analysis)
 
 
-@app.post("/boards/golden", status_code=201)
+@app.post("/boards/golden", status_code=201, dependencies=[Depends(board_access)])
 async def register_from_golden(
     board_name: str = Form(..., min_length=1),
     file: UploadFile = File(...),
@@ -2303,7 +2445,7 @@ async def upload_overview_frame(
     }
 
 
-@app.post("/identifications/{identification_id}/run")
+@app.post("/identifications/{identification_id}/run", dependencies=[Depends(board_access)])
 def run_identification(identification_id: str, request: Optional[IdentificationRun] = None):
     """
     Stitches the frames, measures the board and compares it with every
@@ -2468,7 +2610,7 @@ def get_identification(identification_id: str):
     return identification_response(get_identification_or_404(identification_id))
 
 
-@app.post("/identifications/{identification_id}/resolve")
+@app.post("/identifications/{identification_id}/resolve", dependencies=[Depends(board_access)])
 def resolve_identification(identification_id: str, request: IdentificationResolve):
     """
     The operator's decision for a board identification did not settle
@@ -2546,7 +2688,7 @@ def identified_board_id(identification: dict) -> Optional[str]:
     return None
 
 
-@app.post("/inspections", status_code=201)
+@app.post("/inspections", status_code=201, dependencies=[Depends(board_access)])
 def create_inspection(request: InspectionCreate):
     return _create_inspection(request)
 
@@ -3153,6 +3295,29 @@ def locate_defects(defects: list, regions: dict) -> list:
 # POST /inspections/{id}/run
 # ============================================================
 
+def comparison_preview(region: dict, matched_ai: list, ppm: float) -> dict:
+    """A bounded preview of the original thresholded signal, before candidate filtering."""
+    if not region.get("aligned"):
+        return {"aligned": False}
+    preview = {
+        "aligned": True,
+        "ai_boxes": [[round(float(v) * ppm, 2) for v in item["bbox_mm"]] for item in matched_ai],
+    }
+    diff, mask = region.get("difference_image"), region.get("threshold_image")
+    if diff is None or mask is None:
+        return preview
+    # Max pooling preserves fine lines, including along the last partial block.
+    h, w = mask.shape
+    step = max(1, math.ceil(max(h, w) / 192))
+    strength = cv2.bitwise_and(diff, diff, mask=mask)
+    pooled = np.maximum.reduceat(strength, np.arange(0, h, step), axis=0)
+    pooled = np.maximum.reduceat(pooled, np.arange(0, w, step), axis=1)
+    ok, encoded = cv2.imencode(".png", pooled)
+    if ok:
+        preview.update(heatmap_png=base64.b64encode(encoded).decode("ascii"), step=step)
+    return preview
+
+
 def process_inspection(inspection_id: str):
     """Runs in the background after POST /run returns 202."""
 
@@ -3204,6 +3369,15 @@ def process_inspection(inspection_id: str):
             matching_ai, cv_candidates, alignment_failures,
             cv_result.get("reference_mismatches"),
         )
+
+        if inspection.get("comparison_mode") == "whole_board" and cv_result["regions"]:
+            try:
+                inspection["comparison_preview"] = comparison_preview(
+                    cv_result["regions"][0], matching_ai,
+                    region_images[0].get("comparison_ppm", CAMERA.canonical_px_per_mm),
+                )
+            except (cv2.error, ValueError, MemoryError, KeyError):
+                logger.warning("Comparison preview unavailable for %s", inspection_id, exc_info=True)
 
         total_ms = int((time_module.perf_counter() - total_start) * 1000)
 
@@ -3294,7 +3468,7 @@ def tray_for(decision: str) -> str:
     return "PASS" if decision == "PASS" else "FAIL"
 
 
-@app.post("/inspections/{inspection_id}/run", status_code=202)
+@app.post("/inspections/{inspection_id}/run", status_code=202, dependencies=[Depends(board_access)])
 def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 
     with STATE_LOCK:
@@ -3326,6 +3500,8 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 
         # CV compares every region with its golden reference, so all
         # references must be there before the run starts.
+        if inspection["board_id"] not in boards:
+            raise HTTPException(409, "The PCB registration is no longer available.")
         board = inspection.get("_selected_design") or boards[inspection["board_id"]]
 
         missing = [] if inspection.get("comparison_mode") == "whole_board" else [
@@ -3546,7 +3722,7 @@ def get_photo_progress(token: str):
         return {key: value for key, value in progress.items() if key != "updated"}
 
 
-@app.post("/inspections/from-photo")
+@app.post("/inspections/from-photo", dependencies=[Depends(board_access)])
 async def inspect_from_photo(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
@@ -3791,6 +3967,7 @@ def get_inspection(inspection_id: str):
             file_url(key) for key in inspection["annotated_images"]
         ],
         "annotated_preview_url": preview_url,
+        "comparison_preview": inspection.get("comparison_preview"),
         "regions": regions,
         "scan_plan": inspection["plan"].to_dict(),
         "error": inspection["error"],
@@ -4171,6 +4348,8 @@ def recover_state() -> dict:
     loaded = {kind: persistence.load_all(kind) for kind in ("board", "inspection", "identification")}
 
     with STATE_LOCK:
+        # A new design must not inherit a deleted design's history.
+        TAKEN_BOARD_IDS.update(row["board_id"] for row in loaded["inspection"].values())
         for kind, cache in (("board", boards), ("inspection", inspections),
                             ("identification", identifications)):
             for record_id, record in loaded[kind].items():

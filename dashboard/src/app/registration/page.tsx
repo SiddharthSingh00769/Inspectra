@@ -1,11 +1,14 @@
 "use client";
 
 // The "New PCB" registration card is commented out below; its imports too.
-// import { useState } from "react";
+import { useState } from "react";
 // import { AlertTriangle, CheckCircle2, PlusCircle } from "lucide-react";
-import { ClipboardList } from "lucide-react";
+import { DeleteBoardButton } from "@/components/registration/DeleteBoardButton";
+import { BoardGallery } from "@/components/registration/BoardGallery";
+import { SegmentedControl } from "@/components/dashboard/SegmentedControl";
+import { ClipboardList, LayoutGrid, List } from "lucide-react";
 
-import { useBoards } from "@/hooks/use-inspection";
+import { useBoards, useAnalytics } from "@/hooks/use-inspection";
 // import {
 //   GoldenRegistration,
 //   type Registered,
@@ -88,12 +91,21 @@ function boardState(board: Board): { label: string; ready: boolean } {
 function RegisteredBoards() {
   const { data, isLoading, isError, error, refetch } = useBoards({ refresh: true, cloud: true });
 
+  const stats = useAnalytics();
+  const [notice, setNotice] = useState("");
+  const [layout, setLayout] = useState<"cards" | "list">("cards");
   return (
-    <Card className="w-full max-w-4xl">
-      <CardHeader>
-        <CardTitle className="text-base">Registered PCBs</CardTitle>
+    <Card className="w-full overflow-visible bg-transparent shadow-none">
+      <CardHeader className="flex flex-wrap items-center justify-between gap-3 px-0">
+        <CardTitle className="text-lg">{data?.boards.length ?? "—"} registered</CardTitle>
+        <SegmentedControl label="Board layout" value={layout} onChange={setLayout}
+          segments={[
+            { value: "cards", label: <><LayoutGrid size={16}/>Cards</> },
+            { value: "list", label: <><List size={16}/>List</> },
+          ]}/>
       </CardHeader>
-      <CardContent>
+      <CardContent className="px-0">
+        {notice && <p role="status" className="mb-4 rounded-xl bg-muted p-4 text-sm font-medium">{notice}</p>}
         {isLoading ? (
           <Loading label="Loading boards..." />
         ) : isError && !data ? (
@@ -103,7 +115,10 @@ function RegisteredBoards() {
         ) : (
           <>
           {isError && <p role="status" className="text-sm text-decision-review">Could not refresh boards; showing the last successful update.</p>}
-          <ul className="divide-y">
+          {layout === "cards" ? <>
+            {stats.isError && <p role="status" className="mb-3 text-sm text-decision-review">Could not refresh inspection statistics.</p>}
+            <BoardGallery onDeleted={setNotice} boards={data.boards} stats={stats.data?.boards}/>
+          </> : <ul className="divide-y rounded-xl bg-card px-4">
             {data.boards.map((board) => {
               const state = boardState(board);
 
@@ -134,10 +149,11 @@ function RegisteredBoards() {
                   >
                     {state.label}
                   </span>
+                  <DeleteBoardButton board={board} onDeleted={setNotice}/>
                 </li>
               );
             })}
-          </ul>
+          </ul>}
           </>
         )}
       </CardContent>

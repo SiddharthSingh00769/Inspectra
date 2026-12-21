@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
+import { useState, useEffect, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Header } from "@/components/layout/Header";
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -9,6 +9,7 @@ import { canVisit, getRole, roleView, useSessionRole } from "@/lib/roles";
 
 /** This client-side gate is for demonstration only, not backend authorization. */
 export function AppShell({ children }: { children: ReactNode }) {
+  const [collapsed, setCollapsed] = useState(false);
   const pathname = usePathname();
   const router = useRouter();
   const role = useSessionRole();
@@ -32,8 +33,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   if (!role || !allowed) return null;
   return (
     <QueryProvider>
-      <Sidebar />
-      <div className="min-h-screen md:pl-64">
+      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
+      <div className={collapsed ? "min-h-screen lg:pl-16" : "min-h-screen lg:pl-64"}>
         <Header />
         <main className="mx-auto w-full max-w-[1400px] p-4 animate-in fade-in slide-in-from-bottom-2 duration-500 sm:p-6 lg:p-8">
           {children}

@@ -75,7 +75,7 @@ export function PipelineSteps({
             >
               <Icon className={cn("size-4.5", active && "animate-pulse")} />
             </span>
-            {!compact && <span className="mt-1 text-[11px] text-muted-foreground">{done ? "Complete" : active ? (index === 2 ? "Awaiting confirmation" : "In progress") : failed ? "Unavailable" : "Pending"}</span>}
+            {!compact && <span className="mt-1 text-xs text-muted-foreground">{done ? "Complete" : active ? (index === 2 ? "Awaiting confirmation" : "In progress") : failed ? "Unavailable" : "Pending"}</span>}
             <span
               className={cn(
                 "mt-2 text-xs font-medium",
@@ -85,7 +85,7 @@ export function PipelineSteps({
               {step.label}
             </span>
             {!compact && (
-              <span className="mt-0.5 hidden text-[11px] leading-tight text-muted-foreground sm:block">
+              <span className="mt-0.5 hidden text-xs leading-tight text-muted-foreground sm:block">
                 {step.hint}
               </span>
             )}

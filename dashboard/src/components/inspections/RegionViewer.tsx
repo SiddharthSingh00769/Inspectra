@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { zoomStyle } from "./zoom";
 import Image from "next/image";
 
 import { SegmentedControl } from "@/components/dashboard/SegmentedControl";
@@ -98,6 +99,8 @@ function RegionTile({
   const boxes = region
     ? getOverlayBoxes(region, defects, cvCandidates, sourceFilter)
     : [];
+  const [selected, select] = useState<number | null>(null);
+  const focus = selected == null ? undefined : boxes[selected];
   const legend = Array.from(
     new Map(
       boxes.map((box) => [
@@ -111,10 +114,10 @@ function RegionTile({
     <div className="rounded-xl border border-foreground/7 bg-muted/50 p-3 transition-colors hover:border-foreground/15">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
         <p className="flex items-center gap-2 text-sm font-medium">
-          <span className="rounded-md bg-primary/15 px-1.5 py-0.5 text-[11px] font-semibold text-primary">R{regionNumber}</span>
+          <span className="rounded-md bg-primary/15 px-1.5 py-0.5 text-xs font-semibold text-primary">R{regionNumber}</span>
           Region {regionNumber}
           {boxes.length > 0 && (
-            <span className="rounded-full bg-decision-fail/15 px-2 text-[11px] text-decision-fail">
+            <span className="rounded-full bg-decision-fail/15 px-2 text-xs text-decision-fail">
               {boxes.length} mark{boxes.length === 1 ? "" : "s"}
             </span>
           )}
@@ -134,6 +137,7 @@ function RegionTile({
           className="relative w-full overflow-hidden rounded-lg border border-foreground/10 bg-muted/70"
           style={{ aspectRatio: `${region.width_px} / ${region.height_px}` }}
         >
+          <div className="absolute inset-0" style={zoomStyle(focus && [focus.x1, focus.y1, focus.x2, focus.y2], region.width_px, region.height_px)}>
           <Image
             src={resolveImageUrl(region.image_url)}
             alt={`PCB inspection region ${regionNumber}`}
@@ -150,7 +154,14 @@ function RegionTile({
             preserveAspectRatio="none"
           >
             {boxes.map((box, index) => (
-              <g key={`${box.source}-${box.label}-${index}`}>
+              <g role="button" tabIndex={0} aria-label={box.tooltip} aria-pressed={index === selected}
+                className="cursor-zoom-in" onClick={() => select(index === selected ? null : index)}
+                onKeyDown={e => {
+                  if (e.key === " " || e.key === "Enter") {
+                    e.preventDefault();
+                    select(index === selected ? null : index);
+                  }
+                }} key={`${box.source}-${box.label}-${index}`}>
                 <title>{box.tooltip}</title>
                 <rect
                   x={box.x1}
@@ -162,12 +173,13 @@ function RegionTile({
                   stroke={box.color}
                   strokeWidth={4}
                   vectorEffect="non-scaling-stroke"
-                  pointerEvents="visibleStroke"
+                  pointerEvents="all"
                   aria-label={box.tooltip}
                 />
               </g>
             ))}
           </svg>
+          </div>
         </div>
       ) : (
         <div className="flex aspect-video items-center justify-center rounded-lg border border-dashed border-foreground/10 bg-foreground/2 text-sm text-muted-foreground">
@@ -200,7 +212,7 @@ function RegionTile({
           )}
           {boxes.length > 0 && (
             <p className="text-xs text-muted-foreground">
-              Hover a box for details.
+              {focus ? <>{focus.tooltip} <button className="p-2 text-primary underline" onClick={() => select(null)}>Reset zoom</button></> : "Select a box to zoom in."}
             </p>
           )}
         </div>
@@ -243,7 +255,7 @@ export function RegionViewer({
       <div className="grid gap-4 sm:grid-cols-2">
         {regionNumbers.map((regionNumber) => (
           <RegionTile
-            key={regionNumber}
+            key={regionNumber + sourceFilter}
             regionNumber={regionNumber}
             region={regions.find((item) => item.region_no === regionNumber)}
             defects={defects}

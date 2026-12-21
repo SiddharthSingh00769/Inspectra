@@ -6,6 +6,7 @@
 /* Map shadcn theme variables to Tailwind utilities
    (bg-primary, text-muted-foreground, border-border, ...). */
 @theme inline {
+  --text-xs: 0.8125rem;
   --color-background: var(--background);
   --color-foreground: var(--foreground);
   --color-card: var(--card);
@@ -67,7 +68,7 @@
   --secondary: oklch(0.28 0.026 262);
   --secondary-foreground: oklch(0.93 0.01 250);
   --muted: oklch(0.27 0.024 262);
-  --muted-foreground: oklch(0.7 0.025 256);
+  --muted-foreground: oklch(0.78 0.022 256);
   --accent: oklch(0.29 0.03 262);
   --accent-foreground: oklch(0.96 0.008 250);
   --destructive: oklch(0.68 0.19 22);
@@ -82,7 +83,7 @@
   --chart-5: oklch(0.72 0.18 350);
 
   --decision-pass: oklch(0.77 0.16 158);
-  --decision-fail: oklch(0.69 0.19 22);
+  --decision-fail: oklch(0.76 0.16 22);
   --decision-review: oklch(0.82 0.15 78);
 
   --sidebar: oklch(0.165 0.022 262);
@@ -103,18 +104,18 @@
   --card-foreground: oklch(0.23 0.02 262);
   --popover: oklch(1 0 0);
   --popover-foreground: oklch(0.23 0.02 262);
-  --primary: oklch(0.58 0.15 230);
+  --primary: oklch(0.46 0.12 230);
   --primary-foreground: oklch(0.99 0.003 250);
   --secondary: oklch(0.94 0.012 255);
   --secondary-foreground: oklch(0.28 0.025 262);
   --muted: oklch(0.95 0.01 255);
-  --muted-foreground: oklch(0.5 0.025 256);
+  --muted-foreground: oklch(0.43 0.025 256);
   --accent: oklch(0.93 0.025 235);
   --accent-foreground: oklch(0.25 0.04 255);
   --destructive: oklch(0.58 0.21 25);
   --border: oklch(0.87 0.015 260);
   --input: oklch(0.87 0.015 260);
-  --ring: oklch(0.58 0.15 230);
+  --ring: oklch(0.46 0.12 230);
 
   --chart-1: oklch(0.56 0.16 230);
   --chart-2: oklch(0.56 0.17 290);
@@ -122,18 +123,18 @@
   --chart-4: oklch(0.66 0.14 80);
   --chart-5: oklch(0.58 0.18 350);
 
-  --decision-pass: oklch(0.55 0.16 158);
-  --decision-fail: oklch(0.58 0.21 22);
-  --decision-review: oklch(0.66 0.15 78);
+  --decision-pass: oklch(0.43 0.13 158);
+  --decision-fail: oklch(0.49 0.19 22);
+  --decision-review: oklch(0.46 0.12 65);
 
   --sidebar: oklch(0.96 0.008 255);
   --sidebar-foreground: oklch(0.25 0.02 262);
-  --sidebar-primary: oklch(0.58 0.15 230);
+  --sidebar-primary: oklch(0.46 0.12 230);
   --sidebar-primary-foreground: oklch(0.99 0.003 250);
   --sidebar-accent: oklch(0.92 0.018 250);
   --sidebar-accent-foreground: oklch(0.25 0.03 262);
   --sidebar-border: oklch(0.87 0.015 260);
-  --sidebar-ring: oklch(0.58 0.15 230);
+  --sidebar-ring: oklch(0.46 0.12 230);
 }
 
 @layer base {
@@ -152,11 +153,6 @@
 
   body {
     @apply bg-background font-sans text-foreground;
-    /* Soft light from the top corners, fixed behind the content. */
-    background-image:
-      radial-gradient(60rem 30rem at 0% -10%, oklch(0.74 0.14 225 / 9%), transparent 70%),
-      radial-gradient(50rem 28rem at 100% -5%, oklch(0.72 0.16 290 / 8%), transparent 70%);
-    background-attachment: fixed;
   }
 
   h1,
@@ -168,12 +164,6 @@
 }
 
 @layer components {
-  /* A faint dot grid, for hero panels. */
-  .bg-dots {
-    background-image: radial-gradient(color-mix(in oklch, var(--foreground) 7%, transparent) 1px, transparent 1px);
-    background-size: 16px 16px;
-  }
-
   /* Gradient text for big numbers. */
   .text-gradient {
     background: linear-gradient(120deg, var(--foreground) 20%, var(--primary));

@@ -27,8 +27,8 @@ export function DefectTable({ defects }: { defects: Defect[] }) {
     return (
       <EmptyState
         icon={ShieldCheck}
-        title="No defects detected"
-        description="The AI model found nothing wrong on this board."
+        title="No AI classifications"
+        description="OpenCV differences are shown separately."
       />
     );
   }

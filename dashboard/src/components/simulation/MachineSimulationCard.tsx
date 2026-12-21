@@ -145,7 +145,7 @@ export function MachineSimulationCard({ live, connected, batch, boards, visible 
           <p className="pointer-events-none absolute inset-x-3 bottom-8 text-sm text-white drop-shadow">
             {!connected ? "Backend progress is unavailable; the machine waits without assuming results." : state.message}
           </p>
-          <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap gap-x-3 text-[10px] text-white/70">
+          <div className="pointer-events-none absolute bottom-2 left-3 flex flex-wrap gap-x-3 text-xs text-white/70">
             <span>● green: positioning IR (stops conveyor, triggers ESP32-CAM)</span><span>● amber: exit IR (opposite reject arm)</span><span>end tray: PASS</span><span>rear tray: FAIL</span>
           </div>
           </>}
@@ -157,7 +157,7 @@ export function MachineSimulationCard({ live, connected, batch, boards, visible 
               ["PASS tray", state.pass], ["FAIL tray", state.fail], ["Not sorted", state.unsorted],
             ].map(([label, value]) => (
               <div key={label} className="rounded-lg border border-foreground/8 bg-muted/30 px-2 py-1.5">
-                <dt className="text-[10px] text-muted-foreground">{label}</dt>
+                <dt className="text-xs text-muted-foreground">{label}</dt>
                 <dd className="text-base font-semibold tabular-nums">{value}</dd>
               </div>
             ))}

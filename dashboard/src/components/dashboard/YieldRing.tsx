@@ -72,7 +72,7 @@ export function YieldRing({
           <span className="text-3xl font-semibold" style={{ color: DECISION_COLORS[focus] }}>
             <CountUp value={percent(counts[focus], total)} suffix="%" />
           </span>
-          <span className="text-[11px] tracking-wide text-muted-foreground uppercase">
+          <span className="text-xs tracking-wide text-muted-foreground uppercase">
             {focus === "PASS" ? "pass rate" : focus.toLowerCase()}
           </span>
         </div>

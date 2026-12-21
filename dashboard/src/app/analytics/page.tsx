@@ -177,7 +177,7 @@ function ResultsByType({ items, selected, onSelect, name }: {
                   className={cn("cursor-pointer border-b border-foreground/5 transition-colors hover:bg-muted/40", selected === item.board_id && "bg-primary/10")}>
                   <td className="py-2.5 pr-3">
                     <p className="font-medium">{name(item)}</p>
-                    <p className="font-mono text-[11px] text-muted-foreground">{item.board_id}</p>
+                    <p className="font-mono text-xs text-muted-foreground">{item.board_id}</p>
                   </td>
                   <td className="py-2.5 pr-3 text-right tabular-nums">{item.inspected}</td>
                   <td className="py-2.5 pr-3">
@@ -186,7 +186,7 @@ function ResultsByType({ items, selected, onSelect, name }: {
                       <div className="bg-decision-review" style={{ width: `${percent(item.review, item.inspected)}%` }} />
                       <div className="bg-decision-fail" style={{ width: `${percent(item.fail, item.inspected)}%` }} />
                     </div>
-                    <p className="mt-1 text-[11px] tabular-nums text-muted-foreground">{item.pass} · {item.review} · {item.fail}</p>
+                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">{item.pass} · {item.review} · {item.fail}</p>
                   </td>
                   <td className="py-2.5 pr-3 text-right font-semibold tabular-nums">{percent(item.pass, item.inspected)}%</td>
                   <td className="py-2.5 pr-3 text-right tabular-nums">{item.inspected ? (item.defects / item.inspected).toFixed(2) : "—"}</td>

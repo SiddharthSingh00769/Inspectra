@@ -127,7 +127,7 @@ export function KpiCard({
   return (
     <div
       className={cn(
-        "group relative overflow-hidden rounded-2xl border border-foreground/7 bg-card/80 p-4 shadow-lg shadow-black/20 transition-all duration-300 hover:-translate-y-0.5 hover:border-foreground/15 sm:p-5",
+        "group relative overflow-hidden rounded-2xl bg-card p-4 shadow-sm sm:p-5",
         className
       )}
     >
@@ -149,7 +149,7 @@ export function KpiCard({
         </div>
       </div>
 
-      <p className="relative mt-2 text-2xl font-semibold sm:text-3xl">
+      <p className="relative mt-2 text-3xl font-semibold tabular-nums sm:text-4xl">
         <CountUp value={value} decimals={decimals} suffix={suffix} />
       </p>
 

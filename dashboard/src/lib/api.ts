@@ -9,6 +9,7 @@ import type {
   StitchedImage,
 } from "@/types/inspection";
 import type {
+  Board,
   BoardList,
   GoldenReport,
   GoldenUpload,
@@ -219,6 +220,22 @@ export function retryMachineLogs(
 
 export function getBoards({ cloud = false } = {}): Promise<BoardList> {
   return USE_MOCKS ? mock("boards.json") : request(cloud ? "/boards?source=cloud" : "/boards");
+}
+
+export function deleteBoard(board: Board, name: string) {
+  if (USE_MOCKS) throw new Error("Deletion is unavailable in demo mode.");
+  return request<{ board_id: string; files_failed: number }>(
+    "/boards/" + encodeURIComponent(board.board_id),
+    {
+      method: "DELETE",
+      redirect: "error",
+      credentials: "omit",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        board_name: name, created_at: board.created_at, record_version: board.record_version ?? null,
+      }),
+    },
+  );
 }
 
 function goldenForm(upload: GoldenUpload): FormData {

@@ -16,7 +16,8 @@ import {
 import { cn } from "cn";
 
 import { useInspection } from "@/hooks/use-inspection";
-import { ApiError, resolveImageUrl } from "@/lib/api";
+import { BoardComparison } from "@/components/inspections/BoardComparison";
+import { ApiError } from "@/lib/api";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
@@ -57,13 +58,13 @@ function Stat({
   value: React.ReactNode;
 }) {
   return (
-    <div className="flex min-w-0 items-center gap-3 rounded-xl border border-foreground/7 bg-muted/50 px-3 py-2.5">
-      <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/5 ring-1 ring-foreground/10">
+    <div className="flex min-w-0 items-center gap-2 rounded-xl bg-muted/60 px-3 py-2.5 sm:gap-3">
+      <div className="hidden size-8 shrink-0 items-center justify-center rounded-lg bg-foreground/5 sm:flex">
         <Icon className="size-4 text-muted-foreground" />
       </div>
       <div className="min-w-0">
-        <p className="text-[11px] text-muted-foreground">{label}</p>
-        <p className="truncate text-sm font-semibold">{value}</p>
+        <p className="text-xs text-muted-foreground">{label}</p>
+        <p className="text-base font-semibold break-words">{value}</p>
       </div>
     </div>
   );
@@ -151,7 +152,7 @@ export default function InspectionDetailPage() {
   }
 
   const cvCount = (data.cv_candidates ?? []).length;
-  const annotatedImage = data.stitched_image?.image_url ?? data.annotated_preview_url;
+  const annotatedImage = data.stitched_image?.image_url ?? data.annotated_preview_url ?? data.annotated_image_urls?.[0];
 
   return (
     <div className="space-y-6">
@@ -187,14 +188,19 @@ export default function InspectionDetailPage() {
 
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <Stat icon={Images} label={data.comparison_mode === "whole_board" ? "Board image" : "Regions"} value={data.comparison_mode === "whole_board" ? (data.regions_received ? "Received" : "Waiting") : `${data.regions_received} / ${data.total_regions}`} />
-            <Stat icon={Bug} label="Defects" value={data.defects.length} />
+            <Stat icon={Bug} label="AI detections" value={data.defects.length} />
             <Stat icon={ScanSearch} label="CV differences" value={cvCount} />
             <Stat icon={Split} label="Sorted tray" value={data.sorted_tray ?? "—"} />
+          </div>
+          <details>
+            <summary className="cursor-pointer text-sm font-medium text-muted-foreground hover:text-foreground">Model, status and timestamps</summary>
+            <div className="mt-3 grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
             <Stat icon={Cpu} label="Model" value={data.model_version ?? "—"} />
             <Stat icon={CalendarClock} label="Completed" value={data.completed_at ? formatDate(data.completed_at) : "—"} />
             <Stat icon={CalendarClock} label="Sorted at" value={data.sorted_at ? formatDate(data.sorted_at) : "—"} />
             <Stat icon={Cpu} label="Status" value={<span className="capitalize">{data.status}</span>} />
-          </div>
+            </div>
+          </details>
 
           <PipelineSteps status={data.status} sorted={Boolean(data.sorted_tray)} compact />
         </CardContent>
@@ -221,9 +227,9 @@ export default function InspectionDetailPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
+          <CardTitle className="text-xl">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
           <p className="text-xs text-muted-foreground">
-            {data.comparison_mode === "whole_board" ? "AI detections are marked in red; OpenCV differences are marked in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
+            {data.comparison_mode === "whole_board" ? "The saved photo shows AI detections in red and OpenCV differences in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
           </p>
         </CardHeader>
         <CardContent>
@@ -231,8 +237,7 @@ export default function InspectionDetailPage() {
             annotatedImage ? (
               <div className="space-y-3">
                 {data.stitched_image?.status !== "uploaded" && <p role="status" className="text-xs text-muted-foreground">{data.stitched_image?.status === "failed" ? "Showing the local image; cloud upload failed and may be retried." : "Annotation complete. Saving the image to the cloud…"}</p>}
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img src={resolveImageUrl(annotatedImage)} alt="Inspected PCB with detected differences marked" className="mx-auto h-auto max-h-[75vh] w-auto max-w-full rounded-lg border border-foreground/10" />
+                <BoardComparison key={data.inspection_id} inspection={data} imageUrl={annotatedImage}/>
               </div>
             ) : <p className="text-sm text-muted-foreground">The annotated board image will appear as soon as it is ready.</p>
           ) : <RegionViewer
@@ -247,7 +252,7 @@ export default function InspectionDetailPage() {
       <div className="grid gap-4 lg:grid-cols-3">
         <Card className="lg:col-span-2">
           <CardHeader>
-            <CardTitle className="text-base">Detected defects</CardTitle>
+            <CardTitle className="text-xl">AI detections</CardTitle>
           </CardHeader>
           <CardContent>
             <DefectTable defects={data.defects} />
@@ -256,7 +261,7 @@ export default function InspectionDetailPage() {
 
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Timings</CardTitle>
+            <CardTitle className="text-xl">Timings</CardTitle>
           </CardHeader>
           <CardContent>
             <TimingBar timings={data.timings} />

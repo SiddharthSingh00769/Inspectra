@@ -86,6 +86,12 @@ export interface InspectionDetail {
   annotated_image_urls: string[];
   /** Temporary local preview, available before the S3 image is uploaded. */
   annotated_preview_url?: string | null;
+  comparison_preview?: {
+    aligned: boolean;
+    ai_boxes?: Defect["bbox"][];
+    heatmap_png?: string;
+    step?: number;
+  } | null;
   regions: RegionImage[];
   scan_plan: ScanPlan;
   error: string | null;

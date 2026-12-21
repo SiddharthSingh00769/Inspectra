@@ -45,7 +45,7 @@ export function SegmentedControl<T extends string>({
             aria-checked={active}
             onClick={() => onChange(segment.value)}
             className={cn(
-              "inline-flex h-7 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+              "inline-flex min-h-9 items-center gap-1.5 rounded-lg px-3 text-xs font-medium transition-all outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
               active
                 ? cn(
                     "bg-foreground/10 shadow-sm ring-1 ring-foreground/10",
@@ -58,7 +58,7 @@ export function SegmentedControl<T extends string>({
             {segment.count !== undefined && (
               <span
                 className={cn(
-                  "rounded-md px-1.5 py-px text-[10px] tabular-nums",
+                  "rounded-md px-1.5 py-px text-xs tabular-nums",
                   active ? "bg-foreground/10" : "bg-foreground/5"
                 )}
               >

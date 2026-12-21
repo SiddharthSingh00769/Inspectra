@@ -1,18 +1,16 @@
+import { CircleCheck, CircleX, TriangleAlert } from "lucide-react";
 import { cn } from "cn";
 import type { Decision, InspectionStatus } from "@/types/inspection";
 
-const styles: Record<Decision, { pill: string; dot: string }> = {
+const styles: Record<Decision, { pill: string }> = {
   PASS: {
     pill: "border-decision-pass/30 bg-decision-pass/12 text-decision-pass",
-    dot: "bg-decision-pass",
   },
   FAIL: {
     pill: "border-decision-fail/30 bg-decision-fail/12 text-decision-fail",
-    dot: "bg-decision-fail",
   },
   REVIEW: {
     pill: "border-decision-review/30 bg-decision-review/12 text-decision-review",
-    dot: "bg-decision-review",
   },
 };
 
@@ -24,7 +22,7 @@ const pendingLabels: Record<InspectionStatus, string> = {
 };
 
 const base =
-  "inline-flex h-6 w-fit shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-semibold tracking-wide whitespace-nowrap";
+  "inline-flex h-8 w-fit shrink-0 items-center gap-2 rounded-lg border px-3 text-sm font-bold tracking-wide whitespace-nowrap";
 
 /** Shows the decision, or the inspection status while there is none yet. */
 export function DecisionBadge({
@@ -36,12 +34,13 @@ export function DecisionBadge({
   status?: InspectionStatus;
   size?: "default" | "lg";
 }) {
-  const large = size === "lg" && "h-8 px-3.5 text-sm";
+  const large = size === "lg" && decision && "h-14 px-4 text-2xl sm:h-16 sm:px-5 sm:text-3xl";
 
   if (decision) {
+    const Icon = { PASS: CircleCheck, FAIL: CircleX, REVIEW: TriangleAlert }[decision];
     return (
       <span className={cn(base, styles[decision].pill, large)}>
-        <span className={cn("size-1.5 rounded-full", styles[decision].dot)} />
+        <Icon aria-hidden className={size === "lg" ? "size-7" : "size-4"} />
         {decision}
       </span>
     );
