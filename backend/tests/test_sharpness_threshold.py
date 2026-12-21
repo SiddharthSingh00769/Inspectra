@@ -148,8 +148,13 @@ def test_registration_and_inspection_endpoints_use_threshold(monkeypatch, board,
 
     monkeypatch.setenv(ENV, "5.0")
     rejected = inspect()
-    assert rejected.status_code == 422, rejected.text[:300]
-    assert "required 5.00" in rejected.text
+    # Old: a blurred inspection photo was a 422 and stopped at stage 1.
+    # assert rejected.status_code == 422, rejected.text[:300]
+    # Now the board is inspected as FAIL with the photo check's reason.
+    assert rejected.status_code == 200, rejected.text[:300]
+    failed = main.inspections[rejected.json()["inspection_id"]]
+    assert failed["decision"] == "FAIL"
+    assert "required 5.00" in failed["review_reasons"][0]
 
     monkeypatch.setenv(ENV, "3.0")
     accepted = inspect()
