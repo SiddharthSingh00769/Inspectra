@@ -69,6 +69,7 @@ from inspection.board_identifier import (  # noqa: E402
     score_candidate,
 )
 from inspection.golden_reference import (  # noqa: E402
+    PROVISIONAL_LONG_SIDE_MM,
     GoldenAnalysis,
     GoldenImageError,
     resize_board,
@@ -3766,14 +3767,17 @@ UNIDENTIFIED_BOARD_ID = "UNIDENTIFIED"
 
 
 def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: dict,
-                           analysis: GoldenAnalysis, result_dict: dict, selected: Optional[dict],
+                           board_image: np.ndarray, size_mm: tuple, photo: dict, warnings: list,
+                           result_dict: dict, selected: Optional[dict],
                            reason: str, progress_token: Optional[str],
                            batch_id: Optional[str], batch_item: Optional[int]) -> dict:
     """
-    Stage 1 could not confirm the PCB type of a photo: the board was not
-    identified (selected None), or it is not the selected type. An
-    inspection is created as usual, with the board as found in the photo
-    as its image, and run_inspection takes it straight to the result
+    Stage 1 could not confirm the PCB type of a photo: the photo check
+    rejected it, the board was not identified (selected None), or it is
+    not the selected type. An inspection is created as usual, with
+    board_image (the board as found, else the photo) as its image and
+    size_mm as its size when no type is selected, and run_inspection
+    takes it straight to the result
     stage as FAIL with the reason (process_inspection skips the
     comparison and the AI). Saving, notifications, the MQTT result and
     sorting then work as for any other FAIL.
@@ -3783,7 +3787,7 @@ def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: di
         design = selected
     else:
         # No design: the plan follows the board's proportions in the photo.
-        width, height = analysis.provisional_size()
+        width, height = size_mm
         design = {"board_id": UNIDENTIFIED_BOARD_ID, "width_mm": width, "height_mm": height}
 
     created = _create_inspection(InspectionCreate(board_id=design["board_id"]),
@@ -3797,12 +3801,12 @@ def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: di
         identification["inspection_id"] = inspection_id
     save_record("identification", identification)
 
-    ok, encoded = cv2.imencode(".png", analysis.board_image)
+    ok, encoded = cv2.imencode(".png", board_image)
     if not ok:
         raise HTTPException(status_code=500, detail="Could not encode the board image")
     add_region_image(
         inspection, 1, 0, encoded.tobytes(), ".png", time_module.perf_counter(),
-        photo_metadata={"comparison_ppm": analysis.board_px[0] / design["width_mm"]},
+        photo_metadata={"comparison_ppm": board_image.shape[1] / design["width_mm"]},
     )
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=inspection_id)
@@ -3813,13 +3817,32 @@ def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: di
 
     return {
         **identification_response(identification),
-        "board_preview": board_preview(analysis.board_image),
-        "photo": analysis.to_dict(),
+        "board_preview": board_preview(board_image),
+        "photo": photo,
         "inspection_id": inspection_id,
         # The selected type; none for an unidentified board.
         "board_id": selected["board_id"] if selected is not None else None,
-        "warnings": list(analysis.warnings),
+        "warnings": list(warnings),
     }
+
+
+# Long side, px, of a rejected photo kept as its FAIL inspection's image.
+REJECTED_PHOTO_MAX_PX = 1600
+
+
+async def rejected_photo_image(file: UploadFile) -> Optional[np.ndarray]:
+    """The uploaded photo, at most REJECTED_PHOTO_MAX_PX on its long side,
+    for a photo the photo check rejected; None if it cannot be decoded."""
+
+    await file.seek(0)
+    contents, _ = await read_and_validate_image(file)
+    image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        return None
+    scale = REJECTED_PHOTO_MAX_PX / max(image.shape[:2])
+    if scale < 1:
+        image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    return image
 
 
 async def _inspect_from_photo(
@@ -3870,23 +3893,43 @@ async def _inspect_from_photo(
                 detail=f"{board_id} has no whole-board golden image; register it from a golden photo",
             )
     size_mismatch = False
+    # The photo check's reason when it rejected the photo (FAIL below).
+    photo_rejection = None
     try:
         analysis, contents, _ = await analyse_upload(file, width_mm, height_mm, allow_turns=True,
                                                     design_aspect=design_aspect)
     except HTTPException as exc:
         cause = exc.__cause__
-        if not (
-            board_id is not None
-            and (width_mm, height_mm) == (selected["width_mm"], selected["height_mm"])
-            and isinstance(cause, GoldenImageError) and cause.code == "size_mismatch"
-        ):
+        # Not a photo problem (e.g. an invalid typed size): still a 4xx.
+        if not isinstance(cause, GoldenImageError) or cause.code == "invalid_value":
             raise
-        # The photo's proportions do not match the selected design's
-        # registered size: the board is not that type (FAIL below, no
-        # longer a 422). Find the board again without a size, for its image.
-        size_mismatch = True
-        await file.seek(0)
-        analysis, contents, _ = await analyse_upload(file, None, None, allow_turns=True)
+        if cause.code == "size_mismatch":
+            if not (board_id is not None
+                    and (width_mm, height_mm) == (selected["width_mm"], selected["height_mm"])):
+                # A typed width and height disagree with the photo.
+                raise
+            # The photo's proportions do not match the selected design's
+            # registered size: the board is not that type (FAIL below, no
+            # longer a 422). Find the board again without a size, for its image.
+            size_mismatch = True
+            await file.seek(0)
+            try:
+                analysis, contents, _ = await analyse_upload(file, None, None, allow_turns=True)
+            except HTTPException as again:
+                if not isinstance(again.__cause__, GoldenImageError):
+                    raise
+                photo_rejection = str(again.__cause__)
+        else:
+            # Old logic, kept for reference: every photo check rejection
+            # (no board found, cut off, blurred, glare, ...) was a 422 and
+            # the photo stopped at stage 1 with no inspection:
+            # raise
+            # New: the board is inspected as FAIL with the check's reason.
+            photo_rejection = str(cause)
+        if photo_rejection is not None:
+            rejected_image = await rejected_photo_image(file)
+            if rejected_image is None:
+                raise
 
     # Old logic, kept for reference: a selected PCB type skipped
     # identification and was trusted as it was.
@@ -3903,24 +3946,38 @@ async def _inspect_from_photo(
     #     }
     # else:
 
-    # New: identification always runs. A selected PCB type is used only
-    # when identification confirms it (a MATCH to that same design).
-    candidates = [board for board in cloud_designs.values() if (board.get("golden") or {}).get("board_key")]
-    result = identify(
-        image_boundary(analysis),
-        analysis.board_px[0] / analysis.provisional_size()[0],
-        [design_profile(board) for board in candidates],
-        ID_SETTINGS,
-        # A size taken from the selected design was not measured: only
-        # the board's proportions are compared, as for an unselected photo.
-        boundary_size_known=analysis.measured and supplied_size != (None, None),
-        allow_turns=True,
-    )
-    result_dict = result.to_dict()
+    if photo_rejection is not None:
+        # Nothing to identify: the photo check rejected the photo.
+        result = None
+        result_dict = {
+            "result": "UNKNOWN",
+            "board_id": None,
+            "confidence": 0.0,
+            "method": "photo check",
+            "reasons": [photo_rejection],
+            "candidates": [],
+        }
+    else:
+        # New: identification always runs. A selected PCB type is used only
+        # when identification confirms it (a MATCH to that same design).
+        candidates = [board for board in cloud_designs.values() if (board.get("golden") or {}).get("board_key")]
+        result = identify(
+            image_boundary(analysis),
+            analysis.board_px[0] / analysis.provisional_size()[0],
+            [design_profile(board) for board in candidates],
+            ID_SETTINGS,
+            # A size taken from the selected design was not measured: only
+            # the board's proportions are compared, as for an unselected photo.
+            boundary_size_known=analysis.measured and supplied_size != (None, None),
+            allow_turns=True,
+        )
+        result_dict = result.to_dict()
 
     # Why stage 1 FAILs the board (None: it goes on to the comparison).
     identity_failure = None
-    if board_id is not None:
+    if photo_rejection is not None:
+        identity_failure = f"Photo rejected at stage 1: {photo_rejection}"
+    elif board_id is not None:
         if size_mismatch:
             identity_failure = (f"Selected PCB type {board_id} does not match the board: "
                                 f"its proportions differ from {board_id}'s registered size")
@@ -3987,9 +4044,18 @@ async def _inspect_from_photo(
     # New: an unidentified board, or one that is not the selected type, is
     # inspected as FAIL with the reason (no comparison, no AI).
     if identity_failure is not None:
+        selected = cloud_designs[board_id] if board_id is not None else None
+        if photo_rejection is not None:
+            height_px, width_px = rejected_image.shape[:2]
+            scale = PROVISIONAL_LONG_SIDE_MM / max(width_px, height_px)
+            return fail_unconfirmed_photo(
+                background_tasks, identification, rejected_image,
+                (width_px * scale, height_px * scale), None, [],
+                result_dict, selected, identity_failure, progress_token, batch_id, batch_item,
+            )
         return fail_unconfirmed_photo(
-            background_tasks, identification, analysis, result_dict,
-            cloud_designs[board_id] if board_id is not None else None,
+            background_tasks, identification, analysis.board_image, analysis.provisional_size(),
+            analysis.to_dict(), analysis.warnings, result_dict, selected,
             identity_failure, progress_token, batch_id, batch_item,
         )
 

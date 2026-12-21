@@ -34,7 +34,7 @@ def identification(result, board_id=None):
     return Identification(result, board_id, 0.9, [f"{result} reason"], candidates)
 
 
-def post_photo(identified, data=None, upload=None):
+def post_photo(identified, data=None, upload=None, content=b"image"):
     """POST /inspections/from-photo with the image work mocked; returns
     (response, mocks). run_inspection is mocked: the request is checked
     up to the start of the inspection."""
@@ -61,7 +61,7 @@ def post_photo(identified, data=None, upload=None):
         enter(patch.object(main, "board_preview", return_value="preview"))
         response = TestClient(main.app).post(
             "/inspections/from-photo", data=data or {},
-            files={"file": ("board.png", b"image", "image/png")},
+            files={"file": ("board.png", content, "image/png")},
         )
         body = response.json()
         mocks.inspection = main.inspections.get(body.get("inspection_id")) if response.status_code == 200 else None
@@ -184,3 +184,38 @@ def test_stage1_fail_skips_comparison_and_ai_and_ends_as_fail(tmp_path):
     assert main.tray_for(record["decision"]) == "FAIL"
     assert "comparing" not in phases
     assert phases[-1] == "done"
+
+
+def rejection(code, message):
+    error = HTTPException(status_code=422, detail=message)
+    error.__cause__ = GoldenImageError(code, message)
+    return error
+
+
+PHOTO = cv2.imencode(".png", np.full((2000, 3000, 3), 200, np.uint8))[1].tobytes()
+GLARE = "A large highlight obscures the PCB. Diffuse the lighting and retake the photo."
+
+
+def test_photo_check_rejection_becomes_a_fail_inspection():
+    response, mocks = post_photo(identification("MATCH", "PCB-A"),
+                                 upload={"side_effect": rejection("glare", GLARE)}, content=PHOTO)
+    assert_stage1_fail(response, mocks, main.UNIDENTIFIED_BOARD_ID, "Photo rejected at stage 1")
+    assert GLARE in mocks.inspection["_identity_failure"]
+    mocks.identify.assert_not_called()
+    # The whole photo, scaled down, is the inspection's image.
+    assert mocks.inspection["regions"][1]["width_px"] == main.REJECTED_PHOTO_MAX_PX
+
+
+def test_photo_check_rejection_with_selected_type_fails_under_that_type():
+    response, mocks = post_photo(identification("MATCH", "PCB-A"), data={"board_id": "PCB-A"},
+                                 upload={"side_effect": rejection("board_not_found", "No PCB")},
+                                 content=PHOTO)
+    assert_stage1_fail(response, mocks, "PCB-A", "No PCB")
+
+
+def test_invalid_typed_size_is_still_rejected():
+    response, mocks = post_photo(identification("MATCH", "PCB-A"),
+                                 upload={"side_effect": rejection("invalid_value", "width_mm must be greater than 0")},
+                                 content=PHOTO)
+    assert response.status_code == 422
+    mocks.run.assert_not_called()
