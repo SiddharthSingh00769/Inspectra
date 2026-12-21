@@ -208,6 +208,28 @@ def get_record(table_name: str, key: dict, *, consistent_read: bool = False):
         raise _failure("read from", table_name, error) from error
 
 
+def delete_registration(board_id: str, name: str, created_at: str, version: int | None) -> None:
+    """Only delete the exact registration checked by the dashboard."""
+    condition = "created_at = :created AND board_name = :name"
+    values = {":created": created_at, ":name": name}
+    if version is None:
+        condition += " AND attribute_not_exists(record_version)"
+    else:
+        condition += " AND record_version = :version"
+        values[":version"] = version
+    try:
+        table(BOARDS_TABLE).delete_item(
+            Key={"board_id": board_id}, ConditionExpression=condition,
+            ExpressionAttributeValues=values,
+        )
+    except ClientError as error:
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+            raise AlreadyExists(board_id) from error
+        raise _failure("delete from", BOARDS_TABLE, error) from error
+    except BotoCoreError as error:
+        raise _failure("delete from", BOARDS_TABLE, error) from error
+
+
 def delete_record(table_name: str, key: dict) -> None:
     """Deletes one item by key: only used to undo a record this backend
     created in the same, failed, request."""

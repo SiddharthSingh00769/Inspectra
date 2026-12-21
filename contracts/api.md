@@ -475,6 +475,25 @@ Also available:
 - `GET /boards/{board_id}`: one board, same fields. `404` if unknown.
 - `GET /boards/{board_id}/scan-plan`: the board's scan plan only. A camera client can use this to determine capture positions.
 
+**Permanent removal from the dashboard**
+
+`DELETE /boards/{board_id}` accepts JSON with the exact `board_name`, `created_at`
+and `record_version` from the board list (null for unversioned designs).
+The prototype accepts same-origin dashboard requests over HTTP or HTTPS
+and direct local development requests from port 3000. It has no user
+authentication. Anyone with API access can reproduce the deletion request.
+See [prototype limitations](../docs/PCB-DELETION.md).
+Use a single backend with other machines sharing the same tables idle.
+Operation guards are process-local. This affects the configured AWS resources.
+
+The backend checks storage, unfinished inspections and registration identity,
+then conditionally removes the board and cleans its golden, reference and
+offloaded record files. Past inspections and their images remain. A 409
+means the registration changed or work is pending. A successful response
+includes `board_id` and `files_failed`. A nonzero count means the registration
+is gone but cleanup needs attention. Check the server logs for failed paths.
+S3 deletion uses current keys and does not purge previous bucket versions.
+
 ---
 
 ## 3.3 Upload Golden-Reference Image
@@ -729,6 +748,7 @@ The ONNX Runtime CPU model defaults to `models/best.onnx`; `INSPECTRA_ONNX_MODEL
 - A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `review_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
 - `review_reasons`: explanations for checks requiring attention, including alignment issues and visual differences not classified by AI; these can also accompany a `FAIL` decision.
 - `annotated_images`: for whole-board inspections, the final annotated image key; for older region inspections, the annotated region keys. `annotated_image_urls` are the matching URLs.
+- `comparison_preview` is optional for whole-board results. If `aligned` is true, `ai_boxes` gives aligned pixel boxes in the same order as `defects`. When available, `heatmap_png` is a base64 grayscale PNG up to 192 pixels on its longest side. Each pixel represents the maximum threshold-masked OpenCV difference in a `step` × `step` block of the aligned image, clipped at the right and bottom edges. This preview precedes candidate filtering and does not change the decision.
 - `annotated_preview_url`: for an active whole-board inspection, a temporary backend-local annotated image URL as soon as annotation is complete. It can be displayed while `stitched_image` is still being uploaded; it is not persisted in DynamoDB and may be unavailable after a restart or on a different backend instance. The final S3 image remains in `stitched_image`.
 - The backend retains final annotated S3 images locally for 24 hours after its last local serve. A periodic cleanup removes an idle copy only when DynamoDB reports a successful upload and S3 still has an object of the same size. Subsequent requests download it from S3 again. For new whole-board inspections, the temporary input is removed after the final image and its DynamoDB record are confirmed saved; failed or pending uploads keep the input for recovery. Older inspection files are not removed by this policy.
 

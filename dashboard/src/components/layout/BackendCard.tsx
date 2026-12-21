@@ -21,7 +21,7 @@ export function BackendCard() {
           <p className="text-xs font-medium">
             {USE_MOCKS ? "Mock data" : "Backend API"}
           </p>
-          <p className="truncate font-mono text-[10px] text-muted-foreground">
+          <p className="truncate font-mono text-xs text-muted-foreground">
             {USE_MOCKS ? "contracts/mocks" : host}
           </p>
         </div>

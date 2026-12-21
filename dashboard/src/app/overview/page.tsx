@@ -324,7 +324,6 @@ function MachineCard() {
 
   return (
     <Card className="relative">
-      <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-60" />
       <CardHeader className="relative flex flex-row items-center justify-between">
         <CardTitle className="text-base">Inspection activity</CardTitle>
         {data && (

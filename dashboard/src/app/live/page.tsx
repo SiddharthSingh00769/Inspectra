@@ -7,6 +7,7 @@ import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, Ima
 import { cn } from "cn";
 
 import { useBoards, useInspection, useLiveStatus } from "@/hooks/use-inspection";
+import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { MachineStatus } from "@/components/dashboard/MachineStatus";
@@ -98,7 +99,7 @@ function ProgressRing({ value, total }: { value: number; total: number }) {
         <span className="text-2xl font-semibold">
           <CountUp value={Math.round(share * 100)} suffix="%" />
         </span>
-        <span className="text-[10px] text-muted-foreground tabular-nums">
+        <span className="text-xs text-muted-foreground tabular-nums">
           {value}/{total} stages
         </span>
       </div>
@@ -205,6 +206,13 @@ export default function LivePage() {
           {!live && isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
           {!live && isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
           {live && sharedQuery.isError && <p role="status" className="text-sm text-decision-review">Live connection interrupted. Showing the last reported stage while reconnecting.</p>}
+          {view.decision && view.status === "done" && !uploading && !waiting && (
+            <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-card px-5 py-4">
+              <div><p className="text-sm text-muted-foreground">Latest decision · {view.inspection_id}</p>
+                <p className="text-xl font-semibold break-all">{boardName ?? currentBoardId}</p></div>
+              <DecisionBadge size="lg" decision={view.decision} />
+            </div>
+          )}
           <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
             <Metric label="Photos inspected" icon={Images}>
               <p className="text-lg font-semibold tabular-nums" aria-live="polite">{batch.data ? `${batch.data.completed} / ${batch.data.total} completed` : "Unavailable"}</p>
@@ -265,7 +273,6 @@ export default function LivePage() {
           </div>
 
           <Card className="relative">
-            <div aria-hidden="true" className="bg-dots pointer-events-none absolute inset-0 opacity-50" />
             <CardHeader className="relative flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0">
                 <CardTitle className="text-base">Inspection pipeline</CardTitle>
@@ -421,7 +428,7 @@ function LivePipeline({ steps, identity, finished, children }: { steps: Pipeline
             </span>
             <div className="min-w-0">
                 <p className={cn("text-sm font-semibold", active && "text-primary")}>{index + 1}. {step.name}</p>
-                <span className={cn("text-[11px] font-semibold", complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
+                <span className={cn("text-xs font-semibold", complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
                   {complete ? "Completed" : active ? "In progress now" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
                 </span>
             </div>

@@ -47,7 +47,7 @@ export function Header() {
   const isDetail = page && pathname !== page.href && pathname !== "/results";
 
   return (
-    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-1 border-b border-foreground/6 bg-background/70 px-2 backdrop-blur-xl sm:gap-3 sm:px-4 md:px-8">
+    <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-1 border-b border-foreground/6 bg-background/70 px-2 backdrop-blur-xl sm:gap-3 sm:px-4 lg:px-8">
       <div className="flex min-w-0 items-center gap-1 sm:gap-2">
         {/* Mobile navigation */}
         <Sheet open={menuOpen} onOpenChange={setMenuOpen}>
@@ -56,7 +56,7 @@ export function Header() {
               <Button
                 variant="ghost"
                 size="icon-lg"
-                className="md:hidden"
+                className="lg:hidden"
                 aria-label="Open menu"
               />
             }
@@ -75,11 +75,11 @@ export function Header() {
           </SheetContent>
         </Sheet>
 
-        <div className="md:hidden">
+        <div className="lg:hidden">
           <Brand compact />
         </div>
 
-        <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1.5 text-sm md:flex">
+        <nav aria-label="Breadcrumb" className="hidden min-w-0 items-center gap-1.5 text-sm lg:flex">
           <span className="text-muted-foreground">Control Center</span>
           {page && (
             <>

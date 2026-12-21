@@ -86,7 +86,7 @@ export function PageHeader({
           </div>
         )}
         <div className="min-w-0">
-          <h1 className="text-xl font-semibold sm:text-2xl">{title}</h1>
+          <h1 className="text-2xl font-semibold sm:text-3xl">{title}</h1>
           <p className="mt-1 text-sm text-muted-foreground">{description}</p>
         </div>
       </div>

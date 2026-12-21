@@ -44,6 +44,7 @@ export interface ScanPlan {
 
 /** One board from GET /boards (see contracts/api.md). */
 export interface Board {
+  record_version?: number | null;
   /** Assigned by the backend (PCB-0001, ...); never typed by a user. */
   board_id: string;
   board_name: string;

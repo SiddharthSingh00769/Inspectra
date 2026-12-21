@@ -1,5 +1,6 @@
 """Whole-photo inspections compare one complete image against the golden board."""
 
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -10,6 +11,27 @@ from fastapi.testclient import TestClient
 from backend import main
 from backend.services.persistence import plan_from_dict
 from inspection.golden_reference import _locate_by_edges, analyse_golden
+
+
+def test_preview_preserves_masked_peaks_and_partial_edge_blocks():
+    diff = np.zeros((5, 193), np.uint8)
+    diff[0, :3] = [51, 99, 255]
+    diff[-1, -1] = 212
+    mask = np.full_like(diff, 255)
+    mask[0, 2] = 0
+    preview = main.comparison_preview(
+        {"aligned": True, "difference_image": diff, "threshold_image": mask},
+        [{"bbox_mm": [1, 0, 2, 0.2]}], 20,
+    )
+    assert preview["ai_boxes"] == [[20, 0, 40, 4]]
+    assert preview["step"] == 2
+    png = np.frombuffer(base64.b64decode(preview["heatmap_png"]), np.uint8)
+    restored = cv2.imdecode(png, cv2.IMREAD_GRAYSCALE)
+    assert restored.shape == (3, 97)
+    assert restored[0, 0] == 99 and restored[-1, -1] == 212
+    assert np.count_nonzero(restored) == 2
+    assert diff[0, 2] == 255
+    assert main.comparison_preview({"aligned": False}, [], 20) == {"aligned": False}
 
 
 def test_dark_board_with_interrupted_outline_on_textured_background():

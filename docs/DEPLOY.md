@@ -714,3 +714,4 @@ aws iam attach-role-policy --role-name "$INSTANCE_ROLE" \
   --policy-arn arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
 ```
 
+**Prototype warning** — [PCB deletion](PCB-DELETION.md) is available without authentication after deployment. Anyone with API access can delete registrations.
