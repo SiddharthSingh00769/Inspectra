@@ -1,6 +1,7 @@
 import { CircleCheck, CircleX, TriangleAlert } from "lucide-react";
 import { cn } from "cn";
 import type { Decision, InspectionStatus } from "@/types/inspection";
+import { visibleDecision } from "@/lib/decisions";
 
 const styles: Record<Decision, { pill: string }> = {
   PASS: {
@@ -34,6 +35,7 @@ export function DecisionBadge({
   status?: InspectionStatus;
   size?: "default" | "lg";
 }) {
+  if (decision && !visibleDecision(decision)) return null;
   const large = size === "lg" && decision && "h-14 px-4 text-2xl sm:h-16 sm:px-5 sm:text-3xl";
 
   if (decision) {

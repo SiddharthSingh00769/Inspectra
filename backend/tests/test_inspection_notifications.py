@@ -1,6 +1,7 @@
 """Completion events refresh dashboards without changing inspection results."""
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -75,9 +76,10 @@ def test_event_stream_sends_completion_and_unsubscribes():
             return False
 
         with patch.object(main, "notifications", bus):
-            response = await main.inspection_events(SimpleNamespace(is_disconnected=connected))
+            response = await main.inspection_events(SimpleNamespace(headers={}, is_disconnected=connected))
             stream = response.body_iterator
             assert await anext(stream) == ": connected\n\n"
+            assert "event: photo-reset" in await anext(stream)
             bus.publish()
             assert await asyncio.wait_for(anext(stream), 1) == "event: inspection-completed\ndata: changed\n\n"
             bus.publish("photo-batch-updated")
@@ -86,6 +88,48 @@ def test_event_stream_sends_completion_and_unsubscribes():
             assert await asyncio.wait_for(anext(stream), 1) == "event: photo-progress-updated\ndata: changed\n\n"
             await stream.aclose()
             assert not bus._subscribers
+
+    asyncio.run(exercise())
+
+
+def test_photo_stream_keeps_bursts_in_order_and_replays_from_last_event_id():
+    async def connected():
+        return False
+
+    async def open_stream(headers):
+        response = await main.inspection_events(SimpleNamespace(headers=headers, is_disconnected=connected))
+        stream = response.body_iterator
+        assert await anext(stream) == ": connected\n\n"
+        return stream
+
+    async def exercise():
+        with patch.object(main, "notifications", InspectionNotifications()), \
+             patch.dict(main._live_photo, {}, clear=True):
+            stream = await open_stream({})
+            initial = json.loads((await anext(stream)).split("data: ")[1])
+            assert initial["reset"] and not initial["photos"]
+            main.begin_live_photo("cam", None)
+            main.update_live_photo("cam", "preparing_image")
+            main.begin_live_photo("local", "PCB-2")
+            main.update_live_photo("cam", "saving_result", decision="PASS", inspection_id="INS-1")
+            main.update_live_photo("cam", "uploading")
+            main.update_live_photo("cam", "done")
+            assert main.get_live_photo()["token"] == "local"
+            assert "event: photo-progress-updated" in await asyncio.wait_for(anext(stream), 1)
+            first = await asyncio.wait_for(anext(stream), 1)
+            assert "event: photo-stage" in first
+            cursor = first.splitlines()[0].removeprefix("id: ")
+            await stream.aclose()
+            stream = await open_stream({"last-event-id": cursor})
+            frames = [await asyncio.wait_for(anext(stream), 1) for _ in range(5)]
+            photos = [json.loads(frame.split("data: ")[1]) for frame in frames]
+            assert photos == main.photo_changes(cursor)["photos"]
+            assert [item["phase"] for item in photos] == [
+                "preparing_image", "identifying", "saving_result", "uploading", "done"]
+            assert all(item["decision"] == "PASS" and item["inspection_id"] == "INS-1"
+                       for item in photos[2:])
+            assert main.photo_changes("old-server:10")["photos"] == [main.get_live_photo()]
+            await stream.aclose()
 
     asyncio.run(exercise())
 

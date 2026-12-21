@@ -3,6 +3,7 @@
 import threading
 from unittest.mock import patch
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend import main
@@ -98,6 +99,24 @@ def test_photo_request_passes_batch_metadata_to_preparation():
     assert observed == [("batch-1", 2)]
 
 
+def test_esp32_cannot_acknowledge_an_unconfirmed_selection():
+    async def prepare(*_args):
+        return {"inspection_id": "INS-12345678", "board_id": "PCB-1", "resolved_board_id": None,
+                "result": {"result": "MATCH", "board_id": "PCB-2"}}
+
+    boundary = "----InspectraESP32Boundary"
+    body = (f'--{boundary}\r\nContent-Disposition: form-data; name="board_id"\r\n\r\nPCB-1\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="pcb.jpg"\r\n'
+            f'Content-Type: image/jpeg\r\n\r\nimage\r\n--{boundary}--\r\n')
+    with patch.object(main, "_inspect_from_photo", prepare):
+        response = TestClient(main.app).post(
+            "/inspections/from-photo", content=body.encode(),
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        )
+    assert response.status_code == 200
+    assert response.json()["result"] == {"result": "MATCH", "board_id": "PCB-2"}
+
+
 def test_shared_progress_uses_latest_photo_and_retains_failure_stage():
     with patch.dict(main._live_photo, {}, clear=True), patch.object(main, "notify_live_photo"):
         client = TestClient(main.app)
@@ -123,7 +142,8 @@ def test_live_notification_failure_does_not_interrupt_inspection():
         assert main.get_live_photo()["phase"] == "comparing"
 
 
-def test_progress_follows_comparison_annotation_and_actual_upload(tmp_path):
+@pytest.mark.parametrize("outcome", ["done", "upload_failed"])
+def test_progress_follows_comparison_annotation_and_actual_upload(tmp_path, outcome):
     comparing = threading.Event()
     finish_compare = threading.Event()
     uploading = threading.Event()
@@ -142,9 +162,11 @@ def test_progress_follows_comparison_annotation_and_actual_upload(tmp_path):
         assert finish_compare.wait(5)
         return {"defects": [], "regions": [], "alignment_failures": []}
 
-    def upload(*_args):
+    def upload(*_args, **_kwargs):
         uploading.set()
         assert finish_upload.wait(5)
+        if outcome == "upload_failed":
+            raise RuntimeError("S3 offline")
 
     def notified():
         phases.append(main.get_live_photo()["phase"])
@@ -161,7 +183,8 @@ def test_progress_follows_comparison_annotation_and_actual_upload(tmp_path):
          patch.object(main, "save_record", return_value=True), \
          patch.object(main, "cleanup_uploaded_inspection_input"), \
          patch.object(main.notifications, "publish"), \
-         patch.object(main.iot_mqtt.link, "publish_result"):
+         patch.object(main.iot_mqtt.link, "publish_result",
+                      side_effect=lambda _: phases.append("mqtt")) as mqtt:
         main.begin_live_photo("token", "PCB-live")
         main.update_live_photo("token", "starting_inspection", inspection_id="INS-live")
         worker = threading.Thread(target=main.process_inspection, args=("INS-live",))
@@ -172,15 +195,18 @@ def test_progress_follows_comparison_annotation_and_actual_upload(tmp_path):
             finish_compare.set()
             assert uploading.wait(5)
             assert main.get_live_photo()["phase"] == "uploading"
+            assert main.get_live_photo()["decision"] == "PASS"
+            mqtt.assert_not_called()
             assert "_live_token" not in persistence.to_item("inspection", record)
         finally:
             finish_compare.set()
             finish_upload.set()
             worker.join(5)
         assert not worker.is_alive()
-        assert main.get_live_photo()["phase"] == "done"
+        assert main.get_live_photo()["phase"] == outcome
         assert main.get_live_photo()["decision"] == "PASS"
-        assert phases == ["identifying", "starting_inspection", "comparing", "deciding", "annotating", "saving_result", "uploading", "done"]
+        mqtt.assert_called_once_with(record)
+        assert phases == ["identifying", "starting_inspection", "comparing", "deciding", "annotating", "saving_result", "uploading", outcome, "mqtt"]
 
 
 def test_upload_retry_updates_failed_live_status(tmp_path):

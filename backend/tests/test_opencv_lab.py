@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from backend import opencv_lab as lab
 from backend.lab_tiles import TileComparison, scale_settings
 from inspection.defect_detection import detect_defects
-from inspection.golden_reference import GoldenImageError, analyse_golden
+from inspection.golden_reference import analyse_golden
 from backend.whole_board_cv import review_message
 from inspection.local_comparison import _ssim_loss
 
@@ -40,16 +40,15 @@ def test_comparison_and_visible_change():
     assert "Matched detail" in [s["name"] for s in changed["stages"]]
 
 
-def test_low_detail_warns_for_photos_but_low_level_default_stays_strict():
+def test_low_detail_is_accepted_for_photos_and_direct_analysis():
     image = board()
     options = lab.Options(width=36, height=24)
     trial = lab.compare(image, image, options)
-    assert sum("below the recommended" in w for w in trial["warnings"]) == 2
+    assert not any("px/mm" in w for w in trial["warnings"])
     assert 16 < float(trial["metrics"]["Scale"].split()[0]) < 17
     assert trial["status"] == "No differences found", trial["message"]
-    with pytest.raises(GoldenImageError) as exc:
-        analyse_golden(lab.decode(image, 0), lab.camera, 36, 24)
-    assert exc.value.code == "low_resolution"
+    analysis = analyse_golden(lab.decode(image, 0), lab.camera, 36, 24)
+    assert 16 < analysis.px_per_mm < 17
 
 
 @pytest.mark.parametrize("resolution", [0, 640, 800, 1024, 1600, 2048])
@@ -128,11 +127,11 @@ def test_adaptive_colour_limit_excludes_defects_and_caps_noise():
     assert lab.colour_limit(region, frames, 6) == 6
 
 
-def test_oversized_design_warns_and_detects_change():
+def test_oversized_design_still_detects_change():
     image = board()
     options = lab.Options(width=150, height=100)
     trial = lab.compare(image, board(True), options)
-    assert any("below the recommended" in w for w in trial["warnings"])
+    assert not any("px/mm" in w for w in trial["warnings"])
     assert trial["metrics"]["Scale"].startswith("4.0")
     assert trial["metrics"]["Candidates"] > 0
     adjusted = scale_settings(lab.settings, .1)

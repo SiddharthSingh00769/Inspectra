@@ -1,9 +1,11 @@
+import { visibleDecision } from "@/lib/decisions";
 import type { LivePhotoProgress } from "@/lib/api";
 
 export interface PipelineStep {
   name: string;
   detail: string;
   state: "pending" | "active" | "done" | "error";
+  skipped?: boolean;
 }
 
 /** Keep fast completed stages visible briefly without hiding the real stage. */
@@ -20,8 +22,10 @@ export function pipelineDisplay(steps: PipelineStep[], cursor: number) {
 
 /** Derive the visible stages from backend activity, without inventing work. */
 export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
+  const decision = visibleDecision(photo.decision);
+  const unconfirmed = photo.failure_stage === "identification";
   const positions: Record<string, number> = {
-    identifying: 0, preparing_image: 1, starting_inspection: 2, comparing: 2,
+    identifying: 0, preparing_image: 1, starting_inspection: unconfirmed ? 3 : 2, comparing: 2,
     deciding: 3, annotating: 3, saving_result: 3, uploading: 4, upload_failed: 4, done: 6,
   };
   const failure = photo.phase === "error" || photo.phase === "not_identified" || photo.phase === "upload_failed";
@@ -29,14 +33,16 @@ export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
     : photo.phase === "error" ? (positions[photo.error_phase ?? ""] ?? 0)
     : (positions[photo.phase] ?? 0);
   const details = [
-    photo.identification_method === "selected"
-      ? "PCB type selected; automatic identification skipped"
+    unconfirmed ? "PCB type could not be confirmed" : photo.identification_method === "selected"
+      ? "Verify the selected PCB type against the photo"
       : position > 0 ? "PCB type identified automatically" : "Finding and identifying the PCB type",
-    "Straighten the complete board image",
-    photo.phase === "starting_inspection" ? "Starting comparison with the golden reference" : "Compare the board with the golden reference",
-    photo.phase === "annotating" ? "Preparing the annotated result image" : photo.phase === "saving_result" ? "Saving the inspection result" : photo.decision ? `Decision: ${photo.decision}` : "Prepare the inspection decision",
+    unconfirmed ? "No reference image selected for comparison" : "Straighten the complete board image",
+    unconfirmed ? "CV comparison and AI detection skipped" :
+      photo.phase === "starting_inspection" ? "Starting comparison with the golden reference" : "Compare the board with the golden reference",
+    photo.decision === "FAIL" && photo.failure_reason ? photo.failure_reason :
+      decision ? `Decision: ${decision}` : photo.decision ? "Inspection processed" : "Prepare the inspection decision",
     photo.phase === "done" ? "Annotated image saved to cloud" : "Upload the annotated image to the cloud",
-    photo.phase === "done" ? `Inspection finished: ${photo.decision ?? "decision unavailable"}` : "Waiting for the annotated image upload",
+    photo.phase === "done" ? (decision ? `Inspection finished: ${decision}` : "Inspection finished") : "Waiting for the annotated image upload",
   ];
   const names = ["Photo & identification", "Prepare board image", "Compare images", "Inspection result", "Upload annotated image", "Inspection complete"];
   if (failure) {
@@ -46,6 +52,7 @@ export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
   }
   return names.map((name, index) => ({
     name, detail: details[index],
+    skipped: unconfirmed && (index === 1 || index === 2),
     state: index < position ? "done" : index === position ? (failure ? "error" : "active") : "pending",
   }));
 }

@@ -1,5 +1,6 @@
 """Exercise photo geometry and comparison without cloud writes."""
 
+import json
 import cv2
 import numpy as np
 import pytest
@@ -7,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from backend import main
 from inspection import calibration
-from inspection.board_identifier import DesignProfile, identify
+from inspection.board_identifier import DesignProfile, Identification, identify
 from inspection.calibration import CameraCalibration, save_calibration
 from inspection.defect_detection import detect_defects, group_regions
 from inspection.golden_reference import GoldenImageError, analyse_golden
@@ -38,7 +39,7 @@ def local_photo_client(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "TAKEN_BOARD_IDS", set())
     monkeypatch.setattr(main, "current_designs", lambda: dict(main.boards))
     monkeypatch.setattr(main, "golden_file", lambda board: main.local_path(board["golden"]["board_key"]))
-    for name in ("create_record", "save_record", "upload_file", "upload_stitched_image", "remove_board_files"):
+    for name in ("create_record", "save_record", "upload_file", "cleanup_uploaded_inspection_input", "remove_board_files"):
         monkeypatch.setattr(main, name, lambda *args, **kwargs: True)
     monkeypatch.setattr(main.persistence, "create", lambda *args: None)
     monkeypatch.setattr(main.persistence, "delete", lambda *args: None)
@@ -46,6 +47,89 @@ def local_photo_client(tmp_path, monkeypatch):
     monkeypatch.setattr(main.iot_mqtt.link, "publish_result", lambda inspection: None)
     monkeypatch.setattr(main, "ai_inspect", lambda *_: pytest.fail("Unexpected AI call"))
     return TestClient(main.app)
+
+
+@pytest.mark.parametrize("source", ["python", "dashboard", "esp32"])
+@pytest.mark.parametrize("selected, outcome, soft", [
+    (True, "PASS", False), (False, "PASS", False),
+    (True, "PASS", True), (False, "PASS", True),
+    (True, "mismatch", False), (False, "unknown", False),
+])
+def test_photo_clients_share_one_pipeline(board, local_photo_client, monkeypatch, source, selected, outcome, soft):
+    client = local_photo_client
+    if soft:
+        board = cv2.GaussianBlur(board, (0, 0), 8)
+    width, height = (72, 48) if soft else (18, 12)
+    raw = cv2.imencode(".jpg", frame(board))[1].tobytes()
+    files = {"file": ("pcb.jpg", raw, "image/jpeg")}
+    registered = client.post("/boards/golden", files=files,
+                             data={"board_name": "Test", "width_mm": width, "height_mm": height})
+    assert registered.status_code == 201, registered.text[:300]
+    board_id = registered.json()["board_id"]
+    if outcome != "PASS":
+        identification = (Identification("MATCH", "PCB-9999", 0.99, [], []) if selected else
+                          Identification("UNKNOWN", None, 0.05, [], []))
+        monkeypatch.setattr(main, "identify", lambda *args, **kwargs: identification)
+        monkeypatch.setattr(main, "cv_inspect", lambda *_: pytest.fail("Unexpected comparison"))
+    monkeypatch.setattr(main.iot_mqtt.link, "enabled", True)
+    sent = []
+    monkeypatch.setattr(main.iot_mqtt.link, "publish_result", lambda record: sent.append(
+        main.iot_mqtt.link.result_message(record)))
+    cursor = main.photo_changes()["cursor"]
+    if source == "esp32":
+        boundary = "----InspectraESP32Boundary"
+        head = ""
+        if selected:
+            head += f'--{boundary}\r\nContent-Disposition: form-data; name="board_id"\r\n\r\n{board_id}\r\n'
+        head += (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="pcb.jpg"\r\n'
+                 'Content-Type: image/jpeg\r\n\r\n')
+        response = client.post("/inspections/from-photo",
+                               headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                               content=head.encode() + raw + f"\r\n--{boundary}--\r\n".encode())
+    else:
+        data = {"progress_token": "browser"} if source == "dashboard" else {}
+        if selected:
+            data["board_id"] = board_id
+        response = client.post("/inspections/from-photo", data=data, files=files)
+    assert response.status_code == 200, response.text[:300]
+    body = response.json()
+    expected = "UNKNOWN" if outcome == "unknown" else "MATCH"
+    if source == "esp32" and selected:
+        assert body["board_id"] == board_id and body["result"]["result"] == "SKIPPED"
+        assert body["result"]["verification"] == ("MATCH" if outcome == "PASS" else "FAILED")
+    else:
+        assert body["result"]["result"] == expected
+    assert main.identifications[body["identification_id"]]["result"]["result"] == expected
+    assert len(sent) == 1
+    message = sent[0]
+    assert message["inspection_id"] == body["inspection_id"]
+    assert message["decision"] == message["tray"] == ("PASS" if outcome == "PASS" else "FAIL")
+    assert len(json.dumps(message).encode()) < 1536
+    photos = client.get("/photo-progress/live/events", params={"after": cursor}).json()["photos"]
+    assert len({item["token"] for item in photos}) == 1
+    assert photos[0]["token"] and (photos[0]["token"] == "browser") == (source == "dashboard")
+    assert all(item["decision"] == message["decision"] for item in photos[-4:])
+    if outcome == "PASS":
+        assert "failure_reason" not in message and "failure_reason" not in photos[-1]
+        assert [item["phase"] for item in photos] == [
+            "identifying", "preparing_image", "starting_inspection", "comparing", "deciding",
+            "annotating", "saving_result", "uploading", "done"]
+        return
+
+    assert [item["phase"] for item in photos] == [
+        "identifying", "starting_inspection", "deciding", "annotating", "saving_result", "uploading", "done"]
+    reason = body["failure_reason"]
+    assert ("PCB-9999" in reason and board_id in reason) if selected else "golden reference" in reason
+    record = main.inspections[body["inspection_id"]]
+    item = main.persistence.to_item("inspection", record)
+    saved = main.persistence.from_item("inspection", item)
+    monkeypatch.setattr(main.persistence, "cloud_inspection", lambda _: saved)
+    monkeypatch.setattr(main.persistence, "cloud_inspections", lambda: {body["inspection_id"]: saved})
+    detail = client.get("/inspections/" + body["inspection_id"]).json()
+    row = client.get("/inspections").json()["inspections"][0]
+    for result in [detail, row, message, *photos[-4:]]:
+        assert result["decision"] == "FAIL"
+        assert result["failure_stage"] == "identification" and result["failure_reason"] == reason
 
 
 @pytest.mark.parametrize("automatic", [True, False])
@@ -123,13 +207,24 @@ def test_perspective_and_uneven_background(board):
     assert np.mean(cv2.absdiff(corrected, board)) < 8
 
 
-def test_bad_photos_are_rejected(board):
-    for image in (cv2.GaussianBlur(board, (0, 0), 12), np.full_like(board, 123)):
-        with pytest.raises(GoldenImageError):
-            analyse_golden(frame(image), main.CAMERA)
+def test_small_frames_are_located_by_geometry():
+    photo = np.full((24, 48, 3), 180, np.uint8)
+    with pytest.raises(GoldenImageError, match="No clear PCB outline"):
+        analyse_golden(photo, main.CAMERA)
+    photo[4:-4, 4:-4] = (25, 120, 35)
+    result = analyse_golden(photo, main.CAMERA, 80, 32)
+    assert result.board_px == (40, 16)
+    assert result.px_per_mm == pytest.approx(0.5)
+
+
+def test_soft_and_overexposed_photos_still_get_cropped(board):
+    soft = cv2.GaussianBlur(board, (0, 0), 12)
     board[150:350, 200:470] = 255
-    with pytest.raises(GoldenImageError, match="highlight"):
-        analyse_golden(frame(board), main.CAMERA)
+    for image in (soft, board):
+        photo = analyse_golden(frame(image), main.CAMERA, 72, 48)
+        assert photo.located_by == "detected"
+        assert photo.board_px == pytest.approx((720, 480), abs=2)
+        assert photo.px_per_mm == pytest.approx(10, abs=.1)
 
 
 def test_diffuse_light_and_local_defect(board):
@@ -320,12 +415,12 @@ def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_cli
     board_id = registered.json()["board_id"]
     golden = main.boards[board_id]["golden"]
     assert golden["source_jpeg"] and golden["background_hint"] is not None
-    assert any("below the recommended" in w for w in golden["analysis"]["warnings"])
+    assert not any("px/mm" in w for w in golden["analysis"]["warnings"])
 
     def inspect(image):
         response = client.post("/inspections/from-photo", data={"board_id": board_id}, files=upload(image))
         assert response.status_code == 200, response.text[:300]
-        assert any("below the recommended" in w for w in response.json()["warnings"])
+        assert not any("px/mm" in w for w in response.json()["warnings"])
         record = main.inspections[response.json()["inspection_id"]]
         assert record["regions"][1]["px_per_mm"] == pytest.approx(10, abs=.1)
         assert record["regions"][1]["source_jpeg"]

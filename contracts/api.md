@@ -26,7 +26,7 @@ The backend communicates with:
 
 - **Timestamps** are UTC ISO-8601 with a `Z` suffix and no fractional seconds: `2026-12-04T10:00:00Z`.
 - **Regions are per board.** The camera moves along X only. When a board is registered, the backend works out its *scan plan* from the board's size and the camera calibration in `config/machine.yaml` (see [1.2](#12-scan-plan)). `total_regions` therefore differs between boards; region numbers run from `1` to the board's `total_regions`.
-- **Image sizes are free.** Region and reference images may have any pixel size at or above the board's minimum (`processing.min_px_per_mm`). They are resampled to the canonical resolution (`processing.px_per_mm`) and aligned before comparison.
+- Whole-board photos for registration and inspection have no minimum sharpness or pixel density. The moving-camera scan limits still apply to individual scan regions and their references.
 - **Coordinates:** board millimetres have their origin at the board's top-left corner, X along the direction of camera travel.
 - **Storage keys** (`s3_key`, `reference_regions`, `annotated_images`) are S3 object keys in the bucket, laid out per board and per inspection:
   - `boards/{board_id}/golden/`: the straightened board (`golden_board.png`); older registrations may also have the original image (`golden.<ext>`);
@@ -379,7 +379,7 @@ Width is the board's horizontal side in the image. The board must lie on a plain
 1. **Dimensions:** `width_mm` and `height_mm` present, numeric, finite and greater than 0 (`422` otherwise).
 2. **Boundary** (`locate_board`): the board's outline against the background; when the outline is broken (dark parts on a dark background, connectors overhanging the edge), the board's solder-mask colour; for an image cropped to the board, the whole image, with a warning to check the preview. A board running off the image, or no clear board, is refused (`422`).
 3. **Proportions** (`resolve_scale`): `image_ratio = board_px width / height` and `pcb_ratio = width_mm / height_mm` must agree within 3%: `abs(image_ratio - pcb_ratio) / pcb_ratio <= 0.03`. Otherwise `422`: check the dimensions, or upload the correct image. The image is never stretched to fit.
-4. **Detail** (`check_resolution`): `px_per_mm_x = board_px width / width_mm` and `px_per_mm_y = board_px height / height_mm` must both be at least `camera.min_px_per_mm` (20), else `422`. Below the camera's own detail (`min(native_px_per_mm, canonical_px_per_mm)`, 22.2 px/mm) there is a warning: fine features are softer than in the camera's images, so some good boards may go to `REVIEW`. An enlarged image passes the check but adds no detail.
+4. **Photo preprocessing** locates, crops and straightens the PCB. Pixel density is used for scaling. Neither registration nor incoming inspection rejects photos based on sharpness, glare or pixel density. The size estimates in `max_inspectable_mm` and `full_detail_mm` are informational. Poor captures can still make identification or defect detection less reliable.
 5. **Whole-board plan:** the complete board is compared as one image; camera travel and moving-camera field-of-view limits do not apply.
 
 ### Analyse: `POST /boards/golden/analyze` (multipart) → `200`
@@ -437,7 +437,7 @@ curl -F board_name="Arduino UNO" -F width_mm=68.6 -F height_mm=53.3 -F descripti
      -F file=@uno.jpg http://127.0.0.1:8000/boards/golden
 ```
 
-**Errors:** `422` for missing or invalid dimensions, proportions more than 3% off, too little detail, or a board not found or running off the image; `400`/`413` for bad uploads as in 3.5.
+**Errors:** `422` for missing or invalid dimensions, proportions more than 3% off, or a board not found or running off the image; `400`/`413` for bad uploads as in 3.5.
 
 ---
 
@@ -771,8 +771,8 @@ created or another item completes. Dashboard clients refresh the in-memory
 batch count on this event, on reconnect, and every three seconds as a fallback,
 including while another dashboard page is open.
 
-The stream also sends `event: photo-progress-updated` when the latest accepted
-photo changes stage. `GET /photo-progress/live/current` returns its latest
+The stream retains `event: photo-progress-updated` for older dashboards.
+`GET /photo-progress/live/current` returns the newest accepted photo's
 in-memory stage, token, identification method, board/inspection IDs, decision,
 and any error. It returns `{ "phase": "idle" }` when no photo has been accepted
 since startup. Phases are `identifying`, `preparing_image`,
@@ -780,9 +780,26 @@ since startup. Phases are `identifying`, `preparing_image`,
 `done`, `not_identified`, `error`, and `upload_failed`. Only a successful S3
 upload produces `done`; a subsequent successful retry can clear an upload
 failure. The newest submitted photo owns this view, even if an older concurrent
-inspection finishes later. This is transient, single-process status; it is not
-a durable job queue or a history of every phase. Fast phases can complete
-between notifications or polls.
+inspection finishes later.
+
+For ordered updates, listen for `photo-stage` on the same stream. Each event
+contains the full snapshot, including its photo token and a monotonically
+increasing `sequence`. Its SSE ID is `<process-id>:<sequence>`. The backend
+generates a unique token if the caller omits `progress_token`. Concurrent
+photos can interleave. Group events by token and display boards in submission
+order. The decision first appears during `annotating`, before `uploading`.
+
+Reconnect with `Last-Event-ID` or poll `GET /photo-progress/live/events?after=<id>`
+to recover missed updates. The poll returns `{cursor, reset, photos}`. The
+backend retains 512 stage snapshots in one process. With no cursor, after a
+restart or outside this window, the stream sends `photo-reset` with the same
+response format, `reset: true` and the current photo if available. Discard
+older queued stages on reset. Use a single backend worker for this feed.
+
+The backend publishes the MQTT verdict once after the first annotated upload
+finishes, including when the upload fails. A storage failure remains visible
+as `upload_failed`. A later retry can update the dashboard without issuing a
+second sorting command.
 
 ## 3.8 Get Inspection History
 
@@ -996,19 +1013,34 @@ Sets `resolved_board_id` and `matched_board`, and the identification can then op
 
 **Endpoint:** `POST /inspections/from-photo` (multipart) → `200`
 
-Finds the board in one photo and identifies it among designs with a whole-board golden image. On a `MATCH`, or with the operator's `board_id`, the board is straightened and compared as one complete image against the registered golden board in the background. If OpenCV finds differences, the ONNX detector also inspects that complete image. The result has `comparison_mode: "whole_board"`; its single internal image is retained in the existing `regions` fields for compatibility. Older region inspections remain readable. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
+The backend identifies the board against registered golden images. If the PCB matches a registered design and any operator selection agrees, the backend compares the whole board with its golden reference. If OpenCV finds differences, the ONNX detector also inspects the complete image. The result uses `comparison_mode: "whole_board"` and retains the single image in `regions` for compatibility. Poll `GET /inspections/{inspection_id}` (3.7) for the result.
 
 | Field | Required | Notes |
 |---|---|---|
 | `file` | yes | JPG, PNG or WEBP, up to 15 MB; the whole board on a plain background |
 | `width_mm`, `height_mm` | no | The board's size: then checked in mm against the design's registration, otherwise only its proportions are. Never changes the registration |
-| `board_id` | no | A registered design selected by the operator; skips automatic identification |
+| `board_id` | no | A registered design to verify against the incoming PCB |
 | `progress_token` | no | Unique client-generated token (up to 256 characters) for observing preparation while this request is running |
 
-Response: the identification (as 3.12, with `source: "photo"`), `board_preview`, `photo` (the analysis), `inspection_id` (`null` when no design was chosen), `board_id` and `warnings`. New photo identifications do not retain the original upload or a separate straightened identification image, so their `photo_url` and `board_image_url` are null. The temporary inspection input is removed after the final annotated image is confirmed in S3.
+The response includes the identification (as in 3.12, with `source: "photo"`), `board_preview`, `photo`, `inspection_id`, `board_id` and `warnings`. The original photo and separate identification image are not retained. The temporary inspection input is removed after the final annotated image is confirmed in S3.
+
+If the selected type does not match or no golden reference matches confidently, the backend returns an inspection ID, `failure_stage: "identification"` and a human-readable `failure_reason`. The inspection skips CV comparison and AI detection and finishes with `decision: "FAIL"`. The identification result describes what the camera image matched. It can be `MATCH` for a different PCB even when the inspection fails.
+
+The live feed, inspection detail, history and MQTT verdict carry the failure stage and reason. Defects found during comparison use `failure_stage: "comparison"`. Other checks that require review keep their existing REVIEW decision.
+
+For the ESP32 firmware using the fixed multipart boundary
+`----InspectraESP32Boundary`, a confirmed manual selection receives the
+legacy acknowledgement `result.result = "SKIPPED"` and
+`result.verification = "MATCH"`. The saved identification remains `MATCH`.
+For a manually selected type mismatch that has a queued FAIL inspection,
+the HTTP acknowledgement uses `result.result = "SKIPPED"` with
+`result.verification = "FAILED"` and the original `result.identification_result`.
+This lets the firmware wait for the matching FAIL verdict. The saved identification
+and MQTT decision retain their true values. Invalid requests and rejected
+photo checks do not receive this manual selection acknowledgement.
 
 With a `progress_token`, poll `GET /photo-progress/{token}` for the current preparation phase: `identifying`, `preparing_image`, `starting_inspection`, `not_identified`, or `error`. `starting_inspection` includes `inspection_id`. A 404 means preparation has not started or the transient progress record has expired. Progress expires one hour after its last update and is removed on access or when another update is recorded. It is kept in backend memory and does not replace the cloud inspection record.
 
 For the shared Live Monitoring counter, `POST /photo-progress/batches` with `{"total": N}` creates a transient batch. The photo upload supplies its `batch_id` and zero-based `batch_item`; the backend counts that item once when the inspection finishes. `GET /photo-progress/batches/current` returns the most recently created batch and its `total` and `completed` counts. Failed or unidentified photos are not counted as completed; retrying the same item does not double-count. Batches are in backend memory, are cleared by a restart, and contain no image files.
 
-**Errors:** `404` unknown `board_id`; `409` the photo was identified as another design than `board_id`, or does not fit it; `422` board not found or cut off, or less than 20 px/mm at the design's size.
+The backend returns `404` for an unknown `board_id`, `409` for a missing registered golden image and `422` for invalid dimensions or an unreadable upload.

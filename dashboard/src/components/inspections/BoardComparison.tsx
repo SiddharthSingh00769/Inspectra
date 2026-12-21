@@ -71,7 +71,9 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
   const width = inspection.stitched_image?.width_px || inspection.regions[0]?.width_px;
   const height = inspection.stitched_image?.height_px || inspection.regions[0]?.height_px;
   if (failed.includes(imageUrl)) return <p role="alert">Inspection image unavailable.</p>;
-  if (!width || !height) return <img className="mx-auto max-h-[75vh]" src={resolveImageUrl(imageUrl)} alt="Inspected board"/>;
+  if (inspection.failure_stage === "identification" || !width || !height) {
+    return <img className="mx-auto max-h-[75vh]" src={resolveImageUrl(imageUrl)} alt="Inspected board"/>;
+  }
 
   const markers = [
     ...inspection.defects.map((item, i) => ({
@@ -107,10 +109,7 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
           className={"absolute min-h-2 min-w-2 cursor-zoom-in rounded-sm focus-visible:ring-2 focus-visible:ring-white " +
             (selected === i ? "z-10 border-2 border-white ring-2 ring-cyan-400" : isHeat ? "" :
               source === "CV" ? "border-2 border-yellow-300" : "border-2 border-red-500")}
-          style={bounds(box)}>
-          {!isHeat && (!active || selected === i) && markers.length <= 25 &&
-            <span className="absolute -top-1 -left-1 grid size-5 place-items-center rounded-full bg-black text-xs font-bold text-white ring-1">{i+1}</span>}
-        </button>
+          style={bounds(box)} />
       ))}
     </div>;
   }

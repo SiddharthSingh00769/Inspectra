@@ -7,7 +7,7 @@ const definitions = {
   "px/mm": "Pixels per millimetre of the board. Higher values capture finer detail. Low resolution can hide small defects.",
   Alignment: "OpenCV lines up the inspection photo with the golden reference before comparing pixels. A small shift can make edges look different.",
   SSIM: "Structural similarity compares patterns, edges and contrast. A score of 1 means identical structure. It is only one signal used in inspection.",
-  "Pass rate": "Passed inspections divided by all completed inspections, including those marked for review.",
+  "Pass rate": "The percentage of displayed inspection decisions that passed.",
 };
 
 export function Term({ name }: { name: keyof typeof definitions }) {

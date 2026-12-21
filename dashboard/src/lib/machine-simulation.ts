@@ -238,7 +238,7 @@ function startQueue(total: number) {
       const decision = decisionForCycle(photo, result);
       if (!decision) {
         attention(result?.decision === "REVIEW"
-          ? "REVIEW: operator attention required. The PCB was not sorted virtually."
+          ? "Operator attention required. The PCB was not sorted virtually."
           : "The inspection, identification, image upload or connection needs attention. No decision was assumed and the photo was not resubmitted.");
         return false;
       }
@@ -330,7 +330,7 @@ async function beginFollow(live: LivePhotoProgress) {
     filename: live.board_name ?? live.board_id ?? "Incoming PCB" });
   followBusy = true;
   try {
-    if (replaced) update({ message: "Previous PCB removed for operator review; next PCB entering." });
+    if (replaced) update({ message: "Previous PCB removed for a manual check. Next PCB entering." });
     if (!await arrive(cycle)) return;
     enter("inspecting", 0, { message: "PCB stopped under the camera while the backend inspects the submitted photo." });
   } finally {
@@ -378,7 +378,7 @@ async function settleFollow() {
     if (live.phase === "done" && (live.decision === "PASS" || live.decision === "FAIL") && live.inspection_id) {
       await depart(cycle, live.decision, live.inspection_id);
     } else if (live.phase === "done" && live.decision === "REVIEW") {
-      attention("REVIEW: operator attention required. The PCB was not sorted virtually.");
+      attention("Operator attention required. The PCB was not sorted virtually.");
     } else {
       attention(live.phase === "not_identified" ? "PCB not identified. It was not sorted virtually."
         : live.phase === "upload_failed" ? "Annotated image upload failed. The PCB was not sorted virtually."

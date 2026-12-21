@@ -355,7 +355,7 @@ def score_candidate(
     """
 
     ppm = settings.px_per_mm
-    small = resize_to_px_per_mm(board, board_px_per_mm, ppm * 2, min_px_per_mm=1)
+    small = resize_to_px_per_mm(board, board_px_per_mm, ppm * 2, min_px_per_mm=0)
 
     turns = (0, 2)
     if allow_turns:

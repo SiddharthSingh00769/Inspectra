@@ -71,10 +71,11 @@ export function InspectionTable({
                   <DecisionBadge decision={item.decision} status={item.status} />
                 </div>
                 <p className="text-xs text-muted-foreground">
-                  {item.board_id} · {item.defect_count} defect
-                  {item.defect_count === 1 ? "" : "s"} ·{" "}
+                  {item.board_id} · {item.failure_stage === "identification" ? "Checks skipped" :
+                    `${item.defect_count} defect${item.defect_count === 1 ? "" : "s"}`} ·{" "}
                   {formatRelative(item.created_at)}
                 </p>
+                {item.failure_reason && <p className="text-xs text-decision-fail">{item.failure_reason}</p>}
               </div>
               <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
             </Link>
@@ -125,9 +126,12 @@ export function InspectionTable({
                 </TableCell>
                 <TableCell>
                   <DecisionBadge decision={item.decision} status={item.status} />
+                  {item.failure_reason && (
+                    <p className="mt-1 max-w-xs text-xs whitespace-normal text-muted-foreground">{item.failure_reason}</p>
+                  )}
                 </TableCell>
                 <TableCell className="text-center">
-                  <DefectCount count={item.defect_count} />
+                  {item.failure_stage === "identification" ? "Skipped" : <DefectCount count={item.defect_count} />}
                 </TableCell>
                 <TableCell>
                   <ChevronRight className="size-4 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />

@@ -25,7 +25,7 @@ from inspection.board_identifier import DesignProfile, IdentificationSettings, s
 from inspection.calibration import load_calibration
 from inspection.defect_detection import DetectionSettings
 from inspection.golden_reference import (
-    GoldenImageError, _check_sharpness, _rectify, board_at, check_resolution, resolve_scale,
+    GoldenImageError, _rectify, board_at, resolve_scale,
 )
 from backend.whole_board_cv import locate_photo, colour_limit, compare_grid, confirm_changes, check_colour
 from backend.lab_tiles import TileComparison, comparison_scale, scale_settings
@@ -108,14 +108,11 @@ def analyse_photo(image, data, options, camera_config, calibration, allow_turns)
         corners = (np.array(source.corners_px) + .5) * ratio - .5
         crop = _rectify(image, corners, source.angle_deg, source.rectangularity)
         board = crop["board_image"]
-        _check_sharpness(board)
         size = board.shape[1::-1]
         scale = resolve_scale(size, source.width_mm, source.height_mm)
         scale["warnings"].append("The preset lost the outline. Used the original photo for corners only.")
-        recovered = replace(source, board_image=board, board_px=size, image_px=image.shape[1::-1],
-                            corners_px=crop["corners_px"], **scale)
-        check_resolution(recovered, camera_config, warn_only=True)
-        return recovered
+        return replace(source, board_image=board, board_px=size, image_px=image.shape[1::-1],
+                       corners_px=crop["corners_px"], **scale)
 
 
 def compare(golden, inspection, options):

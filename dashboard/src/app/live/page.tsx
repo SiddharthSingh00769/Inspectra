@@ -2,19 +2,20 @@
 
 import Link from "next/link";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
-import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, Images, LoaderCircle, Radio } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, LoaderCircle, Minus } from "lucide-react";
 import { cn } from "cn";
 
 import { useBoards, useInspection, useLiveStatus } from "@/hooks/use-inspection";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { MachineStatus } from "@/components/dashboard/MachineStatus";
 import { usePhotoQueue } from "@/lib/photo-queue";
 import { StatusPill } from "@/components/dashboard/StatusPill";
 import { CountUp } from "@/components/dashboard/Motion";
-import { getCurrentPhotoBatch, getLivePhotoProgress, getPhotoProgress, type PhotoProgress } from "@/lib/api";
+import { getCurrentPhotoBatch, getPhotoChanges, getPhotoProgress, type PhotoProgress } from "@/lib/api";
+import { visibleDecision } from "@/lib/decisions";
+import { photoPlayback } from "@/lib/photo-playback";
 import { pipelineDisplay, sharedPipelineSteps, type PipelineStep } from "@/lib/live-pipeline";
 import { MachineSimulationCard } from "@/components/simulation/MachineSimulationCard";
 import { useMachineSimulation } from "@/lib/machine-simulation";
@@ -119,18 +120,22 @@ export default function LivePage() {
   const localUploading = photo?.state === "uploading" || photo?.state === "queued";
   const sharedQuery = useQuery({
     queryKey: ["shared-live-photo"],
-    queryFn: getLivePhotoProgress,
+    queryFn: async () => {
+      const after = photoPlayback.cursor;
+      const changes = await getPhotoChanges(after);
+      photoPlayback.receive(changes, after);
+      return changes.cursor;
+    },
     refetchInterval: (query) => query.state.error ? 10_000 : 1_000,
     refetchIntervalInBackground: true,
     retry: false,
   });
-  const shared = sharedQuery.data && sharedQuery.data.phase !== "idle" ? sharedQuery.data : null;
+  const playback = useSyncExternalStore(photoPlayback.subscribe, photoPlayback.snapshot, () => null);
+  const shared = playback?.photo ?? null;
   // Until this browser's new upload reaches the server, do not show the
   // previous shared photo as if it were the one being submitted.
-  const simulationPreparing = Boolean(simulation.running && simulation.photoKey && photo?.state === "queued");
-  const useShared = Boolean(shared && !(localUploading && photo?.progressToken !== shared.token) &&
-    !(simulation.running && simulation.photoKey && photo?.progressToken !== shared.token));
-  const live = useShared ? shared : null;
+  const live = playback?.settled && localUploading && photo?.progressToken !== shared?.token ? null : shared;
+  const simulationPreparing = Boolean(!live && simulation.running && simulation.photoKey && photo?.state === "queued");
   const uploading = live ? (live.phase === "identifying" || live.phase === "preparing_image") : localUploading;
   const progress = useQuery({
     queryKey: ["photo-progress", photo?.progressToken],
@@ -168,9 +173,11 @@ export default function LivePage() {
       : ["uploading", "upload_failed", "done"].includes(live.phase) ? "done"
       : uploading ? "receiving" : "inspecting",
     decision: live.decision, error: live.error,
+    failure_stage: live.failure_stage, failure_reason: live.failure_reason,
     stitched_status: live.phase === "done" ? "uploaded" : live.phase === "upload_failed" ? "failed" : null,
     identification_method: live.identification_method,
   } : baseView;
+  const decision = visibleDecision(view.decision);
   const currentBoardId = live ? live.board_id : uploading ? photo?.boardId : (photo?.response?.board_id ?? view.board_id);
   const boardName = live?.board_name ?? boards.data?.boards.find((board) => board.board_id === currentBoardId)?.board_name;
   const queueResult = photo?.response?.result.result;
@@ -193,7 +200,7 @@ export default function LivePage() {
       <PageHeader
         icon={Activity}
         title="Live Monitoring"
-        description="Current photo and latest backend inspection, refreshed approximately every 3 seconds."
+        description="Follow the current PCB from identification through annotated image upload."
         actions={
           <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
             {view.machine_status === "OFFLINE" ? "Backend offline" : savingImage ? "Saving annotated image" : busy ? "Inspection running" : uploadFailed || view.status === "error" ? "Needs attention" : "No active inspection"}
@@ -206,18 +213,18 @@ export default function LivePage() {
           {!live && isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
           {!live && isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
           {live && sharedQuery.isError && <p role="status" className="text-sm text-decision-review">Live connection interrupted. Showing the last reported stage while reconnecting.</p>}
-          {view.decision && view.status === "done" && !uploading && !waiting && (
+          {decision && (live || view.status === "done") && !uploading && !waiting && (
             <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-card px-5 py-4">
               <div><p className="text-sm text-muted-foreground">Latest decision · {view.inspection_id}</p>
-                <p className="text-xl font-semibold break-all">{boardName ?? currentBoardId}</p></div>
-              <DecisionBadge size="lg" decision={view.decision} />
+                <p className="text-xl font-semibold break-all">{boardName ?? currentBoardId}</p>
+                {view.decision === "FAIL" && view.failure_reason && (
+                  <p className="mt-1 text-sm text-decision-fail">{view.failure_reason}</p>
+                )}
+              </div>
+              <DecisionBadge size="lg" decision={decision} />
             </div>
           )}
-          <div className="grid gap-3 sm:grid-cols-2 sm:gap-4 xl:grid-cols-5">
-            <Metric label="Photos inspected" icon={Images}>
-              <p className="text-lg font-semibold tabular-nums" aria-live="polite">{batch.data ? `${batch.data.completed} / ${batch.data.total} completed` : "Unavailable"}</p>
-              <p className="mt-1 text-xs text-muted-foreground">{batch.isError ? "Could not refresh shared count" : "Latest shared inspection batch"}</p>
-            </Metric>
+          <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
             <Metric label="Inspection ID" icon={Fingerprint}>
               <p className="break-all font-mono text-lg font-semibold">{live ? live.inspection_id ?? "Not assigned yet" : preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
             </Metric>
@@ -256,9 +263,6 @@ export default function LivePage() {
               </p>
             </Metric>
 
-            <Metric label="Backend connection" icon={Radio}>
-              {data || live ? <MachineStatus status={view.machine_status} compact /> : <span className="text-sm text-muted-foreground">{isError ? "Unavailable" : "Checking…"}</span>}
-            </Metric>
           </div>
 
           <div>
@@ -294,7 +298,7 @@ export default function LivePage() {
             </CardHeader>
 
             <CardContent className="relative space-y-6">
-              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} finished={live ? live.phase === "done" : Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
+              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} ordered={Boolean(live)} finished={live ? live.phase === "done" : Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
               {(completedStages) => (
               <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
                 <ProgressRing key={pipelineId} value={completedStages} total={steps.length} />
@@ -302,16 +306,16 @@ export default function LivePage() {
                   <p className="text-xs text-muted-foreground">Inspection progress · the final stage follows the cloud image upload.</p>
                   {live ? (
                     <><p className="text-sm font-semibold">{liveStep?.name ?? "Completed"}</p>
-                    <p className="mt-1 text-sm text-muted-foreground">{liveStep?.detail ?? `Decision: ${live.decision ?? "unavailable"}. Image saved to cloud.`}</p></>
+                    <p className="mt-1 text-sm text-muted-foreground">{liveStep?.detail ?? (decision ? `Decision: ${decision}. Image saved to cloud.` : "Image saved to cloud.")}</p></>
                   ) : uploading ? (
-                    <p className="mt-1 text-sm">{simulationPreparing ? "Waiting for the virtual PCB to reach the fixed camera." : progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Finding the board; the selected PCB type skips identification." : "Finding and identifying the board."}</p>
+                    <p className="mt-1 text-sm">{simulationPreparing ? "Waiting for the virtual PCB to reach the fixed camera." : progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Verifying the selected PCB type." : "Finding and identifying the board."}</p>
                   ) : waiting || (isLoading && !data) ? (
                     <p className="mt-1 text-sm text-muted-foreground">Waiting for the latest inspection status…</p>
                   ) : view.status ? (
                     <>
                       <p className="text-sm font-semibold">{savingImage ? "Saving annotated image" : uploadFailed ? "Image upload needs attention" : STAGE_TEXT[view.status].label}</p>
                       <p className="mt-1 text-sm text-muted-foreground">
-                        {view.status === "error" && view.error ? view.error : view.status === "done" ? `Decision: ${view.decision ?? "unavailable"}. ${view.stitched_status === "uploaded" ? "Image saved to cloud." : view.stitched_status === "failed" ? "Image upload failed; retry may be needed." : "Image upload is still in progress."}` : STAGE_TEXT[view.status].description}
+                        {view.status === "error" && view.error ? view.error : view.status === "done" ? `${decision ? `Decision: ${decision}. ` : ""}${view.stitched_status === "uploaded" ? "Image saved to cloud." : view.stitched_status === "failed" ? "Image upload failed; retry may be needed." : "Image upload is still in progress."}` : STAGE_TEXT[view.status].description}
                       </p>
                     </>
                   ) : (
@@ -337,6 +341,8 @@ function mergeLiveInspection(live: LiveStatus, inspection: InspectionDetail): Li
     board_id: inspection.board_id,
     status: inspection.status,
     decision: inspection.decision,
+    failure_stage: inspection.failure_stage,
+    failure_reason: inspection.failure_reason,
     error: inspection.error,
     regions_received: inspection.regions_received,
     total_regions: inspection.total_regions,
@@ -348,24 +354,33 @@ function mergeLiveInspection(live: LiveStatus, inspection: InspectionDetail): Li
 
 function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: LiveStatus["identification_method"], progress?: PhotoProgress, awaitingInspection = false): PipelineStep[] {
   const status = data?.status;
+  const decision = visibleDecision(data?.decision);
   const received = data?.regions_received ?? progress?.regions_received ?? 0;
   const total = data?.total_regions ?? progress?.total_regions ?? 0;
   const completed = status === "done";
+  if (completed && data?.failure_stage === "identification") {
+    return sharedPipelineSteps({
+      token: data.inspection_id ?? "", board_id: data.board_id, inspection_id: data.inspection_id,
+      phase: data.stitched_status === "uploaded" ? "done" : data.stitched_status === "failed" ? "upload_failed" : "uploading",
+      decision: data.decision, failure_stage: data.failure_stage, failure_reason: data.failure_reason,
+      identification_method: method === "selected" ? "selected" : "automatic", error: data.error,
+    });
+  }
   const uploaded = completed && data?.stitched_status === "uploaded";
   const preparing = progress?.phase === "preparing_image" || progress?.phase === "preparing_regions";
   const starting = progress?.phase === "starting_inspection" || awaitingInspection;
   const identified = Boolean(data?.inspection_id) || preparing || starting;
   return [
-    { name: "Photo & identification", detail: method === "selected" ? "PCB type selected; automatic identification skipped" : method === "automatic" ? (identified ? "PCB type identified automatically" : "Finding and identifying the PCB type") : "Identification method unavailable", state: identified ? "done" : uploading ? "active" : "pending" },
+    { name: "Photo & identification", detail: method === "selected" ? "Verify the selected PCB type against the photo" : method === "automatic" ? (identified ? "PCB type identified automatically" : "Finding and identifying the PCB type") : "Identification method unavailable", state: identified ? "done" : uploading ? "active" : "pending" },
     { name: "Prepare board image", detail: completed || (total > 0 && received >= total) ? "Board image ready" : preparing ? "Straightening the complete board image" : "Waiting for the board image", state: completed || starting || (total > 0 && received >= total) ? "done" : status === "receiving" || (!data && preparing) ? "active" : "pending" },
     { name: "Compare images", detail: status === "error" ? (data?.error || "Inspection failed") : starting && !data ? "Starting comparison with the golden board" : "Compare the board with the golden reference", state: status === "error" ? "error" : status === "inspecting" || (!data && starting) ? "active" : completed ? "done" : "pending" },
-    { name: "Inspection result", detail: completed ? `Decision: ${data?.decision ?? "unavailable"}` : "Waiting for a decision", state: completed ? "done" : "pending" },
+    { name: "Inspection result", detail: completed ? (decision ? `Decision: ${decision}` : "Inspection processed") : "Waiting for a decision", state: completed ? "done" : "pending" },
     { name: "Upload annotated image", detail: !completed ? "Waiting for the inspection image" : uploaded ? "Annotated image saved to cloud" : data?.stitched_status === "failed" ? "Image upload failed; retry may be needed" : "Uploading annotated image to the cloud", state: uploaded ? "done" : completed && data?.stitched_status === "failed" ? "error" : completed ? "active" : "pending" },
-    { name: "Inspection complete", detail: uploaded ? `Inspection finished: ${data?.decision ?? "decision unavailable"}` : completed ? "Waiting for the annotated image upload" : "Waiting for the inspection result", state: uploaded ? "done" : "pending" },
+    { name: "Inspection complete", detail: uploaded ? (decision ? `Inspection finished: ${decision}` : "Inspection finished") : completed ? "Waiting for the annotated image upload" : "Waiting for the inspection result", state: uploaded ? "done" : "pending" },
   ];
 }
 
-function LivePipeline({ steps, identity, finished, children }: { steps: PipelineStep[]; identity: string; finished: boolean; children: (completed: number) => React.ReactNode }) {
+function LivePipeline({ steps, identity, ordered, finished, children }: { steps: PipelineStep[]; identity: string; ordered: boolean; finished: boolean; children: (completed: number) => React.ReactNode }) {
   const [completed, setCompleted] = useState(() => {
     const seen = seenPipelineStages.get(identity);
     if (!seen && finished) return steps.length;
@@ -384,7 +399,7 @@ function LivePipeline({ steps, identity, finished, children }: { steps: Pipeline
 
   useEffect(() => { startedAt.current = null; }, [completed]);
   useEffect(() => {
-    if (!currentName) return;
+    if (ordered || !currentName) return;
     if (currentState === "active" && startedAt.current === null) startedAt.current = performance.now();
     if (currentState !== "done") return;
     const elapsed = startedAt.current === null ? 0 : performance.now() - startedAt.current;
@@ -402,9 +417,9 @@ function LivePipeline({ steps, identity, finished, children }: { steps: Pipeline
       setCompleted((value) => value + 1);
     }, Math.max(0, (completed >= 3 ? 350 : 0) - elapsed));
     return () => window.clearTimeout(timer);
-  }, [completed, currentState, currentName, identity, steps]);
+  }, [ordered, completed, currentState, currentName, identity, steps]);
 
-  const display = pipelineDisplay(steps, completed);
+  const display = pipelineDisplay(steps, ordered ? steps.length : completed);
   const transitioning = display.some((step) => step.transition);
 
   return (
@@ -415,21 +430,21 @@ function LivePipeline({ steps, identity, finished, children }: { steps: Pipeline
         return (
           <li key={step.name} className={cn(
             "min-w-0 rounded-xl border p-3 transition-colors",
-              complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : transition ? "border-decision-pass/25 bg-decision-pass/5" : "border-foreground/8 bg-muted/20"
+              step.skipped ? "border-foreground/8 bg-muted/20" : complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : transition ? "border-decision-pass/25 bg-decision-pass/5" : "border-foreground/8 bg-muted/20"
           )} aria-current={active ? "step" : undefined}>
             <div className="flex items-center gap-2.5">
             <span className={cn(
               "relative flex size-9 shrink-0 items-center justify-center rounded-full border text-sm font-semibold",
-              complete ? "border-decision-pass/50 bg-decision-pass/20 text-decision-pass" :
+              step.skipped ? "border-foreground/15 text-muted-foreground" : complete ? "border-decision-pass/50 bg-decision-pass/20 text-decision-pass" :
               active ? "border-primary bg-primary text-primary-foreground shadow-[0_0_24px_-4px] shadow-primary/60" :
               failed ? "border-decision-fail/50 bg-decision-fail/15 text-decision-fail" : "border-foreground/15 bg-card text-muted-foreground"
             )}>
-              {complete ? <Check className="size-5" aria-hidden="true" /> : transition || (active && !transitioning) ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
+              {step.skipped ? <Minus className="size-5" aria-hidden="true" /> : complete ? <Check className="size-5" aria-hidden="true" /> : transition || (active && !transitioning) ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
             </span>
             <div className="min-w-0">
                 <p className={cn("text-sm font-semibold", active && "text-primary")}>{index + 1}. {step.name}</p>
-                <span className={cn("text-xs font-semibold", complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
-                  {complete ? "Completed" : active ? "In progress now" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
+                <span className={cn("text-xs font-semibold", step.skipped ? "text-muted-foreground" : complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
+                  {step.skipped ? "Skipped" : complete ? "Completed" : active ? "In progress now" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
                 </span>
             </div>
             </div>

@@ -1,6 +1,7 @@
 import type {
   DashboardStats,
   DefectClass,
+  FailureDetails,
   InspectionDetail,
   InspectionFilters,
   InspectionHistory,
@@ -307,7 +308,7 @@ export function getPhotoProgress(token: string): Promise<PhotoProgress> {
 }
 
 /** The latest photo actually accepted by the backend, shared across devices. */
-export interface LivePhotoProgress {
+export interface LivePhotoProgress extends FailureDetails {
   token: string;
   phase: "identifying" | "preparing_image" | "starting_inspection" | "comparing" | "deciding" | "annotating" | "saving_result" | "uploading" | "done" | "error" | "not_identified" | "upload_failed";
   identification_method: "selected" | "automatic";
@@ -320,8 +321,14 @@ export interface LivePhotoProgress {
   identification_result?: string;
 }
 
-export function getLivePhotoProgress(): Promise<LivePhotoProgress | { phase: "idle" }> {
-  return request("/photo-progress/live/current");
+export interface PhotoChanges {
+  cursor: string;
+  reset: boolean;
+  photos: LivePhotoProgress[];
+}
+
+export function getPhotoChanges(after: string): Promise<PhotoChanges> {
+  return request(`/photo-progress/live/events?after=${encodeURIComponent(after)}`);
 }
 
 const GOLDEN_NEEDS_BACKEND =
@@ -330,7 +337,7 @@ const GOLDEN_NEEDS_BACKEND =
 /**
  * POST /boards/golden/analyze: finds the board in a whole-board golden
  * image of any pixel size, checks its proportions against the typed width
- * and height (3 %) and its detail (20 px/mm recommended), and extracts its features.
+ * and height (3 %), measures pixel density and extracts its features.
  * Registers nothing; a problem is an ApiError with what to fix.
  */
 export async function analyzeGolden(upload: GoldenUpload): Promise<GoldenReport> {
@@ -411,6 +418,8 @@ export async function getLiveStatus(preferredId?: string): Promise<LiveStatus> {
     sorted_tray: latest.sorted_tray,
     error: latest.error,
     decision: latest.decision,
+    failure_stage: latest.failure_stage,
+    failure_reason: latest.failure_reason,
     stitched_status: latest.stitched_image?.status ?? null,
     identification_method: identificationMethod,
     last_decision: lastDone?.decision ?? null,

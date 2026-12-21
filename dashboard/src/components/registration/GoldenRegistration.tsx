@@ -33,8 +33,6 @@ export interface Registered {
   warnings: string[];
 }
 
-/** The backend's recommended image detail (processing.min_px_per_mm). */
-const MIN_PX_PER_MM = 20;
 const MAX_DESCRIPTION = 500;
 
 /** A plain decimal number: 68, 68.6 or .5; no sign, exponent or spaces. */
@@ -83,9 +81,8 @@ function useObjectUrl(file: File | null): string | null {
  * Registration of a PCB design from one whole-board golden image and its
  * physical width and height in mm. The image is analysed as soon as the
  * size is valid: the backend finds the board (its outline is drawn on the
- * image), checks its proportions against the size (3 % allowed) and its
- * detail (20 px/mm recommended). The operator confirms the outline before the design
- * is registered; the PCB ID is assigned by the backend.
+ * image) and checks its proportions against the size (3 % allowed).
+ * The operator confirms the outline before registration.
  */
 export function GoldenRegistration({
   onRegistered,
@@ -298,10 +295,8 @@ export function GoldenRegistration({
           className="h-10 cursor-pointer sm:h-8"
         />
         <FieldDescription>
-          The whole defect-free board, photographed straight on, on a plain
-          contrasting background or cropped to its outline. Aim for at
-          least {MIN_PX_PER_MM} px per mm: a 68.6 mm wide board at least{" "}
-          {Math.ceil(68.6 * MIN_PX_PER_MM)} px wide.
+          Show the whole defect-free board on a contrasting background or crop
+          to its outline. Check the detected edges in the preview.
         </FieldDescription>
         <FieldError>{fileError}</FieldError>
       </Field>
@@ -524,21 +519,11 @@ function BoundaryOverlay({ imageUrl, analysis }: { imageUrl: string; analysis: G
   );
 }
 
-function Pass({ ok }: { ok: boolean }) {
-  return ok ? (
-    <CheckCircle2 className="size-3.5 text-decision-pass" aria-label="passed" />
-  ) : (
-    <AlertTriangle className="size-3.5 text-decision-review" aria-label="lower detail" />
-  );
-}
-
 /** Pixel size, proportions and detail, against the typed size. */
 function Checks({ analysis }: { analysis: GoldenAnalysis }) {
   const [wPx, hPx] = analysis.board_px;
   const pcbRatio =
     analysis.width_mm && analysis.height_mm ? analysis.width_mm / analysis.height_mm : null;
-  const xOk = (analysis.px_per_mm_x ?? 0) >= MIN_PX_PER_MM;
-  const yOk = (analysis.px_per_mm_y ?? 0) >= MIN_PX_PER_MM;
 
   return (
     <dl className="grid gap-x-4 gap-y-3 text-xs sm:grid-cols-3">
@@ -554,7 +539,7 @@ function Checks({ analysis }: { analysis: GoldenAnalysis }) {
       <div>
         <dt className="text-muted-foreground">Proportions (width ÷ height)</dt>
         <dd className="flex items-center gap-1.5 text-sm font-semibold tabular-nums">
-          <Pass ok />
+          <CheckCircle2 className="size-3.5 text-decision-pass" aria-label="passed" />
           image {analysis.image_ratio.toFixed(3)} · PCB {pcbRatio?.toFixed(3) ?? "–"}
         </dd>
         <dd className="text-muted-foreground">
@@ -565,11 +550,10 @@ function Checks({ analysis }: { analysis: GoldenAnalysis }) {
       <div>
         <dt className="text-muted-foreground">Image detail</dt>
         <dd className="flex items-center gap-1.5 text-sm font-semibold tabular-nums">
-          <Pass ok={xOk && yOk} />
           {analysis.px_per_mm_x?.toFixed(1)} × {analysis.px_per_mm_y?.toFixed(1)} px/mm
         </dd>
         <dd className="text-muted-foreground">
-          width × height, {MIN_PX_PER_MM} px/mm recommended
+          width × height
         </dd>
       </div>
     </dl>
