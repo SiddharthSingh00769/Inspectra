@@ -14,9 +14,7 @@ pixel size, and the operator's width and height in mm.
    physical size (the same board is 800 or 4000 px wide depending on
    the camera and distance), so the size is always the operator's. The
    board's proportions in the image must match it within
-   ASPECT_TOLERANCE (the image is never stretched to fit a wrong size),
-   and it must show at least camera.min_px_per_mm in both directions
-   (check_resolution; below the camera's own detail it is a warning).
+   ASPECT_TOLERANCE. Pixel density is measured for scaling only.
 3. Prepare the complete board at the canonical comparison resolution.
    Upscaling an image does not add detail to the original capture.
 
@@ -28,11 +26,8 @@ Width is along the camera travel (the image's horizontal axis), as in
 registration.
 """
 
-import logging
 import math
-import os
 from dataclasses import dataclass, field
-from functools import lru_cache
 from itertools import product
 from typing import NamedTuple, Optional
 
@@ -41,9 +36,7 @@ import numpy as np
 
 from inspection.board_boundary import estimate_boundary, straighten
 from inspection.calibration import CameraCalibration, undistort
-from inspection.scan_plan import DEFAULT_CONFIG_PATH, CameraConfig, load_config
-
-logger = logging.getLogger(__name__)
+from inspection.scan_plan import CameraConfig
 
 # The typed width and height must match the board's proportions in the
 # image this well: |image_ratio - pcb_ratio| / pcb_ratio <= 3 %.
@@ -67,14 +60,6 @@ MAX_ANGLE_DEG = 8.0
 # side, in mm. Only its proportions matter (identification compares both
 # images at the design's size), so any value works.
 PROVISIONAL_LONG_SIDE_MM = 100.0
-# Focus check (_check_sharpness): the 99.5th percentile of the board's
-# fine detail must reach this. Set by INSPECTRA_MIN_PCB_SHARPNESS, else
-# processing.min_pcb_sharpness in config/machine.yaml, else the default.
-# A value outside the accepted range, or not a number, falls back to the
-# default, so a typo can never switch the check off.
-DEFAULT_MIN_PCB_SHARPNESS = 5.0
-MIN_PCB_SHARPNESS_RANGE = (1.0, 20.0)
-MIN_PCB_SHARPNESS_ENV = "INSPECTRA_MIN_PCB_SHARPNESS"
 
 
 class GoldenImageError(ValueError):
@@ -151,8 +136,7 @@ class GoldenAnalysis:
         return width * scale, height * scale
 
     def max_inspectable_mm(self, camera: CameraConfig) -> tuple[float, float]:
-        """The largest board this image has enough detail for: golden
-        references need camera.min_px_per_mm."""
+        """Legacy size estimate at the scan resolution, never a photo limit."""
         return (self.board_px[0] / camera.min_px_per_mm,
                 self.board_px[1] / camera.min_px_per_mm)
 
@@ -554,72 +538,6 @@ def _rectify(image, corners, angle, rectangularity, *, edge_coordinates=False):
     }
 
 
-def min_pcb_sharpness() -> float:
-    """The focus threshold _check_sharpness uses (see DEFAULT_MIN_PCB_SHARPNESS)."""
-    raw = os.environ.get(MIN_PCB_SHARPNESS_ENV, "").strip()
-    if raw:
-        return _valid_sharpness(raw, MIN_PCB_SHARPNESS_ENV)
-    return _configured_sharpness(os.environ.get("INSPECTRA_CONFIG") or str(DEFAULT_CONFIG_PATH))
-
-
-@lru_cache(maxsize=8)
-def _configured_sharpness(path: str) -> float:
-    try:
-        value = (load_config(path).get("processing") or {}).get("min_pcb_sharpness")
-    except Exception as exc:  # unreadable config: keep the strict default
-        logger.warning("Could not read min_pcb_sharpness from %s (%s); using %.1f",
-                       path, exc, DEFAULT_MIN_PCB_SHARPNESS)
-        return DEFAULT_MIN_PCB_SHARPNESS
-    if value is None:
-        return DEFAULT_MIN_PCB_SHARPNESS
-    if not isinstance(value, (bool, int, float, str)):
-        value = repr(value)
-    return _valid_sharpness(value, f"processing.min_pcb_sharpness in {path}")
-
-
-@lru_cache(maxsize=8)
-def _valid_sharpness(value, source: str) -> float:
-    """value as a threshold, or the default (logged once) when it is invalid."""
-    low, high = MIN_PCB_SHARPNESS_RANGE
-    try:
-        threshold = float(value)
-    except (TypeError, ValueError):
-        threshold = math.nan
-    if isinstance(value, bool) or not low <= threshold <= high:  # NaN fails too
-        logger.warning("Ignoring invalid PCB sharpness threshold %r from %s (allowed %.1f to %.1f); using %.1f",
-                       value, source, low, high, DEFAULT_MIN_PCB_SHARPNESS)
-        return DEFAULT_MIN_PCB_SHARPNESS
-    logger.info("PCB sharpness threshold %.2f from %s", threshold, source)
-    return threshold
-
-
-def _check_sharpness(board):
-    """Look for focused detail inside the native crop, excluding the outer edge."""
-    gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
-    scale = min(1.0, 900 / max(gray.shape))
-    if scale < 1:
-        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-    margin = max(1, min(gray.shape) // 40)
-    inside = gray[margin:-margin, margin:-margin]
-    if inside.size < 64:
-        raise GoldenImageError("low_resolution", "Too few board pixels to check focus")
-    detail = cv2.absdiff(inside, cv2.GaussianBlur(inside, (0, 0), 1.5))
-    sharpness = float(np.percentile(detail, 99.5))
-    required = min_pcb_sharpness()
-    if sharpness < required:
-        raise GoldenImageError(
-            "blurred",
-            f"Too little sharp detail on the PCB (sharpness {sharpness:.2f}, required {required:.2f}). "
-            "Check focus and lighting and retake the photo.",
-        )
-    # Large saturated patches cannot be restored by brightness correction.
-    # Detect the loss of detail without erasing individual shiny pads.
-    saturated = (inside >= 250).astype(np.uint8)
-    patch = max(15, round(min(inside.shape) * 0.12))
-    if saturated.mean() > 0.05 and cv2.blur(saturated.astype(np.float32), (patch, patch)).max() > 0.85:
-        raise GoldenImageError("glare", "A large highlight obscures the PCB. Diffuse the lighting and retake the photo.")
-
-
 def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
     """
     The board in the image: cut out and straightened. Raises
@@ -636,8 +554,6 @@ def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
     height, width = image.shape[:2]
     background, unlike = _border_background(image)
 
-    if min(height, width) < 32:
-        raise GoldenImageError("low_resolution", "Image too small to locate a PCB")
     if unlike > CROPPED_BORDER_SHARE:
         candidate = _adaptive_outline(image, min_confidence) or _texture_outline(image, min_confidence)
         if candidate is not None:
@@ -997,64 +913,22 @@ def full_detail_px_per_mm(camera: CameraConfig) -> float:
     return min(camera.native_px_per_mm, camera.canonical_px_per_mm)
 
 
-def check_resolution(analysis: "GoldenAnalysis", camera: CameraConfig, *, warn_only=False) -> None:
-    """
-    Raises GoldenImageError("low_resolution") when the image has too
-    little detail, at the board's size, for golden references; warns
-    when it is less sharp than the camera's frames it is compared with.
-    """
-
-    full = full_detail_px_per_mm(camera)
-
-    # 1 % slack: a board measured from the image itself lands on the
-    # threshold within rounding.
-    if analysis.px_per_mm >= 0.99 * full:
-        return
-
-    if warn_only and analysis.px_per_mm < camera.min_px_per_mm:
-        analysis.warnings.append(
-            f"{analysis.px_per_mm:.2f} px/mm is below the recommended "
-            f"{camera.min_px_per_mm:g} px/mm. Small defects may be missed."
-        )
-        return
-
-    if analysis.px_per_mm >= camera.min_px_per_mm:
-        analysis.warnings.append(
-            f"The image has {analysis.px_per_mm:.1f} px/mm, less detail than the "
-            f"camera's {full:.1f} px/mm: fine features are softer than in the "
-            "camera's images, so some good boards may go to REVIEW. For full "
-            f"detail the board should be at least "
-            f"{math.ceil(analysis.width_mm * full)} x "
-            f"{math.ceil(analysis.height_mm * full)} px in the image"
-        )
-        return
-
-    raise GoldenImageError(
-        "low_resolution",
-        f"At the board's size of {analysis.width_mm:.1f} x {analysis.height_mm:.1f} mm "
-        f"the image has {analysis.px_per_mm:.1f} px/mm; golden references need "
-        f"at least {camera.min_px_per_mm:g} px/mm to show defects, so the board "
-        f"should be at least {math.ceil(analysis.width_mm * camera.min_px_per_mm)} x "
-        f"{math.ceil(analysis.height_mm * camera.min_px_per_mm)} px in the image",
-    )
-
-
 def analyse_golden(image: np.ndarray, camera: CameraConfig,
                    width_mm=None, height_mm=None,
                    min_confidence: float = 0.8, allow_turns: bool = False,
                    calibration: Optional[CameraCalibration] = None,
-                   design_aspect: Optional[float] = None, *, warn_only=False) -> GoldenAnalysis:
+                   design_aspect: Optional[float] = None) -> GoldenAnalysis:
     """
     Locates the board (locate_board), checks its proportions against the
-    typed size and the image's detail at that size (resolve_scale,
-    check_resolution). A golden image always comes with its width and
+    typed size and measures the native pixel density for resampling.
+    A golden image always comes with its width and
     height (the backend requires them). A photo for inspection may come
     without: it is then returned unmeasured, its proportions known, and
     is mapped onto its design's registered size once identified.
     Problems with the image raise GoldenImageError.
     """
 
-    if image is None or image.ndim != 3:
+    if image is None or image.ndim != 3 or image.shape[2] != 3 or min(image.shape[:2]) < 2:
         raise GoldenImageError("invalid_image", "The file could not be read as a colour image")
 
     corrected = calibration is not None and calibration.image_size == image.shape[1::-1]
@@ -1074,7 +948,6 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     elif calibration is not None:
         located["warnings"].append("Photo resolution differs from camera calibration. Lens correction skipped.")
     board = located["board_image"]
-    _check_sharpness(board)
     board_px = (board.shape[1], board.shape[0])
 
     try:
@@ -1100,9 +973,6 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
         corners_px=located["corners_px"], rectangularity=located["rectangularity"],
         warnings=warnings, **scale,
     )
-
-    if analysis.measured:
-        check_resolution(analysis, camera, warn_only=warn_only)
 
     if abs(analysis.angle_deg) > 0.2:
         analysis.warnings.append(

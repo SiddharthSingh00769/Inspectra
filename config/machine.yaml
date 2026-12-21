@@ -70,20 +70,13 @@ processing:
   # Every reference and inspection image is resampled to this resolution
   # before CV/AI comparison, so images may come in any pixel size.
   px_per_mm: 40
-  # Images coarser than this are rejected on upload.
+  # Minimum for moving-camera scans only. Whole-board photos use their native scale.
   min_px_per_mm: 20
   # Largest accepted gap between the planned camera position and the one
   # reported with an image (belt overshoot is 0-3 mm), in mm. The plan adds
   # this much extra overlap; uploads whose actual overlap with a neighbour
   # falls below min_overlap are rejected.
   max_position_error_mm: 3
-  # Focus check on golden and inspection photos: the board's sharp detail
-  # (99.5th percentile, inspection/golden_reference.py) must reach this.
-  # The default is 5.0; 3.0 accepts the ESP32-CAM prototype's softer
-  # images. Allowed 1.0 to 20.0 (anything else falls back to 5.0). The
-  # INSPECTRA_MIN_PCB_SHARPNESS environment variable overrides this line;
-  # delete the line to go back to 5.0.
-  min_pcb_sharpness: 3.0
 
 upload:
   max_file_size_mb: 15

@@ -127,7 +127,7 @@ export function KpiCard({
   return (
     <div
       className={cn(
-        "group relative overflow-hidden rounded-2xl bg-card p-4 shadow-sm sm:p-5",
+        "group relative min-w-0 overflow-hidden rounded-2xl bg-card p-2.5 shadow-sm md:p-4 xl:p-5 [@media(max-height:700px)]:p-2",
         className
       )}
     >
@@ -140,21 +140,22 @@ export function KpiCard({
         )}
       />
 
-      <div className="relative flex items-start justify-between gap-3">
+      <div className="relative flex items-center justify-between gap-1">
         <p className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
           {title}
         </p>
-        <div className={cn("flex size-9 items-center justify-center rounded-xl ring-1", style.tile)}>
+        <div className={cn("flex size-6 shrink-0 items-center justify-center rounded-lg ring-1 md:size-8 xl:size-9 [@media(max-height:700px)]:size-5", style.tile)}>
           <Icon className={cn("size-4.5", style.text)} />
         </div>
       </div>
 
-      <p className="relative mt-2 text-3xl font-semibold tabular-nums sm:text-4xl">
-        <CountUp value={value} decimals={decimals} suffix={suffix} />
+      <p className="relative mt-1 text-2xl font-semibold tabular-nums md:text-3xl xl:text-4xl [@media(max-height:700px)]:text-xl">
+        <CountUp value={value} decimals={decimals} />
+        {suffix && <span className="text-base text-muted-foreground">{suffix}</span>}
       </p>
 
       {share !== undefined && (
-        <div className="relative mt-2.5 h-1 overflow-hidden rounded-full bg-foreground/8">
+        <div className="relative mt-2 h-1 overflow-hidden rounded-full bg-foreground/8 max-md:hidden [@media(max-height:550px)]:hidden">
           <div
             className="h-full rounded-full transition-all duration-700"
             style={{ width: `${Math.min(100, Math.max(0, share))}%`, background: style.stroke }}
@@ -163,11 +164,11 @@ export function KpiCard({
       )}
 
       {description && (
-        <p className="relative mt-2 text-xs text-muted-foreground">{description}</p>
+        <p className="relative mt-2 text-xs text-muted-foreground max-md:hidden [@media(max-height:600px)]:hidden">{description}</p>
       )}
 
       {trend && trend.length > 1 && (
-        <Sparkline values={trend} color={style.stroke} className="relative mt-3 -mb-1" />
+        <Sparkline values={trend} color={style.stroke} className="relative mt-3 -mb-1 max-md:hidden [@media(max-height:700px)]:hidden" />
       )}
     </div>
   );

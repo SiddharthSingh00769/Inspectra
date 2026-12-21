@@ -76,6 +76,8 @@ def assert_stage1_fail(response, mocks, board_id, reason_part):
     assert body["inspection_id"] and inspection is not None
     assert inspection["board_id"] == board_id
     assert reason_part in inspection["_identity_failure"]
+    assert body["failure_stage"] == "identification"
+    assert body["failure_reason"] == inspection["_identity_failure"]
     assert inspection["comparison_mode"] == "whole_board" and list(inspection["regions"]) == [1]
     # Linked both ways, as for an identified board.
     assert inspection["identification_id"] == mocks.identification["identification_id"]
@@ -87,19 +89,26 @@ def assert_stage1_fail(response, mocks, board_id, reason_part):
 
 def test_unidentified_photo_becomes_a_fail_inspection():
     response, mocks = post_photo(identification("UNCERTAIN"))
-    assert_stage1_fail(response, mocks, main.UNIDENTIFIED_BOARD_ID, "PCB could not be identified")
+    assert_stage1_fail(response, mocks, main.UNIDENTIFIED_BOARD_ID, "with enough confidence")
     assert response.json()["board_id"] is None
+
+
+def test_existing_identification_reasons_are_available_only_for_fail():
+    reason = "PCB could not be identified (identification is UNKNOWN)"
+    record = {"decision": "FAIL", "review_reasons": [reason]}
+    assert main.failure_details(record) == {"failure_stage": "identification", "failure_reason": reason}
+    assert main.failure_details({**record, "decision": "REVIEW"}) == {}
 
 
 def test_selected_type_identified_as_another_design_fails():
     response, mocks = post_photo(identification("MATCH", "PCB-B"), data={"board_id": "PCB-A"})
-    assert_stage1_fail(response, mocks, "PCB-A", "it was identified as PCB-B")
+    assert_stage1_fail(response, mocks, "PCB-A", "matches PCB-B instead of the selected type PCB-A")
     assert response.json()["board_id"] == "PCB-A"
 
 
 def test_selected_type_not_confirmed_fails():
     response, mocks = post_photo(identification("UNKNOWN"), data={"board_id": "PCB-A"})
-    assert_stage1_fail(response, mocks, "PCB-A", "identification is UNKNOWN")
+    assert_stage1_fail(response, mocks, "PCB-A", "could not be matched to the selected type PCB-A")
 
 
 def test_selected_type_confirmed_runs_the_normal_comparison():
@@ -193,14 +202,14 @@ def rejection(code, message):
 
 
 PHOTO = cv2.imencode(".png", np.full((2000, 3000, 3), 200, np.uint8))[1].tobytes()
-GLARE = "A large highlight obscures the PCB. Diffuse the lighting and retake the photo."
+NO_BOARD = "No clear PCB outline or layout found."
 
 
 def test_photo_check_rejection_becomes_a_fail_inspection():
     response, mocks = post_photo(identification("MATCH", "PCB-A"),
-                                 upload={"side_effect": rejection("glare", GLARE)}, content=PHOTO)
+                                 upload={"side_effect": rejection("board_not_found", NO_BOARD)}, content=PHOTO)
     assert_stage1_fail(response, mocks, main.UNIDENTIFIED_BOARD_ID, "Photo rejected at stage 1")
-    assert GLARE in mocks.inspection["_identity_failure"]
+    assert NO_BOARD in mocks.inspection["_identity_failure"]
     mocks.identify.assert_not_called()
     # The whole photo, scaled down, is the inspection's image.
     assert mocks.inspection["regions"][1]["width_px"] == main.REJECTED_PHOTO_MAX_PX

@@ -22,6 +22,7 @@ import {
 } from "@/components/ui/chart";
 import { resolveImageUrl, type BoardAnalytics } from "@/lib/api";
 import { DEFECT_COLORS } from "@/lib/stats";
+import { decisionCount, SHOW_REVIEW, VISIBLE_DECISIONS } from "@/lib/decisions";
 import { DEFECT_CLASSES, type DefectClass } from "@/types/inspection";
 import type { Board } from "@/types/board";
 import { cn } from "cn";
@@ -94,7 +95,9 @@ export default function AnalyticsPage() {
   const boards = useBoards({ cloud: true });
   const [selected, setSelected] = useState<string>(ALL);
 
-  const items = useMemo(() => data?.boards ?? [], [data]);
+  const items = useMemo(() => (data?.boards ?? []).filter(
+    item => decisionCount(item.pass, item.fail, item.review) > 0
+  ), [data]);
   const current = useMemo(
     () => (selected === ALL ? combine(items) : items.find((item) => item.board_id === selected) ?? combine([])),
     [items, selected],
@@ -108,7 +111,7 @@ export default function AnalyticsPage() {
       <PageHeader
         icon={BarChart3}
         title="Analytics"
-        description="Quality by PCB type: how each design performs, where its defects appear and why boards need review."
+        description="Compare pass rates, defect locations and inspection times by PCB type."
       />
 
       {isLoading ? (
@@ -140,7 +143,7 @@ export default function AnalyticsPage() {
             <DefectMap item={current} board={board} allSelected={selected === ALL} />
             <DefectClasses item={current} />
             <TimeBreakdown item={current} />
-            <ReviewReasons item={current} />
+            {SHOW_REVIEW && <ReviewReasons item={current} />}
           </div>
         </>
       )}
@@ -162,7 +165,7 @@ function ResultsByType({ items, selected, onSelect, name }: {
             <tr className="border-b text-left text-xs text-muted-foreground">
               <th className="py-2 pr-3 font-medium">PCB type</th>
               <th className="py-2 pr-3 text-right font-medium">Inspected</th>
-              <th className="w-[30%] py-2 pr-3 font-medium">PASS · REVIEW · FAIL</th>
+              <th className="w-[30%] py-2 pr-3 font-medium">{VISIBLE_DECISIONS.join(" · ")}</th>
               <th className="py-2 pr-3 text-right font-medium">Yield</th>
               <th className="py-2 pr-3 text-right font-medium">Defects / board</th>
               <th className="py-2 pr-3 font-medium">Most common defect</th>
@@ -172,6 +175,9 @@ function ResultsByType({ items, selected, onSelect, name }: {
           <tbody>
             {items.map((item) => {
               const common = topClass(item);
+              const total = decisionCount(item.pass, item.fail, item.review);
+              const counts = { PASS: item.pass, FAIL: item.fail, REVIEW: item.review };
+              const colors = { PASS: "bg-decision-pass", FAIL: "bg-decision-fail", REVIEW: "bg-decision-review" };
               return (
                 <tr key={item.board_id} onClick={() => onSelect(item.board_id)}
                   className={cn("cursor-pointer border-b border-foreground/5 transition-colors hover:bg-muted/40", selected === item.board_id && "bg-primary/10")}>
@@ -179,16 +185,15 @@ function ResultsByType({ items, selected, onSelect, name }: {
                     <p className="font-medium">{name(item)}</p>
                     <p className="font-mono text-xs text-muted-foreground">{item.board_id}</p>
                   </td>
-                  <td className="py-2.5 pr-3 text-right tabular-nums">{item.inspected}</td>
+                  <td className="py-2.5 pr-3 text-right tabular-nums">{total}</td>
                   <td className="py-2.5 pr-3">
-                    <div className="flex h-2.5 overflow-hidden rounded-full bg-muted" title={`PASS ${item.pass} · REVIEW ${item.review} · FAIL ${item.fail}`}>
-                      <div className="bg-decision-pass" style={{ width: `${percent(item.pass, item.inspected)}%` }} />
-                      <div className="bg-decision-review" style={{ width: `${percent(item.review, item.inspected)}%` }} />
-                      <div className="bg-decision-fail" style={{ width: `${percent(item.fail, item.inspected)}%` }} />
+                    <div className="flex h-2.5 overflow-hidden rounded-full bg-muted"
+                      title={VISIBLE_DECISIONS.map(key => `${key} ${counts[key]}`).join(" · ")}>
+                      {VISIBLE_DECISIONS.map(key => <div key={key} className={colors[key]} style={{ flex: counts[key] }} />)}
                     </div>
-                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">{item.pass} · {item.review} · {item.fail}</p>
+                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">{VISIBLE_DECISIONS.map(key => counts[key]).join(" · ")}</p>
                   </td>
-                  <td className="py-2.5 pr-3 text-right font-semibold tabular-nums">{percent(item.pass, item.inspected)}%</td>
+                  <td className="py-2.5 pr-3 text-right font-semibold tabular-nums">{percent(item.pass, total)}%</td>
                   <td className="py-2.5 pr-3 text-right tabular-nums">{item.inspected ? (item.defects / item.inspected).toFixed(2) : "—"}</td>
                   <td className="py-2.5 pr-3">
                     {common ? (
@@ -283,7 +288,7 @@ function TimeBreakdown({ item }: { item: BoardAnalytics }) {
     { label: "Alignment, decision and saving", value: other, color: "var(--color-chart-4)" },
   ];
   return (
-    <ChartCard title="Where the time goes" description={`Average per inspection, over ${item.timed_inspections} timed inspection(s).`}>
+    <ChartCard className={SHOW_REVIEW ? undefined : "lg:col-span-2"} title="Where the time goes" description={`Average per inspection, over ${item.timed_inspections} timed inspection(s).`}>
       {total == null ? (
         <EmptyState title="No timing data yet" />
       ) : (

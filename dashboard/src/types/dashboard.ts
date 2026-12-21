@@ -1,4 +1,4 @@
-import type { Decision, InspectionStatus } from "./inspection";
+import type { Decision, FailureDetails, InspectionStatus } from "./inspection";
 
 export type MachineState = "ONLINE" | "OFFLINE";
 
@@ -6,7 +6,7 @@ export type MachineState = "ONLINE" | "OFFLINE";
  * Live view of the machine. The backend has no live endpoint,
  * so this is derived from /health and the latest inspection.
  */
-export interface LiveStatus {
+export interface LiveStatus extends FailureDetails {
   machine_status: MachineState;
   /** null when no inspection has run yet. */
   inspection_id: string | null;

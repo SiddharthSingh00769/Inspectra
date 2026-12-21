@@ -164,6 +164,9 @@ class IotLink:
             "inspection_id": inspection["inspection_id"],
             "board_id": inspection.get("board_id"),
             "decision": decision,
+            **({"failure_stage": inspection.get("failure_stage"),
+                "failure_reason": inspection["failure_reason"]}
+               if decision == "FAIL" and inspection.get("failure_reason") else {}),
             # REVIEW boards go to the FAIL tray.
             "tray": "PASS" if decision == "PASS" else "FAIL",
             "completed_at": inspection.get("completed_at"),

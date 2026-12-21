@@ -36,6 +36,7 @@ import { PageHeader } from "@/components/dashboard/QueryState";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Board } from "@/types/board";
+import { SHOW_REVIEW } from "@/lib/decisions";
 
 const selectClass =
   "h-8 rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50 dark:bg-input/30";
@@ -296,7 +297,7 @@ function PhotoRow({
             </p>
           )}
 
-          {response && (
+          {response && !response.failure_reason && (
             <p className="text-xs text-muted-foreground">
               {response.result.result === "MATCH"
                 ? "Identified as "
@@ -389,7 +390,10 @@ function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-xs">
       <DecisionBadge decision={data?.decision ?? null} status={data?.status ?? "inspecting"} />
-      {data?.status === "done" && data.decision === "REVIEW" && data.review_reasons[0] && (
+      {data?.decision === "FAIL" && data.failure_reason && (
+        <span className="text-decision-fail">{data.failure_reason}</span>
+      )}
+      {SHOW_REVIEW && data?.status === "done" && data.decision === "REVIEW" && data.review_reasons[0] && (
         <span className="text-muted-foreground">{data.review_reasons[0]}</span>
       )}
       {data?.status === "error" && <span className="text-decision-fail">{data.error}</span>}

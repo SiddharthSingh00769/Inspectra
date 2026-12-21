@@ -33,22 +33,22 @@ AWS_REGION = os.environ.get(
 )
 
 
-@lru_cache(maxsize=1)
-def client():
+@lru_cache(maxsize=2)
+def client(live: bool = False):
     """The S3 client, created on first use (not at import)."""
 
     return boto3.client(
         "s3",
         region_name=AWS_REGION,
         config=Config(
-            connect_timeout=5,
-            read_timeout=30,
-            retries={"max_attempts": 3, "mode": "standard"},
+            connect_timeout=3 if live else 5,
+            read_timeout=8 if live else 30,
+            retries={"max_attempts": 1 if live else 3, "mode": "standard"},
         ),
     )
 
 
-def upload_file(local_path: str, s3_key: str) -> str:
+def upload_file(local_path: str, s3_key: str, *, live: bool = False) -> str:
     """Upload a local file to the private Inspectra S3 bucket."""
 
     file_path = Path(local_path)
@@ -59,9 +59,11 @@ def upload_file(local_path: str, s3_key: str) -> str:
     # The SDK already retries requests. If its retries are exhausted by a
     # transient connection failure, try the same object again before falling
     # back to the inspection's background retry. Reusing the key is safe.
-    for attempt in range(3):
+    attempts = 1 if live else 3
+    for attempt in range(attempts):
         try:
-            client().upload_file(str(file_path), BUCKET_NAME, s3_key)
+            storage = client(True) if live else client()
+            storage.upload_file(str(file_path), BUCKET_NAME, s3_key)
             return f"s3://{BUCKET_NAME}/{s3_key}"
         except S3_ERRORS as error:
             cause = error
@@ -73,7 +75,7 @@ def upload_file(local_path: str, s3_key: str) -> str:
                     transient = True
                     break
                 cause = cause.__cause__ or cause.__context__
-            if not transient or attempt == 2:
+            if not transient or attempt == attempts - 1:
                 raise RuntimeError(f"S3 upload failed: {error}") from error
             delay = attempt + 1
             logger.warning("S3 connection interrupted uploading %s; retrying in %ss", s3_key, delay)

@@ -18,6 +18,7 @@ import { cn } from "cn";
 import { useInspection } from "@/hooks/use-inspection";
 import { BoardComparison } from "@/components/inspections/BoardComparison";
 import { ApiError } from "@/lib/api";
+import { SHOW_REVIEW, visibleDecision } from "@/lib/decisions";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
@@ -152,6 +153,8 @@ export default function InspectionDetailPage() {
   }
 
   const cvCount = (data.cv_candidates ?? []).length;
+  const decision = visibleDecision(data.decision);
+  const unconfirmed = data.failure_stage === "identification";
   const annotatedImage = data.stitched_image?.image_url ?? data.annotated_preview_url ?? data.annotated_image_urls?.[0];
 
   return (
@@ -165,7 +168,7 @@ export default function InspectionDetailPage() {
           aria-hidden="true"
           className={cn(
             "pointer-events-none absolute inset-0 bg-gradient-to-br via-transparent to-transparent",
-            data.decision ? HERO_GLOW[data.decision] : "from-primary/15"
+            decision ? HERO_GLOW[decision] : "from-primary/15"
           )}
         />
         <CardContent className="relative space-y-6 py-2">
@@ -178,7 +181,8 @@ export default function InspectionDetailPage() {
                 {data.inspection_id}
               </h1>
               <p className="mt-1 text-sm text-muted-foreground">
-                PCB <span className="font-medium text-foreground">{data.board_id}</span>
+                {unconfirmed && data.board_id !== "UNIDENTIFIED" ? "Selected PCB" : "PCB"}{" "}
+                <span className="font-medium text-foreground">{data.board_id}</span>
                 {" · "}
                 {formatDate(data.created_at)}
               </p>
@@ -186,10 +190,20 @@ export default function InspectionDetailPage() {
             <DecisionBadge decision={data.decision} status={data.status} size="lg" />
           </div>
 
+          {data.decision === "FAIL" && data.failure_reason && (
+            <div className="rounded-xl border border-decision-fail/30 bg-decision-fail/10 p-4 text-sm">
+              <p className="flex items-center gap-2 font-semibold text-decision-fail">
+                <TriangleAlert className="size-4" />
+                {unconfirmed ? "PCB identification failed" : "Defect check failed"}
+              </p>
+              <p className="mt-1">{data.failure_reason}</p>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <Stat icon={Images} label={data.comparison_mode === "whole_board" ? "Board image" : "Regions"} value={data.comparison_mode === "whole_board" ? (data.regions_received ? "Received" : "Waiting") : `${data.regions_received} / ${data.total_regions}`} />
-            <Stat icon={Bug} label="AI detections" value={data.defects.length} />
-            <Stat icon={ScanSearch} label="CV differences" value={cvCount} />
+            <Stat icon={Bug} label="AI detections" value={unconfirmed ? "Skipped" : data.defects.length} />
+            <Stat icon={ScanSearch} label="CV differences" value={unconfirmed ? "Skipped" : cvCount} />
             <Stat icon={Split} label="Sorted tray" value={data.sorted_tray ?? "—"} />
           </div>
           <details>
@@ -212,7 +226,7 @@ export default function InspectionDetailPage() {
 
       <SortingCard inspection={data} onChange={() => refetch()} />
 
-      {data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
+      {SHOW_REVIEW && data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
         <div className="rounded-2xl border border-decision-review/30 bg-decision-review/10 p-4">
           <p className="flex items-center gap-2 text-sm font-semibold text-decision-review">
             <TriangleAlert className="size-4" /> Why this board needs review
@@ -229,7 +243,8 @@ export default function InspectionDetailPage() {
         <CardHeader>
           <CardTitle className="text-xl">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
           <p className="text-xs text-muted-foreground">
-            {data.comparison_mode === "whole_board" ? "The saved photo shows AI detections in red and OpenCV differences in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
+            {unconfirmed ? "The PCB type could not be confirmed. CV comparison and AI detection were skipped." :
+              data.comparison_mode === "whole_board" ? "The saved photo shows AI detections in red and OpenCV differences in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
           </p>
         </CardHeader>
         <CardContent>
@@ -255,7 +270,8 @@ export default function InspectionDetailPage() {
             <CardTitle className="text-xl">AI detections</CardTitle>
           </CardHeader>
           <CardContent>
-            <DefectTable defects={data.defects} />
+            {unconfirmed ? <p className="text-sm text-muted-foreground">Skipped because PCB identification failed.</p> :
+              <DefectTable defects={data.defects} />}
           </CardContent>
         </Card>
 

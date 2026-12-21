@@ -125,6 +125,8 @@ def test_model_detection_drives_existing_decision_and_sorting_message():
     assert record["status"] == "done"
     assert record["decision"] == "FAIL"
     assert record["defects"][0]["class"] == "open"
+    assert record["failure_stage"] == "comparison"
+    assert "open" in record["failure_reason"]
     assert record["defects"][0]["bbox_mm"] == pytest.approx([0.25, 0.5, 1, 1.5])
     assert annotate.call_args.args[4][0]["class"] == "open"
     complete_batch.assert_called_once_with("INS-test")
@@ -195,3 +197,5 @@ def test_unrelated_ai_detection_does_not_classify_cv_difference():
     assert record["defects"] == []
     assert len(record["cv_candidates"]) == 1
     assert "not classified" in record["review_reasons"][0]
+    assert record["failure_stage"] == "comparison"
+    assert "OpenCV" in record["failure_reason"]

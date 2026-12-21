@@ -21,10 +21,12 @@ from uuid import uuid4
 import base64
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import os
 import re
+from collections import deque
 from contextlib import contextmanager
 import struct
 import sys
@@ -74,7 +76,6 @@ from inspection.golden_reference import (  # noqa: E402
     GoldenImageError,
     resize_board,
     board_at,
-    check_resolution,
 )
 from inspection.defect_detection import DetectionSettings  # noqa: E402
 from inspection.overview_scanner import (  # noqa: E402
@@ -362,6 +363,7 @@ def upload_stitched_image(inspection: dict) -> dict:
     key = stitched_image_key(inspection_id)
     path = STORAGE_ROOT / key
     previous = inspection.get("stitched_image") or {}
+    waiting_for_verdict = bool(inspection.get("_live_token") and iot_mqtt.link.enabled and not previous)
 
     record = {
         "status": "failed",
@@ -409,7 +411,12 @@ def upload_stitched_image(inspection: dict) -> dict:
 
         if not stored:
             # The saved PNG: upload it (raises unless S3 accepted it).
-            upload_file(str(path), key)
+            if waiting_for_verdict:
+                # Leave time for the verdict within the station's 60 s wait.
+                # Maintenance retries use the normal, longer S3 policy.
+                upload_file(str(path), key, live=True)
+            else:
+                upload_file(str(path), key)
 
         record["image_url"] = file_url(key)
         record["s3_uri"] = f"s3://{s3_client.BUCKET_NAME}/{key}"
@@ -432,7 +439,9 @@ def upload_stitched_image(inspection: dict) -> dict:
         update_live_photo(inspection.get("_live_token"), "upload_failed",
                           decision=inspection.get("decision"), error=record.get("error"))
 
-    if record["status"] == "uploaded" and saved:
+    # When the station is waiting, leave the extra DynamoDB and S3 reads
+    # for the existing maintenance pass in retry_pending_work().
+    if record["status"] == "uploaded" and saved and not waiting_for_verdict:
         cleanup_uploaded_inspection_input(inspection)
 
     return record
@@ -1302,14 +1311,27 @@ def health():
 
 @app.get("/events/inspections")
 async def inspection_events(request: Request):
-    """Notify dashboards about saved results and shared photo batches."""
+    """Stream each photo stage, even when notification wakeups coalesce."""
     async def stream():
         subscription = notifications.subscribe()
         try:
+            cursor = request.headers.get("last-event-id", "")
+            changes = photo_changes(cursor)
             yield ": connected\n\n"
             while not await request.is_disconnected():
+                if changes:
+                    cursor = changes["cursor"]
+                    if changes["reset"]:
+                        yield f"id: {cursor}\nevent: photo-reset\ndata: {json.dumps(changes)}\n\n"
+                    else:
+                        for photo in changes["photos"]:
+                            event_id = photo_cursor(photo["sequence"])
+                            yield f"id: {event_id}\nevent: photo-stage\ndata: {json.dumps(photo)}\n\n"
+                    changes = None
                 try:
                     events = await asyncio.wait_for(subscription[1].get(), timeout=20)
+                    if "photo-progress-updated" in events:
+                        changes = photo_changes(cursor)
                     for event in events:
                         yield f"event: {event}\ndata: changed\n\n"
                 except asyncio.TimeoutError:
@@ -1920,8 +1942,7 @@ def golden_report(analysis: GoldenAnalysis, *, registration_features: Optional[d
     report = {
         "analysis": analysis.to_dict(),
         "board_preview": board_preview(analysis.board_image) if registration_features is None else None,
-        # Largest board the image has detail enough for, and the largest
-        # it shows in the full detail boards are compared at, [w, h] mm.
+        # Legacy detail estimates for clients. Neither limits registration.
         "max_inspectable_mm": [round(v, 1) for v in analysis.max_inspectable_mm(CAMERA)],
         "full_detail_mm": [round(v, 1) for v in analysis.full_detail_mm(CAMERA)],
         "scan_plan": None,
@@ -1972,7 +1993,7 @@ async def analyze_golden(
     checks it against the operator's width and height, without
     registering anything: the board's outline (corners in the image) and
     pixel size, its proportions against the typed size (3 % allowed),
-    its px/mm along each axis (20 px/mm recommended), the scan plan, the
+    its measured px/mm along each axis, the scan plan, the
     features identification will use, and registered designs it
     resembles. A problem with the image or the size is a 422 with what
     to fix; the registration screen shows the rest for the operator to
@@ -3320,13 +3341,33 @@ def comparison_preview(region: dict, matched_ai: list, ppm: float) -> dict:
     return preview
 
 
+def failure_details(inspection: dict) -> dict:
+    """Describe a FAIL, including older records that only stored review_reasons."""
+    if inspection.get("decision") != "FAIL":
+        return {}
+    if inspection.get("failure_reason"):
+        return {"failure_stage": inspection["failure_stage"], "failure_reason": inspection["failure_reason"]}
+
+    reasons = inspection.get("review_reasons") or []
+    if reasons and reasons[0].startswith(("Selected PCB type ", "PCB could not be identified", "Photo rejected at stage 1")):
+        return {"failure_stage": "identification", "failure_reason": reasons[0]}
+
+    classes = sorted({defect["class"].replace("_", " ") for defect in inspection.get("defects", [])
+                      if defect.get("class") and defect.get("confidence", 0) >= fail_threshold(defect["class"])})
+    if classes:
+        reason = "AI detected " + ", ".join(classes) + "."
+    elif inspection.get("cv_candidates"):
+        reason = "OpenCV found differences from the golden reference that the AI could not classify."
+    else:
+        return {}
+    return {"failure_stage": "comparison", "failure_reason": reason}
+
+
 def process_inspection(inspection_id: str):
     """Runs in the background after POST /run returns 202."""
 
     inspection = inspections[inspection_id]
     live_token = inspection.get("_live_token")
-
-    board = inspection.get("_selected_design") or boards[inspection["board_id"]]
 
     region_images = [
         inspection["regions"][region_no]
@@ -3342,10 +3383,13 @@ def process_inspection(inspection_id: str):
         # confirmed, so there is nothing to compare. With no CV result the
         # AI stage is skipped too, and the decision is FAIL below.
         identity_failure = inspection.get("_identity_failure")
+        if inspection.get("failure_stage") == "identification":
+            identity_failure = inspection["failure_reason"]
         if identity_failure:
             cv_result = {"defects": [], "regions": [], "alignment_failures": []}
         else:
             update_live_photo(live_token, "comparing")
+            board = inspection.get("_selected_design") or boards[inspection["board_id"]]
             cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
@@ -3392,7 +3436,11 @@ def process_inspection(inspection_id: str):
 
         total_ms = int((time_module.perf_counter() - total_start) * 1000)
 
-        update_live_photo(live_token, "annotating", decision=decision)
+        failure = ({"failure_stage": "identification", "failure_reason": identity_failure}
+                   if identity_failure else failure_details({
+                       "decision": decision, "defects": matching_ai, "cv_candidates": cv_candidates,
+                   }))
+        update_live_photo(live_token, "annotating", decision=decision, **failure)
         annotation_start = time_module.perf_counter()
         annotated_images = save_annotated_images(
             inspection_id,
@@ -3432,6 +3480,7 @@ def process_inspection(inspection_id: str):
     with STATE_LOCK:
 
         inspection["decision"] = decision
+        inspection.update(failure)
         inspection["review_reasons"] = review_reasons
         inspection["defects"] = ai_defects
         inspection["cv_candidates"] = cv_candidates
@@ -3460,10 +3509,6 @@ def process_inspection(inspection_id: str):
         except Exception:  # noqa: BLE001 - notifications never change inspection results
             logger.exception("Could not notify dashboards of inspection completion")
 
-    # The verdict goes to AWS IoT Core (only when INSPECTRA_IOT_ENABLED=1).
-    # Never raises and never waits: the result stays as it is.
-    iot_mqtt.link.publish_result(inspection)
-
     # Every completed inspection gets its annotated stitched image in S3,
     # with no operator action. Never raises: the result stays as it is.
     upload_stitched_image(inspection)
@@ -3471,6 +3516,11 @@ def process_inspection(inspection_id: str):
     # The batch counts this PCB only now, once its result is saved and its
     # annotated image upload has finished (uploaded or failed).
     complete_photo_batch_item(inspection_id)
+
+    # Release the machine only after the initial upload has a recorded
+    # outcome. Storage failure does not change the verdict. Background
+    # retries must never publish a second sorting command.
+    iot_mqtt.link.publish_result(inspection)
 
 
 def tray_for(decision: str) -> str:
@@ -3512,9 +3562,10 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
         # CV compares every region with its golden reference, so all
         # references must be there before the run starts.
         # A stage 1 FAIL (_identity_failure) may have no registered design.
-        if inspection["board_id"] not in boards and not inspection.get("_identity_failure"):
+        if (inspection["board_id"] not in boards and not inspection.get("_identity_failure")
+                and inspection.get("failure_stage") != "identification"):
             raise HTTPException(409, "The PCB registration is no longer available.")
-        board = inspection.get("_selected_design") or boards[inspection["board_id"]]
+        board = inspection.get("_selected_design") or boards.get(inspection["board_id"])
 
         missing = [] if inspection.get("comparison_mode") == "whole_board" else [
             region_no
@@ -3585,7 +3636,6 @@ def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None, *, m
     if degrees:
         mapped.warnings.append(f"Rotated photo {degrees} degrees clockwise to match the golden board")
 
-    check_resolution(mapped, CAMERA, warn_only=True)
     golden = board.get("golden") or {}
     # Legacy PNGs are already resampled to the canonical grid. Preserve that
     # grid so an identical upload takes the same single interpolation step.
@@ -3605,6 +3655,39 @@ _photo_progress_lock = threading.Lock()
 # older operations cannot overwrite a newer one when they finish later.
 _live_photo: dict = {}
 _live_photo_lock = threading.Lock()
+_overlapping_photos: dict[str, dict] = {}
+_terminal_phases = {"done", "upload_failed", "error", "not_identified"}
+_photo_stream = uuid4().hex
+_photo_sequence = 0
+_photo_events: deque[dict] = deque(maxlen=512)
+
+
+def photo_cursor(sequence: int) -> str:
+    return f"{_photo_stream}:{sequence}"
+
+
+def record_photo_event(photo: dict):
+    """Called under _live_photo_lock. Each entry is a complete, immutable snapshot."""
+    global _photo_sequence
+    _photo_sequence += 1
+    _photo_events.append({**photo, "sequence": _photo_sequence})
+
+
+@app.get("/photo-progress/live/events")
+def photo_changes(after: str = ""):
+    """Replay missed stages. A fresh page or expired cursor starts at the current PCB."""
+    with _live_photo_lock:
+        cursor = photo_cursor(_photo_sequence)
+        stream, _, number = after.partition(":")
+        sequence = int(number) if re.fullmatch(r"[0-9]{1,18}", number) else -1
+        oldest = _photo_events[0]["sequence"] if _photo_events else _photo_sequence + 1
+        reset = stream != _photo_stream or not oldest - 1 <= sequence <= _photo_sequence
+        if reset:
+            photos = [dict(_live_photo)] if _live_photo else []
+        else:
+            count = _photo_sequence - sequence
+            photos = list(_photo_events)[-count:] if count else []
+        return {"cursor": cursor, "reset": reset, "photos": photos}
 
 
 def notify_live_photo():
@@ -3616,11 +3699,15 @@ def notify_live_photo():
 
 def begin_live_photo(token: str, board_id: Optional[str]):
     with _live_photo_lock:
+        # Keep in-flight snapshots independently of the bounded replay log.
+        if _live_photo and _live_photo["phase"] not in _terminal_phases:
+            _overlapping_photos[_live_photo["token"]] = dict(_live_photo)
         _live_photo.clear()
         _live_photo.update({"token": token, "phase": "identifying",
                             "identification_method": "selected" if board_id else "automatic",
                             "board_id": board_id, "inspection_id": None,
                             "decision": None, "error": None})
+        record_photo_event(_live_photo)
     notify_live_photo()
 
 
@@ -3628,11 +3715,19 @@ def update_live_photo(token: Optional[str], phase: str, **details):
     if not token:
         return
     with _live_photo_lock:
-        if _live_photo.get("token") != token:
-            return
+        photo = _live_photo
+        if photo.get("token") != token:
+            # A second submission can arrive before the first one finishes.
+            # Finish its stream without replacing the newest snapshot.
+            photo = _overlapping_photos.get(token)
+            if photo is None:
+                return
         if phase == "error":
-            details.setdefault("error_phase", _live_photo.get("phase"))
-        _live_photo.update(phase=phase, **details)
+            details.setdefault("error_phase", photo.get("phase"))
+        photo.update(phase=phase, **details)
+        record_photo_event(photo)
+        if phase in _terminal_phases:
+            _overlapping_photos.pop(token, None)
     notify_live_photo()
 
 
@@ -3736,6 +3831,7 @@ def get_photo_progress(token: str):
 
 @app.post("/inspections/from-photo", dependencies=[Depends(board_access)])
 async def inspect_from_photo(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     width_mm: Optional[float] = Form(default=None),
@@ -3751,11 +3847,25 @@ async def inspect_from_photo(
     begin_live_photo(progress_token, board_id)
     set_photo_progress(progress_token, "identifying")
     try:
-        return await run_in_threadpool(
+        response = await run_in_threadpool(
             lambda: asyncio.run(_inspect_from_photo(
                 background_tasks, file, width_mm, height_mm, board_id, progress_token, batch_id, batch_item
             ))
         )
+        # This firmware requires a legacy acknowledgement to wait for MQTT.
+        # For an accepted stage-1 FAIL the comparison was skipped. Preserve
+        # the actual identification in storage and never report a false MATCH.
+        if (board_id and request.headers.get("content-type") ==
+                "multipart/form-data; boundary=----InspectraESP32Boundary"
+                and response.get("board_id") == board_id and response.get("inspection_id")):
+            result = response["result"]
+            if (response.get("failure_stage") == "identification" and response.get("failure_reason")
+                    and result.get("method") != "photo check"):
+                response["result"] = {**result, "result": "SKIPPED", "verification": "FAILED",
+                                      "identification_result": result["result"]}
+            elif response.get("resolved_board_id") == board_id and result["result"] == "MATCH":
+                response["result"] = {**result, "result": "SKIPPED", "verification": "MATCH"}
+        return response
     except Exception as exc:
         set_photo_progress(progress_token, "error")
         update_live_photo(progress_token, "error", error=str(exc))
@@ -3794,9 +3904,11 @@ def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: di
                                  whole_board=True, selected_design=design)
     inspection_id = created["inspection_id"]
     inspection = inspections[inspection_id]
+    failure = {"failure_stage": "identification", "failure_reason": reason}
     with STATE_LOCK:
         inspection["identification_id"] = identification["identification_id"]
         inspection["_identity_failure"] = reason
+        inspection.update(failure)
         inspection["_live_token"] = progress_token
         identification["inspection_id"] = inspection_id
     save_record("identification", identification)
@@ -3811,12 +3923,13 @@ def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: di
 
     set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=inspection_id)
     update_live_photo(progress_token, "starting_inspection", inspection_id=inspection_id,
-                      identification_result=result_dict.get("result"))
+                      identification_result=result_dict.get("result"), **failure)
     link_photo_batch_item(inspection_id, batch_id, batch_item)
     run_inspection(inspection_id, background_tasks)
 
     return {
         **identification_response(identification),
+        **failure,
         "board_preview": board_preview(board_image),
         "photo": photo,
         "inspection_id": inspection_id,
@@ -3920,11 +4033,6 @@ async def _inspect_from_photo(
                     raise
                 photo_rejection = str(again.__cause__)
         else:
-            # Old logic, kept for reference: every photo check rejection
-            # (no board found, cut off, blurred, glare, ...) was a 422 and
-            # the photo stopped at stage 1 with no inspection:
-            # raise
-            # New: the board is inspected as FAIL with the check's reason.
             photo_rejection = str(cause)
         if photo_rejection is not None:
             rejected_image = await rejected_photo_image(file)
@@ -3979,16 +4087,14 @@ async def _inspect_from_photo(
         identity_failure = f"Photo rejected at stage 1: {photo_rejection}"
     elif board_id is not None:
         if size_mismatch:
-            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
-                                f"its proportions differ from {board_id}'s registered size")
+            identity_failure = f"The board's proportions differ from the selected PCB type {board_id}."
         elif result.result != "MATCH":
-            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
-                                f"identification is {result.result}")
+            identity_failure = f"The incoming PCB could not be matched to the selected type {board_id}."
         elif result.board_id != board_id:
-            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
-                                f"it was identified as {result.board_id}")
+            identity_failure = f"The incoming PCB matches {result.board_id} instead of the selected type {board_id}."
     elif result.result != "MATCH":
-        identity_failure = f"PCB could not be identified (identification is {result.result})"
+        identity_failure = ("No registered golden reference matched this PCB." if result.result == "UNKNOWN"
+                            else "No registered golden reference matched this PCB with enough confidence.")
     confirmed = board_id is not None and identity_failure is None
 
     identification_id = f"IDN-{uuid4().hex[:12].upper()}"
@@ -4161,6 +4267,7 @@ def get_inspection(inspection_id: str):
         "regions_received": inspection["regions_received"],
         "total_regions": inspection["total_regions"],
         "decision": inspection["decision"],
+        **failure_details(inspection),
         "defects": inspection["defects"],
         "review_reasons": inspection["review_reasons"],
         "cv_candidates": inspection["cv_candidates"],
@@ -4255,6 +4362,7 @@ def get_inspections(
             "inspection_id": item["inspection_id"],
             "board_id": item["board_id"],
             "decision": item["decision"],
+            **failure_details(item),
             "status": item["status"],
             "defect_count": len(item["defects"]),
             "model_version": item["model_version"],

@@ -6,6 +6,18 @@ from botocore.exceptions import ClientError, ConnectionClosedError
 from backend.aws import s3_client
 
 
+def test_live_upload_leaves_long_retries_to_maintenance(tmp_path):
+    image = tmp_path / "annotated.png"
+    image.write_bytes(b"annotated image")
+    client = Mock()
+    client.upload_file.side_effect = ConnectionClosedError(endpoint_url="https://s3.example")
+    with patch.object(s3_client, "client", return_value=client) as factory:
+        with pytest.raises(RuntimeError, match="S3 upload failed"):
+            s3_client.upload_file(str(image), "inspections/example.png", live=True)
+    factory.assert_called_once_with(True)
+    client.upload_file.assert_called_once()
+
+
 def test_upload_retries_a_closed_connection_with_the_same_object(tmp_path):
     image = tmp_path / "annotated.png"
     image.write_bytes(b"annotated image")

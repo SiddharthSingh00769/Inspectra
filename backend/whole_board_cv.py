@@ -15,7 +15,7 @@ def locate_photo(frame, camera, width, height, confidence, calibration, allow_tu
         try:
             return analyse_golden(frame, camera, width, height, min_confidence=confidence,
                                   allow_turns=turns, calibration=calibration,
-                                  design_aspect=design_aspect, warn_only=True)
+                                  design_aspect=design_aspect)
         except GoldenImageError as exc:
             if turns or not allow_turns or exc.code != "size_mismatch":
                 raise

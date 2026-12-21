@@ -7,6 +7,7 @@ import { PageHeader } from "@/components/dashboard/QueryState";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { SHOW_REVIEW } from "@/lib/decisions";
 import { ACCEPTED_EXTENSIONS, validateImageFile } from "@/lib/image-validation";
 
 const LAB = "http://127.0.0.1:8011";
@@ -61,13 +62,13 @@ function Results({ report }: { report: Report }) {
   const modal = useRef<HTMLDialogElement>(null);
   const stage = report.stages[index];
   const verdict = report.status === "No differences found" ? "PASS" :
-    report.status === "Differences found" ? "FAIL" : "REVIEW";
+    report.status === "Differences found" ? "FAIL" : SHOW_REVIEW ? "REVIEW" : null;
   const color = verdict === "PASS" ? "text-decision-pass" :
     verdict === "FAIL" ? "text-decision-fail" : "text-decision-review";
   return (
     <Card className="px-5">
       <div className="flex flex-wrap items-center justify-between gap-2" role="status">
-        <h2 className={`text-lg font-semibold ${color}`}>OpenCV · {verdict}</h2>
+        <h2 className={`text-lg font-semibold ${color}`}>OpenCV{verdict && ` · ${verdict}`}</h2>
         <span className="font-mono text-muted-foreground">{report.elapsed} ms including previews</span>
       </div>
       {report.message && <p className="rounded-lg bg-decision-review/10 p-3 text-sm text-decision-review">
@@ -79,7 +80,7 @@ function Results({ report }: { report: Report }) {
         <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3">
           {Object.entries(report.metrics).map(([name, value]) => (
             <div key={name} className="rounded-xl bg-foreground/5 p-3">
-              <dt className="text-muted-foreground">{name}</dt>
+              <dt className="text-muted-foreground">{name === "Colour review limit" ? "Colour tolerance" : name}</dt>
               <dd className="mt-1 font-mono text-sm font-semibold">{value}</dd>
             </div>
           ))}
@@ -99,7 +100,7 @@ function Results({ report }: { report: Report }) {
             Yellow boxes highlight changes that remain after checking for blur and small shifts.
             {report.metrics["Persistent changes"] !== report.metrics.Candidates &&
               " Check All candidates for other possible defects, including fine details."}
-            {" "}Shape hints are estimates. Unconfirmed changes alone require review in enhanced mode.
+            {" "}Shape hints are estimates. Check unconfirmed changes manually in enhanced mode.
           </p>
         )}
         <div className="grid gap-4 md:grid-cols-2">
@@ -114,7 +115,7 @@ function Results({ report }: { report: Report }) {
           ))}
         </div>
         {report.metrics["Colour review limit"] && <p className="text-muted-foreground">
-          The colour review limit adapts to noise outside suspected changes. It only affects review. The defect threshold stays independent.
+          The colour tolerance adapts to noise outside suspected changes. The defect threshold stays independent.
         </p>}
         <p className="text-muted-foreground">Click a preview to zoom. Cropping and rectification run together. Stage times exclude preview encoding. SSIM measures structural similarity after pre-processing, where 1 is identical.</p>
         <dialog ref={modal} className="fixed m-auto w-[95vw] max-w-none rounded-xl border bg-card text-foreground backdrop:bg-black/80">
@@ -218,7 +219,7 @@ export default function OpenCVLab() {
               </label>
             </div>
             <p className="text-muted-foreground">Use the actual PCB dimensions. Presets resize both photos before cropping, preserving their proportions. They simulate resolution only.</p>
-            <p className="text-muted-foreground">The colour review limit adapts at every resolution, including original size. The lab keeps the base limit when it cannot reliably estimate noise.</p>
+            <p className="text-muted-foreground">The colour tolerance adapts at every resolution, including original size. The lab keeps the base limit when it cannot reliably estimate noise.</p>
             <label className="flex items-start gap-3 rounded-xl border p-3">
               <input type="checkbox" className="mt-1" checked={options.enhanced}
                 onChange={e => change({...options, enhanced:e.target.checked})} />

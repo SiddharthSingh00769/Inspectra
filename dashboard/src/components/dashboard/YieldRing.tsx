@@ -6,14 +6,14 @@ import { cn } from "cn";
 import { CountUp } from "@/components/dashboard/Motion";
 import { DECISION_COLORS, percent } from "@/lib/stats";
 import type { Decision } from "@/types/inspection";
+import { VISIBLE_DECISIONS as ORDER } from "@/lib/decisions";
 
-const ORDER: Decision[] = ["PASS", "REVIEW", "FAIL"];
 const RADIUS = 42;
 const CIRCUMFERENCE = 2 * Math.PI * RADIUS;
 const GAP = 1.2; // gap between segments, in % of the ring
 
 /**
- * Donut of PASS / REVIEW / FAIL. The centre shows the pass rate, or the
+ * Donut of visible decisions. The centre shows the pass rate, or the
  * share of the segment (or legend row) under the pointer.
  */
 export function YieldRing({
@@ -38,8 +38,8 @@ export function YieldRing({
   }));
 
   return (
-    <div className={cn("flex flex-col items-center gap-5 sm:flex-row sm:gap-7", className)}>
-      <div className="relative size-44 shrink-0">
+    <div className={cn("flex size-full items-center justify-center gap-3 [container-type:size] min-[34rem]:flex-col [@media(max-height:500px)]:gap-1", className)}>
+      <div className="relative size-[min(100cqh,36cqw)] shrink-0 min-[34rem]:size-[min(100cqw,calc(100cqh-5.5rem),18rem)] [@media(max-height:500px)]:size-[min(100cqw,calc(100cqh-3.5rem))]">
         <svg viewBox="0 0 100 100" className="size-full -rotate-90">
           <circle
             cx="50"
@@ -69,16 +69,16 @@ export function YieldRing({
           ))}
         </svg>
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-          <span className="text-3xl font-semibold" style={{ color: DECISION_COLORS[focus] }}>
+          <span className="text-[clamp(1rem,7cqw,1.5rem)] font-semibold md:text-[clamp(1rem,min(12cqw,10cqh),2.75rem)]" style={{ color: DECISION_COLORS[focus] }}>
             <CountUp value={percent(counts[focus], total)} suffix="%" />
           </span>
-          <span className="text-xs tracking-wide text-muted-foreground uppercase">
+          <span className="text-[0.625rem] tracking-wide text-muted-foreground uppercase md:text-xs [@media(max-height:650px)]:hidden">
             {focus === "PASS" ? "pass rate" : focus.toLowerCase()}
           </span>
         </div>
       </div>
 
-      <ul className="w-full space-y-1.5">
+      <ul className="w-full min-w-0 max-w-xs space-y-1">
         {ORDER.map((key) => (
           <li key={key}>
             <button
@@ -88,7 +88,7 @@ export function YieldRing({
               onFocus={() => setActive(key)}
               onBlur={() => setActive(null)}
               className={cn(
-                "flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left text-sm transition-colors",
+                "flex w-full items-center gap-2 rounded-lg px-1.5 py-1.5 text-left text-xs transition-colors lg:text-sm [@media(max-height:500px)]:py-0.5",
                 active === key ? "bg-foreground/6" : "hover:bg-foreground/4"
               )}
             >

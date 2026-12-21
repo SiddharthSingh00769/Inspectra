@@ -65,8 +65,13 @@ export interface Timings {
   total_inspection_ms?: number;
 }
 
+export interface FailureDetails {
+  failure_stage?: "identification" | "comparison";
+  failure_reason?: string;
+}
+
 /** GET /inspections/{id} */
-export interface InspectionDetail {
+export interface InspectionDetail extends FailureDetails {
   inspection_id: string;
   comparison_mode?: "whole_board" | "regions";
   identification_id?: string | null;
@@ -75,7 +80,7 @@ export interface InspectionDetail {
   regions_received: number;
   total_regions: number;
   decision: Decision | null;
-  /** Why the decision is REVIEW; empty otherwise. */
+  /** Additional review notes, including reasons stored by older inspections. */
   review_reasons: string[];
   defects: Defect[];
   cv_candidates: CVCandidate[];
@@ -152,7 +157,7 @@ export interface SortingResponse {
 }
 
 /** One row of GET /inspections */
-export interface InspectionSummary {
+export interface InspectionSummary extends FailureDetails {
   inspection_id: string;
   board_id: string;
   decision: Decision | null;
@@ -207,7 +212,7 @@ export interface IdentificationResult {
 }
 
 /** POST /inspections/from-photo */
-export interface PhotoInspectionResponse {
+export interface PhotoInspectionResponse extends FailureDetails {
   identification_id: string;
   source: "photo";
   result: IdentificationResult;

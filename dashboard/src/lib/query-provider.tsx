@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { usePathname } from "next/navigation";
 
 import { API_URL, getCurrentPhotoBatch, USE_MOCKS } from "@/lib/api";
+import { photoPlayback } from "@/lib/photo-playback";
 
 function PhotoBatchWatcher() {
   useQuery({
@@ -56,7 +57,12 @@ export function QueryProvider({
     source.addEventListener("inspection-completed", refresh);
     source.addEventListener("open", refresh);
     source.addEventListener("photo-batch-updated", refreshBatch);
-    source.addEventListener("photo-progress-updated", refreshLivePhoto);
+    source.addEventListener("photo-stage", (event) => {
+      photoPlayback.receive({ cursor: event.lastEventId, reset: false, photos: [JSON.parse(event.data)] });
+    });
+    source.addEventListener("photo-reset", (event) => {
+      photoPlayback.receive(JSON.parse(event.data));
+    });
     source.addEventListener("open", refreshBatch);
     source.addEventListener("open", refreshLivePhoto);
     return () => source.close();

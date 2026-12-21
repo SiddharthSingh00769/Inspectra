@@ -144,7 +144,7 @@ export interface GoldenReport {
   analysis: GoldenAnalysis;
   /** JPEG data URL of the board as found (cut out, straightened). */
   board_preview: string;
-  /** Largest board the image has enough detail for, [width, height] mm. */
+  /** Legacy size estimate at the scan resolution, [width, height] mm. */
   max_inspectable_mm: [number, number];
   /** Largest board it shows in full inspection detail, [width, height] mm. */
   full_detail_mm: [number, number];

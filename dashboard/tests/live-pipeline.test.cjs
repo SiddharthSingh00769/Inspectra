@@ -6,11 +6,15 @@ const test = require("node:test");
 const vm = require("node:vm");
 const ts = require("typescript");
 
-const source = readFileSync(path.join(__dirname, "../src/lib/live-pipeline.ts"), "utf8");
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
-const context = { exports: {} };
-vm.runInNewContext(js, context);
-const { sharedPipelineSteps, pipelineDisplay } = context.exports;
+function loadLibrary(file, dependencies = {}) {
+  const source = readFileSync(path.join(__dirname, "../src/lib", file), "utf8");
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+  const context = { exports: {}, require: (name) => dependencies[name] };
+  vm.runInNewContext(js, context);
+  return context.exports;
+}
+const decisions = loadLibrary("decisions.ts");
+const { sharedPipelineSteps, pipelineDisplay } = loadLibrary("live-pipeline.ts", { "@/lib/decisions": decisions });
 
 const photo = {
   token: "token", phase: "identifying", identification_method: "automatic",
@@ -33,10 +37,26 @@ test("all stages complete only after confirmed cloud upload", () => {
   const uploading = sharedPipelineSteps({ ...photo, phase: "uploading", decision: "PASS" });
   assert.equal(uploading[4].state, "active");
   assert.equal(uploading[5].state, "pending");
-  for (const decision of ["PASS", "FAIL", "REVIEW"]) {
+  for (const decision of ["PASS", "FAIL"]) {
     const done = sharedPipelineSteps({ ...photo, phase: "done", decision });
     assert.equal(done.filter((step) => step.state === "done").length, 6);
     assert.match(done[5].detail, new RegExp(decision));
+  }
+});
+
+test("only PASS and FAIL are shown, without changing historical decisions", () => {
+  assert.deepEqual([...decisions.VISIBLE_DECISIONS], ["PASS", "FAIL"]);
+  const inspections = ["PASS", "REVIEW", "FAIL", null].map(decision => ({ decision }));
+  const history = decisions.visibleHistory({ total: 4, inspections });
+  assert.equal(history.total, 3);
+  assert.deepEqual(history.inspections.map(item => item.decision), ["PASS", "FAIL", null]);
+  assert.equal(inspections[1].decision, "REVIEW");
+  assert.equal(decisions.decisionCount(7, 3, 2), 10);
+  assert.equal(decisions.visibleDecision("REVIEW"), null);
+  for (const phase of ["annotating", "uploading", "done"]) {
+    const steps = sharedPipelineSteps({ ...photo, phase, decision: "REVIEW" });
+    for (const step of steps) assert.doesNotMatch(step.detail, /\b(REVIEW|PASS|FAIL)\b/i);
+    if (phase === "done") assert.equal(steps.every(step => step.state === "done"), true);
   }
 });
 
@@ -53,9 +73,32 @@ test("errors stay on the stage that actually failed", () => {
   assert.equal(unknown[1].state, "pending");
 });
 
-test("selected board explains that identification was skipped", () => {
+test("selected boards are still verified", () => {
   const steps = sharedPipelineSteps({ ...photo, identification_method: "selected" });
-  assert.match(steps[0].detail, /identification skipped/);
+  assert.match(steps[0].detail, /Verify the selected PCB type/);
+});
+
+test("identification failures finish as FAIL and never show comparison as running", () => {
+  for (const method of ["automatic", "selected"]) {
+    const reason = method === "selected" ? "Incoming board matches another type." : "No registered golden reference matched this PCB.";
+    const failed = { ...photo, identification_method: method, failure_stage: "identification", failure_reason: reason };
+    for (const phase of ["starting_inspection", "deciding", "annotating", "saving_result", "uploading", "done"]) {
+      const steps = sharedPipelineSteps({ ...failed, phase, decision: "FAIL" });
+      assert.equal(steps[1].skipped, true);
+      assert.equal(steps[2].skipped, true);
+      assert.equal(steps[2].state, "done");
+      assert.equal(steps[3].detail, reason);
+      assert.equal(steps[3].state, ["uploading", "done"].includes(phase) ? "done" : "active");
+      if (phase === "done") assert.match(steps[5].detail, /FAIL/);
+    }
+  }
+});
+
+test("a defect failure preserves the comparison stage and its own reason", () => {
+  const steps = sharedPipelineSteps({ ...photo, phase: "done", decision: "FAIL",
+    failure_stage: "comparison", failure_reason: "AI detected open." });
+  assert.equal(steps[2].skipped, false);
+  assert.equal(steps[3].detail, "AI detected open.");
 });
 
 test("fast stages catch up in order while showing the actual upload stage", () => {
