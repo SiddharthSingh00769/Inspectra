@@ -28,8 +28,11 @@ Width is along the camera travel (the image's horizontal axis), as in
 registration.
 """
 
+import logging
 import math
+import os
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import product
 from typing import NamedTuple, Optional
 
@@ -38,7 +41,9 @@ import numpy as np
 
 from inspection.board_boundary import estimate_boundary, straighten
 from inspection.calibration import CameraCalibration, undistort
-from inspection.scan_plan import CameraConfig
+from inspection.scan_plan import DEFAULT_CONFIG_PATH, CameraConfig, load_config
+
+logger = logging.getLogger(__name__)
 
 # The typed width and height must match the board's proportions in the
 # image this well: |image_ratio - pcb_ratio| / pcb_ratio <= 3 %.
@@ -62,6 +67,14 @@ MAX_ANGLE_DEG = 8.0
 # side, in mm. Only its proportions matter (identification compares both
 # images at the design's size), so any value works.
 PROVISIONAL_LONG_SIDE_MM = 100.0
+# Focus check (_check_sharpness): the 99.5th percentile of the board's
+# fine detail must reach this. Set by INSPECTRA_MIN_PCB_SHARPNESS, else
+# processing.min_pcb_sharpness in config/machine.yaml, else the default.
+# A value outside the accepted range, or not a number, falls back to the
+# default, so a typo can never switch the check off.
+DEFAULT_MIN_PCB_SHARPNESS = 5.0
+MIN_PCB_SHARPNESS_RANGE = (1.0, 20.0)
+MIN_PCB_SHARPNESS_ENV = "INSPECTRA_MIN_PCB_SHARPNESS"
 
 
 class GoldenImageError(ValueError):
@@ -541,6 +554,45 @@ def _rectify(image, corners, angle, rectangularity, *, edge_coordinates=False):
     }
 
 
+def min_pcb_sharpness() -> float:
+    """The focus threshold _check_sharpness uses (see DEFAULT_MIN_PCB_SHARPNESS)."""
+    raw = os.environ.get(MIN_PCB_SHARPNESS_ENV, "").strip()
+    if raw:
+        return _valid_sharpness(raw, MIN_PCB_SHARPNESS_ENV)
+    return _configured_sharpness(os.environ.get("INSPECTRA_CONFIG") or str(DEFAULT_CONFIG_PATH))
+
+
+@lru_cache(maxsize=8)
+def _configured_sharpness(path: str) -> float:
+    try:
+        value = (load_config(path).get("processing") or {}).get("min_pcb_sharpness")
+    except Exception as exc:  # unreadable config: keep the strict default
+        logger.warning("Could not read min_pcb_sharpness from %s (%s); using %.1f",
+                       path, exc, DEFAULT_MIN_PCB_SHARPNESS)
+        return DEFAULT_MIN_PCB_SHARPNESS
+    if value is None:
+        return DEFAULT_MIN_PCB_SHARPNESS
+    if not isinstance(value, (bool, int, float, str)):
+        value = repr(value)
+    return _valid_sharpness(value, f"processing.min_pcb_sharpness in {path}")
+
+
+@lru_cache(maxsize=8)
+def _valid_sharpness(value, source: str) -> float:
+    """value as a threshold, or the default (logged once) when it is invalid."""
+    low, high = MIN_PCB_SHARPNESS_RANGE
+    try:
+        threshold = float(value)
+    except (TypeError, ValueError):
+        threshold = math.nan
+    if isinstance(value, bool) or not low <= threshold <= high:  # NaN fails too
+        logger.warning("Ignoring invalid PCB sharpness threshold %r from %s (allowed %.1f to %.1f); using %.1f",
+                       value, source, low, high, DEFAULT_MIN_PCB_SHARPNESS)
+        return DEFAULT_MIN_PCB_SHARPNESS
+    logger.info("PCB sharpness threshold %.2f from %s", threshold, source)
+    return threshold
+
+
 def _check_sharpness(board):
     """Look for focused detail inside the native crop, excluding the outer edge."""
     gray = cv2.cvtColor(board, cv2.COLOR_BGR2GRAY)
@@ -552,8 +604,14 @@ def _check_sharpness(board):
     if inside.size < 64:
         raise GoldenImageError("low_resolution", "Too few board pixels to check focus")
     detail = cv2.absdiff(inside, cv2.GaussianBlur(inside, (0, 0), 1.5))
-    if np.percentile(detail, 99.5) < 5:
-        raise GoldenImageError("blurred", "Too little sharp detail on the PCB. Check focus and lighting and retake the photo.")
+    sharpness = float(np.percentile(detail, 99.5))
+    required = min_pcb_sharpness()
+    if sharpness < required:
+        raise GoldenImageError(
+            "blurred",
+            f"Too little sharp detail on the PCB (sharpness {sharpness:.2f}, required {required:.2f}). "
+            "Check focus and lighting and retake the photo.",
+        )
     # Large saturated patches cannot be restored by brightness correction.
     # Detect the loss of detail without erasing individual shiny pads.
     saturated = (inside >= 250).astype(np.uint8)
