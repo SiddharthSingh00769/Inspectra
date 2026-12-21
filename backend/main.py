@@ -1781,7 +1781,8 @@ def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=Non
         analysis.source_jpeg = contents[:2] == b"\xff\xd8"
         return analysis
     except GoldenImageError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        # "from exc" keeps exc.code readable by callers (size_mismatch).
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def design_features(analysis: GoldenAnalysis) -> tuple[DesignProfile, dict]:
@@ -3336,8 +3337,15 @@ def process_inspection(inspection_id: str):
         total_start = time_module.perf_counter()
 
         cv_start = time_module.perf_counter()
-        update_live_photo(live_token, "comparing")
-        cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
+        # Stage 1 FAIL (fail_unconfirmed_photo): the PCB type is not
+        # confirmed, so there is nothing to compare. With no CV result the
+        # AI stage is skipped too, and the decision is FAIL below.
+        identity_failure = inspection.get("_identity_failure")
+        if identity_failure:
+            cv_result = {"defects": [], "regions": [], "alignment_failures": []}
+        else:
+            update_live_photo(live_token, "comparing")
+            cv_result = cv_inspect(region_images, board, inspection.get("comparison_mode") == "whole_board")
         cv_ms = int((time_module.perf_counter() - cv_start) * 1000)
 
         # Raw OpenCV candidates are kept separate from classified defects.
@@ -3369,6 +3377,8 @@ def process_inspection(inspection_id: str):
             matching_ai, cv_candidates, alignment_failures,
             cv_result.get("reference_mismatches"),
         )
+        if identity_failure:
+            decision, review_reasons = "FAIL", [identity_failure]
 
         if inspection.get("comparison_mode") == "whole_board" and cv_result["regions"]:
             try:
@@ -3500,7 +3510,8 @@ def run_inspection(inspection_id: str, background_tasks: BackgroundTasks):
 
         # CV compares every region with its golden reference, so all
         # references must be there before the run starts.
-        if inspection["board_id"] not in boards:
+        # A stage 1 FAIL (_identity_failure) may have no registered design.
+        if inspection["board_id"] not in boards and not inspection.get("_identity_failure"):
             raise HTTPException(409, "The PCB registration is no longer available.")
         board = inspection.get("_selected_design") or boards[inspection["board_id"]]
 
@@ -3750,6 +3761,67 @@ async def inspect_from_photo(
         raise
 
 
+# board_id of an inspection whose board no registered design matched.
+UNIDENTIFIED_BOARD_ID = "UNIDENTIFIED"
+
+
+def fail_unconfirmed_photo(background_tasks: BackgroundTasks, identification: dict,
+                           analysis: GoldenAnalysis, result_dict: dict, selected: Optional[dict],
+                           reason: str, progress_token: Optional[str],
+                           batch_id: Optional[str], batch_item: Optional[int]) -> dict:
+    """
+    Stage 1 could not confirm the PCB type of a photo: the board was not
+    identified (selected None), or it is not the selected type. An
+    inspection is created as usual, with the board as found in the photo
+    as its image, and run_inspection takes it straight to the result
+    stage as FAIL with the reason (process_inspection skips the
+    comparison and the AI). Saving, notifications, the MQTT result and
+    sorting then work as for any other FAIL.
+    """
+
+    if selected is not None:
+        design = selected
+    else:
+        # No design: the plan follows the board's proportions in the photo.
+        width, height = analysis.provisional_size()
+        design = {"board_id": UNIDENTIFIED_BOARD_ID, "width_mm": width, "height_mm": height}
+
+    created = _create_inspection(InspectionCreate(board_id=design["board_id"]),
+                                 whole_board=True, selected_design=design)
+    inspection_id = created["inspection_id"]
+    inspection = inspections[inspection_id]
+    with STATE_LOCK:
+        inspection["identification_id"] = identification["identification_id"]
+        inspection["_identity_failure"] = reason
+        inspection["_live_token"] = progress_token
+        identification["inspection_id"] = inspection_id
+    save_record("identification", identification)
+
+    ok, encoded = cv2.imencode(".png", analysis.board_image)
+    if not ok:
+        raise HTTPException(status_code=500, detail="Could not encode the board image")
+    add_region_image(
+        inspection, 1, 0, encoded.tobytes(), ".png", time_module.perf_counter(),
+        photo_metadata={"comparison_ppm": analysis.board_px[0] / design["width_mm"]},
+    )
+
+    set_photo_progress(progress_token, "starting_inspection", regions_received=1, total_regions=1, inspection_id=inspection_id)
+    update_live_photo(progress_token, "starting_inspection", inspection_id=inspection_id,
+                      identification_result=result_dict.get("result"))
+    link_photo_batch_item(inspection_id, batch_id, batch_item)
+    run_inspection(inspection_id, background_tasks)
+
+    return {
+        **identification_response(identification),
+        "board_preview": board_preview(analysis.board_image),
+        "photo": analysis.to_dict(),
+        "inspection_id": inspection_id,
+        # The selected type; none for an unidentified board.
+        "board_id": selected["board_id"] if selected is not None else None,
+        "warnings": list(analysis.warnings),
+    }
+
+
 async def _inspect_from_photo(
     background_tasks: BackgroundTasks,
     file: UploadFile,
@@ -3757,18 +3829,22 @@ async def _inspect_from_photo(
     # design's registered size, otherwise only its proportions are.
     width_mm: Optional[float] = None,
     height_mm: Optional[float] = None,
-    # The PCB type the operator selected: identification is skipped.
+    # The PCB type the operator selected: used once identification
+    # confirms it (old: identification was skipped).
     board_id: Optional[str] = None,
     progress_token: Optional[str] = None,
     batch_id: Optional[str] = None,
     batch_item: Optional[int] = None,
 ):
     """
-    Finds and identifies the board in one photo. On a MATCH or with a
-    selected board_id, the complete board is mapped to the design's size
-    and compared with its whole golden image in the background: poll
-    GET /inspections/{inspection_id}. UNCERTAIN / UNKNOWN start nothing
-    (inspection_id null): resend with board_id, or register the design.
+    Finds and identifies the board in one photo. On a MATCH (to the
+    selected board_id, when one is given), the complete board is mapped to
+    the design's size and compared with its whole golden image in the
+    background: poll GET /inspections/{inspection_id}. UNCERTAIN / UNKNOWN,
+    or a selected type identification does not confirm, give an inspection
+    that ends as FAIL with the reason (fail_unconfirmed_photo).
+    Old: UNCERTAIN / UNKNOWN started nothing (inspection_id null), and a
+    selected board_id skipped identification.
     """
 
     started = time_module.perf_counter()
@@ -3786,31 +3862,77 @@ async def _inspect_from_photo(
             width_mm, height_mm = selected["width_mm"], selected["height_mm"]
         else:
             design_aspect = selected["width_mm"] / selected["height_mm"]
-    analysis, contents, _ = await analyse_upload(file, width_mm, height_mm, allow_turns=True,
-                                                design_aspect=design_aspect)
+        if not (selected.get("golden") or {}).get("board_key"):
+            # Checked before identification, which cannot confirm a design
+            # without a golden image (same 409 as below).
+            raise HTTPException(
+                status_code=409,
+                detail=f"{board_id} has no whole-board golden image; register it from a golden photo",
+            )
+    size_mismatch = False
+    try:
+        analysis, contents, _ = await analyse_upload(file, width_mm, height_mm, allow_turns=True,
+                                                    design_aspect=design_aspect)
+    except HTTPException as exc:
+        cause = exc.__cause__
+        if not (
+            board_id is not None
+            and (width_mm, height_mm) == (selected["width_mm"], selected["height_mm"])
+            and isinstance(cause, GoldenImageError) and cause.code == "size_mismatch"
+        ):
+            raise
+        # The photo's proportions do not match the selected design's
+        # registered size: the board is not that type (FAIL below, no
+        # longer a 422). Find the board again without a size, for its image.
+        size_mismatch = True
+        await file.seek(0)
+        analysis, contents, _ = await analyse_upload(file, None, None, allow_turns=True)
 
+    # Old logic, kept for reference: a selected PCB type skipped
+    # identification and was trusted as it was.
+    # if board_id is not None:
+    #     # The operator chose the design: identification is skipped.
+    #     result = None
+    #     result_dict = {
+    #         "result": "SKIPPED",
+    #         "board_id": board_id,
+    #         "confidence": None,
+    #         "method": "operator selection",
+    #         "reasons": [f"{board_id} selected by the operator; identification skipped"],
+    #         "candidates": [],
+    #     }
+    # else:
+
+    # New: identification always runs. A selected PCB type is used only
+    # when identification confirms it (a MATCH to that same design).
+    candidates = [board for board in cloud_designs.values() if (board.get("golden") or {}).get("board_key")]
+    result = identify(
+        image_boundary(analysis),
+        analysis.board_px[0] / analysis.provisional_size()[0],
+        [design_profile(board) for board in candidates],
+        ID_SETTINGS,
+        # A size taken from the selected design was not measured: only
+        # the board's proportions are compared, as for an unselected photo.
+        boundary_size_known=analysis.measured and supplied_size != (None, None),
+        allow_turns=True,
+    )
+    result_dict = result.to_dict()
+
+    # Why stage 1 FAILs the board (None: it goes on to the comparison).
+    identity_failure = None
     if board_id is not None:
-        # The operator chose the design: identification is skipped.
-        result = None
-        result_dict = {
-            "result": "SKIPPED",
-            "board_id": board_id,
-            "confidence": None,
-            "method": "operator selection",
-            "reasons": [f"{board_id} selected by the operator; identification skipped"],
-            "candidates": [],
-        }
-    else:
-        candidates = [board for board in cloud_designs.values() if (board.get("golden") or {}).get("board_key")]
-        result = identify(
-            image_boundary(analysis),
-            analysis.board_px[0] / analysis.provisional_size()[0],
-            [design_profile(board) for board in candidates],
-            ID_SETTINGS,
-            boundary_size_known=analysis.measured,
-            allow_turns=True,
-        )
-        result_dict = result.to_dict()
+        if size_mismatch:
+            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
+                                f"its proportions differ from {board_id}'s registered size")
+        elif result.result != "MATCH":
+            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
+                                f"identification is {result.result}")
+        elif result.board_id != board_id:
+            identity_failure = (f"Selected PCB type {board_id} does not match the board: "
+                                f"it was identified as {result.board_id}")
+    elif result.result != "MATCH":
+        identity_failure = f"PCB could not be identified (identification is {result.result})"
+    confirmed = board_id is not None and identity_failure is None
 
     identification_id = f"IDN-{uuid4().hex[:12].upper()}"
     identification = {
@@ -3824,8 +3946,10 @@ async def _inspect_from_photo(
         "photo_key": None,
         "result": result_dict,
         "matched_board": None,
-        "resolved_board_id": board_id,
-        "resolved_at": current_time() if board_id is not None else None,
+        # Old: "resolved_board_id": board_id, and "resolved_at" whenever a
+        # type was selected. Now only a selection identification confirmed.
+        "resolved_board_id": board_id if confirmed else None,
+        "resolved_at": current_time() if confirmed else None,
         "skipped_boards": sorted(
             board["board_id"] for board in cloud_designs.values() if not identifiable(board)
         ),
@@ -3842,20 +3966,34 @@ async def _inspect_from_photo(
     with STATE_LOCK:
         identifications[identification_id] = identification
 
-    chosen = board_id if board_id is not None else (
-        result.board_id if result.result == "MATCH" else None
-    )
+    # Old logic, kept for reference: a selected type was always chosen, and
+    # an unidentified photo stopped here with no inspection (inspection_id
+    # null) until the operator selected the type or registered the design.
+    # chosen = board_id if board_id is not None else (
+    #     result.board_id if result.result == "MATCH" else None
+    # )
+    #
+    # if chosen is None:
+    #     set_photo_progress(progress_token, "not_identified")
+    #     update_live_photo(progress_token, "not_identified", identification_result=result_dict.get("result"))
+    #     return {
+    #         **identification_response(identification),
+    #         "board_preview": board_preview(analysis.board_image),
+    #         "photo": analysis.to_dict(),
+    #         "inspection_id": None,
+    #         "warnings": list(analysis.warnings),
+    #     }
 
-    if chosen is None:
-        set_photo_progress(progress_token, "not_identified")
-        update_live_photo(progress_token, "not_identified", identification_result=result_dict.get("result"))
-        return {
-            **identification_response(identification),
-            "board_preview": board_preview(analysis.board_image),
-            "photo": analysis.to_dict(),
-            "inspection_id": None,
-            "warnings": list(analysis.warnings),
-        }
+    # New: an unidentified board, or one that is not the selected type, is
+    # inspected as FAIL with the reason (no comparison, no AI).
+    if identity_failure is not None:
+        return fail_unconfirmed_photo(
+            background_tasks, identification, analysis, result_dict,
+            cloud_designs[board_id] if board_id is not None else None,
+            identity_failure, progress_token, batch_id, batch_item,
+        )
+
+    chosen = board_id if board_id is not None else result.board_id
 
     board = cloud_designs[chosen]
     ensure_working_board(board)
