@@ -10,7 +10,12 @@ from fastapi.testclient import TestClient
 
 from backend import main
 from backend.services.persistence import plan_from_dict
+from inspection.board_identifier import Candidate, Identification
 from inspection.golden_reference import _locate_by_edges, analyse_golden
+
+
+def _candidate(board_id):
+    return Candidate(board_id, 0.9, 0.9, 0.9, 10, False, None, None, None)
 
 
 def test_preview_preserves_masked_peaks_and_partial_edge_blocks():
@@ -99,9 +104,11 @@ def test_photo_request_creates_one_whole_board_capture():
              "references": {}, "plan": main.whole_board_plan(10, 5)}
     analysis = SimpleNamespace(
         board_image=np.zeros((200, 400, 3), dtype=np.uint8), board_px=(400, 200),
-        warnings=[], to_dict=lambda: {},
+        warnings=[], to_dict=lambda: {}, measured=True, provisional_size=lambda: (10, 5),
     )
     image = np.zeros((200, 400, 3), dtype=np.uint8)
+    # Identification now always runs: it confirms the selected type.
+    confirmed = Identification("MATCH", "PCB-test", 0.9, [], [_candidate("PCB-test")])
 
     with patch.dict(main.boards, {"PCB-test": board}, clear=True), \
          patch.dict(main.inspections, {}, clear=True), \
@@ -109,6 +116,8 @@ def test_photo_request_creates_one_whole_board_capture():
          patch.object(main, "current_designs", return_value={"PCB-test": board}), \
          patch.object(main, "analyse_upload", new_callable=AsyncMock, return_value=(analysis, b"image", ".png")), \
          patch.object(main, "whole_board_photo", return_value=(image, [])), \
+         patch.object(main, "identify", return_value=confirmed), \
+         patch.object(main, "design_profile"), patch.object(main, "image_boundary"), \
          patch.object(main, "store_file", return_value=True) as store, \
          patch.object(main, "save_region_file", return_value="whole-photo.png"), \
          patch.object(main, "create_record"), patch.object(main, "save_record"), \
@@ -128,6 +137,8 @@ def test_photo_request_creates_one_whole_board_capture():
         assert list(inspection["regions"]) == [1]
         assert inspection["regions"][1]["width_px"] == 400
         identification = next(iter(main.identifications.values()))
+        assert identification["resolved_board_id"] == "PCB-test"
+        assert "_identity_failure" not in inspection
         assert identification["photo_key"] is None
         assert identification["board_key"] is None
         store.assert_not_called()

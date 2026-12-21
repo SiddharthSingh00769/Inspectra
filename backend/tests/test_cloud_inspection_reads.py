@@ -136,10 +136,14 @@ class CloudInspectionTests(unittest.TestCase):
              patch.object(main, "store_file", return_value=True), \
              patch.object(main, "create_record"), \
              patch.object(main, "identification_response", return_value={}), \
-             patch.object(main, "board_preview", return_value="preview"):
+             patch.object(main, "board_preview", return_value="preview"), \
+             patch.object(main, "save_region_file", return_value="region.png"), \
+             patch.object(main, "save_record"), patch.object(main, "run_inspection"):
             response = self.client.post("/inspections/from-photo", files={"file": ("board.png", b"image", "image/png")})
         self.assertEqual(response.status_code, 200)
-        self.assertIsNone(response.json()["inspection_id"])
+        # Old: self.assertIsNone(response.json()["inspection_id"]). An
+        # unidentified board now gets an inspection that ends as FAIL.
+        self.assertIsNotNone(response.json()["inspection_id"])
         self.assertEqual(identify.call_args.args[2], ["saved"])
 
     def test_cloud_design_failure_returns_503(self):
