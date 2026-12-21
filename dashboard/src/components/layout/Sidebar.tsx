@@ -1,6 +1,5 @@
 import { Cpu, PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { NavLinks } from "@/components/layout/NavLinks";
-import { BackendCard } from "@/components/layout/BackendCard";
 import { SessionControl } from "@/components/layout/SessionControl";
 
 export function Brand({ compact = false }: { compact?: boolean }) {
@@ -20,7 +19,7 @@ export function Brand({ compact = false }: { compact?: boolean }) {
 }
 
 /** Desktop sidebar. On small screens the Header shows a menu button instead. */
-export function Sidebar({ showBackend = true, collapsed, onToggle }: { showBackend?: boolean; collapsed: boolean; onToggle: () => void }) {
+export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
   const Toggle = collapsed ? PanelLeftOpen : PanelLeftClose;
   return (
     <aside className="fixed inset-y-0 left-0 z-40 hidden flex-col border-r border-sidebar-border bg-sidebar/95 backdrop-blur-xl lg:flex" style={{ width: collapsed ? "4rem" : "16rem" }}>
@@ -33,9 +32,8 @@ export function Sidebar({ showBackend = true, collapsed, onToggle }: { showBacke
         <NavLinks collapsed={collapsed} />
       </div>
 
-      <div className={collapsed ? "p-2" : "space-y-3 p-4"}>
+      <div className={collapsed ? "p-2" : "p-4"}>
         <SessionControl compact={collapsed} />
-        {!collapsed && showBackend && <BackendCard />}
       </div>
     </aside>
   );

@@ -33,7 +33,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   if (!role || !allowed) return null;
   return (
     <QueryProvider>
-      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} showBackend={pathname !== "/opencv"} />
+      <Sidebar collapsed={collapsed} onToggle={() => setCollapsed(!collapsed)} />
       <div className={collapsed ? "min-h-screen lg:pl-16" : "min-h-screen lg:pl-64"}>
         <Header />
         <main className="mx-auto w-full max-w-[1400px] p-4 animate-in fade-in slide-in-from-bottom-2 duration-500 sm:p-6 lg:p-8">
