@@ -26,8 +26,8 @@ Simulation card. The existing queue submits one original photo at the virtual
 camera; sorting waits for that inspection's actual decision and S3 upload.
 
 Pause finishes the current virtual cycle and waits before the next photo. Stop
-does not cancel an inspection already sent to the backend. REVIEW, failed or
-unconfirmed results require operator attention. The queue and simulation are
+does not cancel an inspection already sent to the backend. Both PASS and FAIL are sorted. Errors or
+missing results require operator attention. The queue and simulation are
 kept in the current browser tab, not shared across devices or preserved after a
 full reload. The separate CSV simulator remains an independent client. No real
 motor, sensor or servo is controlled by the 3D simulation.

@@ -14,7 +14,7 @@ vm.runInNewContext(js, { exports: stats, require: () => ({}) });
 const DAY = 86_400_000;
 const now = Date.now();
 const rows = [0, 1, 3, 10, 40].map((daysAgo, index) => ({
-  status: "done", decision: ["PASS", "FAIL", "REVIEW", "PASS", "FAIL"][index],
+  status: "done", decision: ["PASS", "FAIL", "FAIL", "PASS", "FAIL"][index],
   created_at: new Date(now - daysAgo * DAY - 3_600_000).toISOString(),
 }));
 const total = (series) => series.buckets.reduce((sum, bucket) => sum + bucket.total, 0);

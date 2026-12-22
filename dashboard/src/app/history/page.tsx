@@ -19,7 +19,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import type { Decision } from "@/types/inspection";
-import { SHOW_REVIEW } from "@/lib/decisions";
 
 const ALL_BOARDS = "*";
 const PAGE_SIZE = 10;
@@ -29,7 +28,6 @@ const segments: Segment<DecisionFilter>[] = [
   { value: "PASS", label: "Pass", tone: "text-decision-pass" },
   { value: "FAIL", label: "Fail", tone: "text-decision-fail" },
 ];
-if (SHOW_REVIEW) segments.push({ value: "REVIEW", label: "Review", tone: "text-decision-review" });
 
 export default function HistoryPage() {
   const [from, setFrom] = useState("");

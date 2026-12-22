@@ -3,7 +3,6 @@
 /* eslint-disable @next/next/no-img-element -- runtime URLs served by the inspection API */
 import { useEffect, useRef, useState } from "react";
 import { Columns2, Flame, GripVertical, Layers, RotateCcw } from "lucide-react";
-import { Term } from "@/components/dashboard/Term";
 import { formatLabel } from "@/components/dashboard/QueryState";
 import { useBoards } from "@/hooks/use-inspection";
 import { resolveImageUrl } from "@/lib/api";
@@ -116,15 +115,12 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
   const frame = "relative overflow-hidden rounded-xl bg-black";
   const size = { aspectRatio: width + "/" + height, maxWidth: 75 * width / height + "vh" };
   return <div className="space-y-4">
-    <div className="relative flex flex-wrap items-center justify-between gap-2">
-      <div className="flex flex-wrap gap-1 rounded-xl bg-muted p-1" role="group" aria-label="Comparison view">
-        {modes.map(([name, Icon]) => <button key={name} disabled={!available(name)} aria-pressed={view === name}
-          onClick={() => setMode(name)}
-          className="flex min-h-10 items-center gap-2 rounded-lg px-3 text-sm font-medium hover:bg-card disabled:opacity-50 aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm">
-          <Icon size={16}/>{name}
-        </button>)}
-      </div>
-      <div className="flex flex-wrap items-center gap-3"><Term name="Alignment"/><Term name="SSIM"/></div>
+    <div className="flex w-fit flex-wrap gap-1 rounded-xl bg-muted p-1" role="group" aria-label="Comparison view">
+      {modes.map(([name, Icon]) => <button key={name} disabled={!available(name)} aria-pressed={view === name}
+        onClick={() => setMode(name)}
+        className="flex min-h-10 items-center gap-2 rounded-lg px-3 text-sm font-medium hover:bg-card disabled:opacity-50 aria-pressed:bg-card aria-pressed:text-primary aria-pressed:shadow-sm">
+        <Icon size={16}/>{name}
+      </button>)}
     </div>
     {!golden && <p role="status" className="text-sm text-muted-foreground">{boards.isLoading ? "Loading reference…" : "No matching golden reference available for this inspection."}</p>}
     {preview?.aligned === false && <p className="text-sm text-decision-review">Alignment failed. Compare the two photos separately.</p>}

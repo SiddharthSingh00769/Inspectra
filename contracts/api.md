@@ -299,13 +299,12 @@ All values are in milliseconds.
 }
 ```
 
-Possible decisions:
+Completed inspections have two possible decisions.
 
-- `PASS`: no defects.
-- `FAIL`: at least one defect with confidence ≥ `decision.fail_confidence` (from `config/machine.yaml`, currently `0.5`).
-- `REVIEW`: only low-confidence defects.
+- `PASS` means the comparison completed without a defect or unresolved check.
+- `FAIL` covers a confirmed or suspected defect, unclassified visual differences, failed identification, alignment problems and inconclusive comparisons. The reason identifies which check failed.
 
-`REVIEW` boards are sent to the FAIL tray and flagged on the dashboard.
+The ESP32 receives the same decision and tray. Historical `REVIEW` records appear as `FAIL` when read. Reading them does not publish another MQTT command.
 
 ### 2.8 Inspection Status
 
@@ -646,13 +645,13 @@ The camera client uploads one image per planned region for each PCB inspection. 
 
 1. Retrieve the region images.
 2. Retrieve the corresponding golden-reference images.
-3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). A camera frame may cover more than its reference (the field of view is taller than the board); only the part the reference covers is compared. If a region cannot be aligned, the run still completes and the board goes to `REVIEW` with a reason.
+3. Normalise each region image to `processing.px_per_mm` and align it to its reference (`inspection/preprocess.py`). A camera frame may cover more than its reference (the field of view is taller than the board); only the part the reference covers is compared. If a region cannot be aligned, the run still completes and the board is marked `FAIL` with a reason.
 4. Run OpenCV comparison on each region (`inspection/inspection.py`, M3): the difference from the reference above `max(Otsu, 30 grey levels)` gives `cv_candidates`.
 5. If OpenCV found differences, run the supplied YOLO11 ONNX model on the input image, resized with padding to 640 × 640. Map detections back to the input and apply class-aware non-maximum suppression. If there are no differences, skip AI.
 6. Transform AI boxes to the aligned reference frame and keep only detections that overlap or are within 0.25 mm of a CV difference. The reported AI box remains in the original image coordinates; CV boxes use the aligned reference coordinates. Detections below the configured 0.65 confidence are ignored.
 7. Decide:
    - any AI defect with `confidence >= decision.fail_confidence` or any CV difference that AI does not identify -> `FAIL`;
-   - otherwise any lower-confidence AI defect or region that could not be aligned -> `REVIEW`;
+   - a retained low-confidence AI detection, alignment failure or unreliable comparison also results in `FAIL` with the reason recorded.
    - otherwise `PASS`.
 8. Save the inspection result and one annotated image per region (`inspections/{id}/annotated/region_<n>.png`: CV candidates in yellow, AI defects in red, drawn on the aligned region at `processing.px_per_mm`).
 
@@ -682,7 +681,7 @@ The ONNX Runtime CPU model defaults to `models/best.onnx`; `INSPECTRA_ONNX_MODEL
   "regions_received": 5,
   "total_regions": 5,
   "decision": "FAIL",
-  "review_reasons": [],
+  "failure_reasons": [],
   "defects": [
     {
       "class": "open",
@@ -744,9 +743,9 @@ The ONNX Runtime CPU model defaults to `models/best.onnx`; `INSPECTRA_ONNX_MODEL
 
 - `defects`: AI-classified defects. `bbox` is in pixels of the uploaded region image.
 - `cv_candidates`: unclassified differences from the golden reference found by OpenCV, duplicates from overlapping regions merged. `bbox_px` is in pixels of the region **aligned to its reference at `processing.px_per_mm`** (not of the uploaded image); `bbox_mm` is on the board. `confidence` is `mean_difference / 255`, a difference strength, not a model confidence. `fragments` (default 1) is how many difference regions, closer than `cv.group_distance_mm` (0.25 mm), were joined into the candidate: the pieces of one scratch or burn. Regions farther apart stay separate candidates.
-- Alignment (`inspection/preprocess.py`): ORB features on colour-independent structure images, RANSAC, a similarity or a full affine (scale per axis, shear) whichever fits clearly better, within plausible limits; ECC on grey levels as the fallback. A region that cannot be aligned, or whose capture covers less than its reference, is a `review_reasons` entry.
-- A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `review_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
-- `review_reasons`: explanations for checks requiring attention, including alignment issues and visual differences not classified by AI; these can also accompany a `FAIL` decision.
+- Alignment (`inspection/preprocess.py`): ORB features on colour-independent structure images, RANSAC, a similarity or a full affine (scale per axis, shear) whichever fits clearly better, within plausible limits; ECC on grey levels as the fallback. A region that cannot be aligned, or whose capture covers less than its reference, is a `failure_reasons` entry.
+- A region whose golden reference does not look like the board under any lighting (per-channel lighting fit outside gain 0.6-1.6 / offset 80, or 90 % of pixels still more than `cv.max_reference_residual` levels apart after it) adds a `failure_reasons` entry saying so: the differences may come from the reference rather than the board, and the golden should be registered again with the same camera and lighting.
+- `failure_reasons` lists all recorded causes. `failure_reason` is the primary cause in History, live monitoring and MQTT. Only the MQTT copy can be shortened to fit the ESP32 payload limit.
 - `annotated_images`: for whole-board inspections, the final annotated image key; for older region inspections, the annotated region keys. `annotated_image_urls` are the matching URLs.
 - `comparison_preview` is optional for whole-board results. If `aligned` is true, `ai_boxes` gives aligned pixel boxes in the same order as `defects`. When available, `heatmap_png` is a base64 grayscale PNG up to 192 pixels on its longest side. Each pixel represents the maximum threshold-masked OpenCV difference in a `step` × `step` block of the aligned image, clipped at the right and bottom edges. This preview precedes candidate filtering and does not change the decision.
 - `annotated_preview_url`: for an active whole-board inspection, a temporary backend-local annotated image URL as soon as annotation is complete. It can be displayed while `stitched_image` is still being uploaded; it is not persisted in DynamoDB and may be unavailable after a restart or on a different backend instance. The final S3 image remains in `stitched_image`.
@@ -812,7 +811,7 @@ second sorting command.
 | Parameter | Description |
 |---|---|
 | `board_id` | Filter by PCB ID |
-| `decision` | Filter by `PASS`, `FAIL` or `REVIEW` |
+| `decision` | Filter by `PASS` or `FAIL` |
 | `from` | Start, inclusive: a date (`2026-12-04`) or a date-time (`2026-12-04T10:00:00Z`) |
 | `to` | End, inclusive. A bare date covers the whole day |
 | `limit`, `offset` | Optional paging of the newest-first results (`limit` 1–1000); `total` counts every match |
@@ -848,7 +847,7 @@ GET /inspections?board_id=PCB-001&decision=FAIL&from=2026-12-04&to=2026-12-04
 
 ## 3.9 Record PCB Segregation
 
-`POST /inspections/{id}/sorted` records the selected PASS or FAIL tray for a completed inspection. REVIEW results route to FAIL. This records a sorting confirmation; it does not operate physical hardware. The response includes the decision, tray, timestamp and `machine_logs: null`. The current backend does not write machine-event records or CSV logs.
+`POST /inspections/{id}/sorted` records the selected PASS or FAIL tray for a completed inspection. This records a sorting confirmation; it does not operate physical hardware. The response includes the decision, tray, timestamp and `machine_logs: null`. The current backend does not write machine-event records or CSV logs.
 
 ## 3.9b Retry Annotated Image Upload
 
@@ -868,8 +867,7 @@ GET /inspections?board_id=PCB-001&decision=FAIL&from=2026-12-04&to=2026-12-04
 {
   "total_inspections": 100,
   "pass_count": 70,
-  "fail_count": 25,
-  "review_count": 5,
+  "fail_count": 30,
   "defects_by_class": {
     "open": 12,
     "short": 8,
@@ -1026,7 +1024,7 @@ The response includes the identification (as in 3.12, with `source: "photo"`), `
 
 If the selected type does not match or no golden reference matches confidently, the backend returns an inspection ID, `failure_stage: "identification"` and a human-readable `failure_reason`. The inspection skips CV comparison and AI detection and finishes with `decision: "FAIL"`. The identification result describes what the camera image matched. It can be `MATCH` for a different PCB even when the inspection fails.
 
-The live feed, inspection detail, history and MQTT verdict carry the failure stage and reason. Defects found during comparison use `failure_stage: "comparison"`. Other checks that require review keep their existing REVIEW decision.
+The live feed, inspection detail, history and MQTT verdict carry the failure stage and reason. Defects found during comparison use `failure_stage: "comparison"`. An inconclusive comparison also fails at this stage with its specific cause.
 
 For the ESP32 firmware using the fixed multipart boundary
 `----InspectraESP32Boundary`, a confirmed manual selection receives the

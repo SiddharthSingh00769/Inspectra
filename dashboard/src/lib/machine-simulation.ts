@@ -14,7 +14,7 @@
  *   exact progress token; it never submits anything itself.
  *
  * A PCB is sorted only on a terminal PASS or FAIL that belongs to its own
- * inspection. REVIEW, errors and unknown outcomes stop for attention.
+ * inspection. Errors and unknown outcomes stop for attention.
  * The rendering (MachineScene) only draws this state.
  */
 
@@ -52,7 +52,7 @@ export interface SimulationState {
   completed: number;
   pass: number;
   fail: number;
-  /** PCBs that ended in REVIEW or an error, never sorted virtually. */
+  /** PCBs that ended without a valid result, never sorted virtually. */
   unsorted: number;
   message: string;
 }
@@ -237,9 +237,7 @@ function startQueue(total: number) {
       update({ inspectionId, boardId: photo.response?.board_id ?? current.boardId });
       const decision = decisionForCycle(photo, result);
       if (!decision) {
-        attention(result?.decision === "REVIEW"
-          ? "Operator attention required. The PCB was not sorted virtually."
-          : "The inspection, identification, image upload or connection needs attention. No decision was assumed and the photo was not resubmitted.");
+        attention("The inspection, identification, image upload or connection needs attention. No decision was assumed and the photo was not resubmitted.");
         return false;
       }
       if (!await depart(cycle, decision, result!.inspection_id)) return false;
@@ -377,8 +375,6 @@ async function settleFollow() {
   try {
     if (live.phase === "done" && (live.decision === "PASS" || live.decision === "FAIL") && live.inspection_id) {
       await depart(cycle, live.decision, live.inspection_id);
-    } else if (live.phase === "done" && live.decision === "REVIEW") {
-      attention("Operator attention required. The PCB was not sorted virtually.");
     } else {
       attention(live.phase === "not_identified" ? "PCB not identified. It was not sorted virtually."
         : live.phase === "upload_failed" ? "Annotated image upload failed. The PCB was not sorted virtually."

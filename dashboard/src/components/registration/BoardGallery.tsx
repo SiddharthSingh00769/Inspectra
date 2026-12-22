@@ -16,7 +16,7 @@ function BoardCard({ board, stats, loaded, onDeleted }: { onDeleted: DeleteNotic
   const record = board.golden;
   const url = record?.board_image_url && !failed ? resolveImageUrl(record.board_image_url) : null;
   const ppm = record?.analysis?.px_per_mm;
-  const count = stats ? decisionCount(stats.pass, stats.fail, stats.review) : loaded ? 0 : undefined;
+  const count = stats ? decisionCount(stats.pass, stats.fail) : loaded ? 0 : undefined;
   const rate = count && stats ? (100 * stats.pass / count).toFixed(1) + "%" : "—";
   return (
     <li className="flex min-w-0 flex-col rounded-2xl bg-card shadow-sm">

@@ -1,4 +1,4 @@
-import { CircleCheck, CircleX, TriangleAlert } from "lucide-react";
+import { CircleCheck, CircleX } from "lucide-react";
 import { cn } from "cn";
 import type { Decision, InspectionStatus } from "@/types/inspection";
 import { visibleDecision } from "@/lib/decisions";
@@ -9,9 +9,6 @@ const styles: Record<Decision, { pill: string }> = {
   },
   FAIL: {
     pill: "border-decision-fail/30 bg-decision-fail/12 text-decision-fail",
-  },
-  REVIEW: {
-    pill: "border-decision-review/30 bg-decision-review/12 text-decision-review",
   },
 };
 
@@ -39,7 +36,7 @@ export function DecisionBadge({
   const large = size === "lg" && decision && "h-14 px-4 text-2xl sm:h-16 sm:px-5 sm:text-3xl";
 
   if (decision) {
-    const Icon = { PASS: CircleCheck, FAIL: CircleX, REVIEW: TriangleAlert }[decision];
+    const Icon = { PASS: CircleCheck, FAIL: CircleX }[decision];
     return (
       <span className={cn(base, styles[decision].pill, large)}>
         <Icon aria-hidden className={size === "lg" ? "size-7" : "size-4"} />

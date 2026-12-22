@@ -122,13 +122,11 @@ export interface BoardAnalytics {
   inspected: number;
   pass: number;
   fail: number;
-  review: number;
   defects: number;
   defects_by_class: Record<DefectClass, number>;
   /** Average times (ms) over timed_inspections; null when none were timed. */
   timings_ms: { comparison: number | null; ai: number | null; total: number | null };
   timed_inspections: number;
-  review_reasons: { reason: string; count: number }[];
   /** Defect box centres as [x, y] fractions of the board's width and height, with the class. */
   defect_points: [number, number, DefectClass][];
   last_inspected_at: string | null;
@@ -188,7 +186,7 @@ export async function getInspectionById(
 
 /**
  * POST /inspections/{id}/sorted: records the tray the board went into
- * (REVIEW goes to FAIL). Node CSVs are no longer generated
+ * after the inspection. Node CSVs are no longer generated
  * (machine_logs is null).
  */
 export function recordSorting(
@@ -315,7 +313,7 @@ export interface LivePhotoProgress extends FailureDetails {
   board_id: string | null;
   board_name?: string;
   inspection_id: string | null;
-  decision: "PASS" | "FAIL" | "REVIEW" | null;
+  decision: "PASS" | "FAIL" | null;
   error: string | null;
   error_phase?: string;
   identification_result?: string;

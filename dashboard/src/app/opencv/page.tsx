@@ -7,7 +7,6 @@ import { PageHeader } from "@/components/dashboard/QueryState";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
-import { SHOW_REVIEW } from "@/lib/decisions";
 import { ACCEPTED_EXTENSIONS, validateImageFile } from "@/lib/image-validation";
 
 const LAB = "http://127.0.0.1:8011";
@@ -62,7 +61,7 @@ function Results({ report }: { report: Report }) {
   const modal = useRef<HTMLDialogElement>(null);
   const stage = report.stages[index];
   const verdict = report.status === "No differences found" ? "PASS" :
-    report.status === "Differences found" ? "FAIL" : SHOW_REVIEW ? "REVIEW" : null;
+    report.status === "Differences found" || report.status === "FAIL" ? "FAIL" : null;
   const color = verdict === "PASS" ? "text-decision-pass" :
     verdict === "FAIL" ? "text-decision-fail" : "text-decision-review";
   return (

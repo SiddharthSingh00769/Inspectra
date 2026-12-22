@@ -11,10 +11,10 @@ inspect_regions() rather than keeping its own copy. It combines:
 4. Optional whole-board image stitching.
 
 CV produces unclassified "visual_difference" candidates. AI
-classification and the final PASS/FAIL/REVIEW decision are made by the
+classification and the final PASS/FAIL decision are made by the
 orchestrator (backend). A region that cannot be aligned is reported in
 "alignment_failures" instead of stopping the run, so the board can be
-sent to REVIEW with a reason.
+marked FAIL with a reason.
 """
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def inspect_regions(
     `settings` are the OpenCV detection settings (the cv section of
     machine.yaml); min_blob_area, when given, overrides theirs.
     For a whole-board photo, widespread differences combined with an
-    unreliable reference require review before individual defects can be located.
+    unreliable reference prevent a conclusive pass.
     """
 
     if not regions:

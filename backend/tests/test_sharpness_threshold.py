@@ -33,5 +33,5 @@ def test_registration_and_inspection_accept_soft_or_bright_photos(
     response = client.post("/inspections/from-photo", files=files, data={"board_id": board_id})
     assert response.status_code == 200, response.text[:300]
     record = main.inspections[response.json()["inspection_id"]]
-    assert record["decision"] == "PASS", record.get("review_reasons")
+    assert record["decision"] == "PASS", record.get("failure_reasons")
     assert record["regions"][1]["comparison_ppm"] == pytest.approx(10, abs=.1)

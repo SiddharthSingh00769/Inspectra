@@ -37,6 +37,8 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Optional
 
+from backend.services.verdict import normalize_verdict
+
 logger = logging.getLogger("inspectra.iot")
 
 MAX_MESSAGES = 500
@@ -158,8 +160,11 @@ class IotLink:
     def result_message(inspection: dict) -> dict:
         """The message for a completed inspection. message_id is the same
         for the same result, so a republished result is a duplicate."""
+        inspection = normalize_verdict(inspection)
         decision = inspection.get("decision")
-        return {
+        if decision not in ("PASS", "FAIL"):
+            raise ValueError("Only a completed PASS or FAIL can be sent to the sorter")
+        message = {
             "message_id": f"{inspection['inspection_id']}:{inspection.get('completed_at')}",
             "inspection_id": inspection["inspection_id"],
             "board_id": inspection.get("board_id"),
@@ -167,12 +172,23 @@ class IotLink:
             **({"failure_stage": inspection.get("failure_stage"),
                 "failure_reason": inspection["failure_reason"]}
                if decision == "FAIL" and inspection.get("failure_reason") else {}),
-            # REVIEW boards go to the FAIL tray.
-            "tray": "PASS" if decision == "PASS" else "FAIL",
+            "tray": decision,
             "completed_at": inspection.get("completed_at"),
             "published_at": _now(),
             "source": "inspectra-backend",
         }
+        # The ESP32 discards payloads over 1536 bytes. Keep the full reason
+        # in History and shorten only the MQTT copy for long diagnostics.
+        if "failure_reason" in message and len(json.dumps(message)) > 1536:
+            reason = message["failure_reason"]
+            message["failure_reason"] = "..."
+            budget = 1536 - len(json.dumps(message))
+            if budget < 0:
+                raise ValueError("Inspection metadata exceeds ESP32 message limit")
+            while len(json.dumps(reason)) - 2 > budget:
+                reason = reason[:len(reason) * 3 // 4]
+            message["failure_reason"] = reason + "..."
+        return message
 
     def publish_result(self, inspection: dict) -> Optional[dict]:
         """Publishes the inspection's verdict; returns the message, or None

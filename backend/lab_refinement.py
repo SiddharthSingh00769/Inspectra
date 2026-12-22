@@ -185,13 +185,16 @@ def assess(processed, region, tiles, settings, exteriors, jpeg, metrics, record)
         left, exposure = local_exposure(left, right, clean)
     else:
         exposure = 0.
-    if jpeg[0]:
-        left = jpeg_cleanup(left)
-    if jpeg[1]:
-        right = jpeg_cleanup(right)
-    left, right, sigma = match_focus(left, right, clean)
+    # Production has already corrected the images before candidate detection.
+    # The lab still offers its original baseline and optional second pass.
+    if tiles.photo_jpeg is None:
+        if jpeg[0]:
+            left = jpeg_cleanup(left)
+        if jpeg[1]:
+            right = jpeg_cleanup(right)
+        left, right, sigma = match_focus(left, right, clean)
+        metrics["Focus blur"] = f"{sigma:.2f} px"
     metrics["Refinement"] = f"{shift:.2f} px"
-    metrics["Focus blur"] = f"{sigma:.2f} px"
     metrics["Exposure correction"] = f"{exposure:.1f} levels"
     metrics["JPEG correction"] = ("Both" if all(jpeg) else "Golden" if jpeg[0]
                                   else "Inspection" if jpeg[1] else "Off")
