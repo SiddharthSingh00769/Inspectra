@@ -5,7 +5,6 @@ import { usePathname } from "next/navigation";
 import {
   Activity,
   BarChart3,
-  FlaskConical,
   History,
   LayoutDashboard,
   ClipboardList,
@@ -39,7 +38,6 @@ export const navigationGroups: { title: string; items: NavItem[] }[] = [
       // { name: "Inspect Photos", href: "/inspect", icon: ScanSearch },
       { name: "History", href: "/history", icon: History },
       { name: "Analytics", href: "/analytics", icon: BarChart3 },
-      { name: "OpenCV Lab", href: "/opencv", icon: FlaskConical },
     ],
   },
   {
