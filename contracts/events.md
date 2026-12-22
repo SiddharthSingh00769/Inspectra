@@ -66,7 +66,7 @@ Steps in square brackets happen only in some runs:
 | camera | [`inspection_completed`] | The backend's decision and result, as returned |
 | conveyor | `board_at_sorter` | Reached the sorter |
 | tray | `sorting_started` | Assigned tray. `inspection_decision` is `null` for a held board (`sort_reason: UNIDENTIFIED`) |
-| tray | [`servo_extended`], [`servo_returned`] | FAIL tray only: FAIL, REVIEW or held |
+| tray | [`servo_extended`], [`servo_returned`] | FAIL tray only: FAIL or held |
 | tray | [`sorting_confirmation_started`] | Inspected boards only |
 | tray | [`sorting_confirmation_completed`] | `FAILED` if the backend recorded a different tray |
 | tray | `pcb_sorting_completed` | After the tray is verified and the report saved. `HELD` with `sorting_verified: false` for a held board |

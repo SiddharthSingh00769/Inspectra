@@ -18,7 +18,6 @@ export const DEFECT_COLORS: Record<DefectClass, string> = {
 export const DECISION_COLORS: Record<Decision, string> = {
   PASS: "var(--color-decision-pass)",
   FAIL: "var(--color-decision-fail)",
-  REVIEW: "var(--color-decision-review)",
 };
 
 export interface DecisionBucket {
@@ -26,7 +25,6 @@ export interface DecisionBucket {
   time: string;
   PASS: number;
   FAIL: number;
-  REVIEW: number;
   total: number;
 }
 
@@ -92,7 +90,7 @@ export function decisionsOverTime(
   const end = bucketStart(last, step.ms);
 
   for (let t = bucketStart(first, step.ms); t <= end; t += step.ms) {
-    buckets.set(t, { time: new Date(t).toISOString(), PASS: 0, FAIL: 0, REVIEW: 0, total: 0 });
+    buckets.set(t, { time: new Date(t).toISOString(), PASS: 0, FAIL: 0, total: 0 });
   }
 
   for (const item of done) {

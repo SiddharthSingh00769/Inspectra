@@ -2,7 +2,9 @@
   "inspection_id": "INS-001",
   "board_id": "PCB-001",
   "decision": "FAIL",
-  "review_reasons": [],
+  "failure_stage": "comparison",
+  "failure_reason": "Could not align the image to the golden reference.",
+  "failure_reasons": ["Could not align the image to the golden reference."],
   "defects": [],
   "cv_candidates": [],
   "timings": {

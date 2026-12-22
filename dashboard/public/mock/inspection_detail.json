@@ -5,7 +5,9 @@
   "regions_received": 5,
   "total_regions": 5,
   "decision": "FAIL",
-  "review_reasons": [],
+  "failure_stage": "comparison",
+  "failure_reason": "AI detected open, short.",
+  "failure_reasons": ["AI detected open, short."],
   "defects": [
     {
       "class": "open",

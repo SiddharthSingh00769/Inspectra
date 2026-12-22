@@ -260,7 +260,7 @@ def test_whole_board_distinguishes_poor_capture_from_local_damage(board, monkeyp
     shift = np.where(np.arange(board.shape[1]) < board.shape[1] // 2, -55, 55)
     uneven = np.clip(board + shift[None, :, None], 0, 255).astype(np.uint8)
     decision, reasons, defects = check(uneven)
-    assert decision == "REVIEW" and not defects
+    assert decision == "FAIL" and not defects
     assert "retake" in reasons[0]
 
     # A large but localized change also raises the residual check. Keep the defect.
@@ -437,7 +437,12 @@ def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_cli
 
     # A second pass that cannot confirm any change must not clear the board.
     monkeypatch.setattr("backend.whole_board_cv.confirm_changes", lambda *_: [])
-    assert inspect(marked)["decision"] == "REVIEW"
+    uncertain = inspect(marked)
+    assert uncertain["decision"] == "FAIL"
+    assert "second comparison" in uncertain["failure_reason"]
+    message = main.iot_mqtt.link.result_message(uncertain)
+    assert message["decision"] == message["tray"] == "FAIL"
+    assert message["failure_reason"] == uncertain["failure_reason"]
     monkeypatch.setattr(main, "ai_inspect", lambda *_: {
         "defects": [{"class": "missing_hole", "confidence": .99, "source": "AI",
                      "bbox": [320, 225, 365, 255], "region_no": 1}], "model_version": "test"})

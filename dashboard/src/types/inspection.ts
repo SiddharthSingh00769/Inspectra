@@ -2,7 +2,7 @@
 
 import type { RegionGeometry, ScanPlan } from "./board";
 
-export type Decision = "PASS" | "FAIL" | "REVIEW";
+export type Decision = "PASS" | "FAIL";
 
 export type InspectionStatus = "receiving" | "inspecting" | "done" | "error";
 
@@ -80,8 +80,8 @@ export interface InspectionDetail extends FailureDetails {
   regions_received: number;
   total_regions: number;
   decision: Decision | null;
-  /** Additional review notes, including reasons stored by older inspections. */
-  review_reasons: string[];
+  /** All failure causes. The first is also shown in History. */
+  failure_reasons?: string[];
   defects: Defect[];
   cv_candidates: CVCandidate[];
   timings: Timings;
@@ -184,7 +184,6 @@ export interface DashboardStats {
   total_inspections: number;
   pass_count: number;
   fail_count: number;
-  review_count: number;
   defects_by_class: Record<DefectClass, number>;
   defects_by_region: Record<string, number>;
   average_inspection_time_ms: number;

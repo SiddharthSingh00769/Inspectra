@@ -18,7 +18,7 @@ import { cn } from "cn";
 import { useInspection } from "@/hooks/use-inspection";
 import { BoardComparison } from "@/components/inspections/BoardComparison";
 import { ApiError } from "@/lib/api";
-import { SHOW_REVIEW, visibleDecision } from "@/lib/decisions";
+import { visibleDecision } from "@/lib/decisions";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
@@ -35,7 +35,6 @@ import type { Decision, Timings } from "@/types/inspection";
 const HERO_GLOW: Record<Decision, string> = {
   PASS: "from-decision-pass/20",
   FAIL: "from-decision-fail/20",
-  REVIEW: "from-decision-review/20",
 };
 
 function BackLink() {
@@ -197,6 +196,9 @@ export default function InspectionDetailPage() {
                 {unconfirmed ? "PCB identification failed" : "Defect check failed"}
               </p>
               <p className="mt-1">{data.failure_reason}</p>
+              {data.failure_reasons?.filter(reason => reason !== data.failure_reason).map(reason => (
+                <p className="mt-1" key={reason}>{reason}</p>
+              ))}
             </div>
           )}
 
@@ -225,19 +227,6 @@ export default function InspectionDetailPage() {
       )}
 
       <SortingCard inspection={data} onChange={() => refetch()} />
-
-      {SHOW_REVIEW && data.decision === "REVIEW" && (data.review_reasons ?? []).length > 0 && (
-        <div className="rounded-2xl border border-decision-review/30 bg-decision-review/10 p-4">
-          <p className="flex items-center gap-2 text-sm font-semibold text-decision-review">
-            <TriangleAlert className="size-4" /> Why this board needs review
-          </p>
-          <ul className="mt-2 list-disc space-y-1 pl-6 text-sm">
-            {data.review_reasons.map((reason) => (
-              <li key={reason}>{reason}</li>
-            ))}
-          </ul>
-        </div>
-      )}
 
       <Card>
         <CardHeader>

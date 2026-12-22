@@ -27,6 +27,7 @@ from dataclasses import fields
 
 from backend.aws import dynamodb_client, s3_client
 from backend.aws.dynamodb_client import AlreadyExists, TableMissing, to_dynamodb
+from backend.services.verdict import normalize_verdict
 from inspection.scan_plan import CameraConfig, ScanPlan, ScanRegion
 
 
@@ -298,7 +299,7 @@ def from_item(kind: str, item: dict):
         logger.warning("Skipping %s %s: unreadable (%s)", kind, item.get(key_name(kind)), exc)
         return None
 
-    return record
+    return normalize_verdict(record) if kind == "inspection" else record
 
 
 # ------------------------------------------------------------

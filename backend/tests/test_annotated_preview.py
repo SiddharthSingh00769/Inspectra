@@ -21,7 +21,7 @@ def test_preview_visible_while_result_is_being_saved(tmp_path):
         "regions": {1: {"region_no": 1, "planned_x_mm": 0, "scan_x_mm": 0,
                         "width_px": 400, "height_px": 200, "px_per_mm": 40,
                         "s3_key": "input.png", "upload_ms": 0, "uploaded_at": "now"}},
-        "decision": None, "defects": [], "review_reasons": [], "cv_candidates": [],
+        "decision": None, "defects": [], "failure_reasons": [], "cv_candidates": [],
         "timings": {}, "model_version": None, "annotated_images": [], "error": None,
         "sorted_tray": None, "created_at": "now", "completed_at": None, "sorted_at": None,
     }

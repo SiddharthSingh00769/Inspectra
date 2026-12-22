@@ -14,7 +14,6 @@ import {
 } from "@/lib/api";
 import type { GoldenUpload } from "@/types/board";
 import type { InspectionFilters } from "@/types/inspection";
-import { visibleHistory } from "@/lib/decisions";
 
 /**
  * Live Monitoring and inspection details use a short refresh. Dashboard
@@ -54,7 +53,6 @@ export function useInspections(filters: InspectionFilters = {}) {
   return useQuery({
     queryKey: ["inspections", filters],
     queryFn: () => getInspections(filters),
-    select: visibleHistory,
     ...dashboardRefresh,
   });
 }

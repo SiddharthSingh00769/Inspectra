@@ -116,8 +116,8 @@ cv:
   # After lighting is matched, 90 % of a region's pixels should be within
   # this many levels of a golden reference taken with the same camera
   # and lighting (measured: 1 on a faithful golden, 6-11 on a golden
-  # rendered in other colours). Above it the region is sent to REVIEW
-  # with that reason: the reference, not the board, is in question.
+  # rendered in other colours). An unreliable comparison fails with
+  # a reason that distinguishes it from a confirmed defect.
   max_reference_residual: 6
 
 overview:
@@ -184,7 +184,7 @@ decision:
   # AI detections at or above this confidence FAIL the board.
   fail_confidence: 0.65
   # Detections passing ai.min_confidence but below this are ignored.
-  # Remaining detections below fail_confidence send the board to REVIEW.
+  # Remaining detections below fail_confidence fail as suspected defects.
   min_confidence: 0.0
   # Per-class fail_confidence, e.g. {short: 0.4, spur: 0.6}; classes
   # not listed use fail_confidence.

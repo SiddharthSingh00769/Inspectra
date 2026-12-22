@@ -95,7 +95,7 @@ def test_unidentified_photo_becomes_a_fail_inspection():
 
 def test_existing_identification_reasons_are_available_only_for_fail():
     reason = "PCB could not be identified (identification is UNKNOWN)"
-    record = {"decision": "FAIL", "review_reasons": [reason]}
+    record = {"decision": "FAIL", "failure_reasons": [reason]}
     assert main.failure_details(record) == {"failure_stage": "identification", "failure_reason": reason}
     assert main.failure_details({**record, "decision": "REVIEW"}) == {}
 
@@ -185,7 +185,7 @@ def test_stage1_fail_skips_comparison_and_ai_and_ends_as_fail(tmp_path):
 
     assert record["status"] == "done"
     assert record["decision"] == "FAIL"
-    assert record["review_reasons"] == [reason]
+    assert record["failure_reasons"] == [reason]
     assert record["defects"] == [] and record["cv_candidates"] == []
     assert record["timings"]["total_inspection_ms"] >= 0
     assert record["stitched_image"]["status"] == "uploaded"

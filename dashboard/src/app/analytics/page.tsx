@@ -22,7 +22,7 @@ import {
 } from "@/components/ui/chart";
 import { resolveImageUrl, type BoardAnalytics } from "@/lib/api";
 import { DEFECT_COLORS } from "@/lib/stats";
-import { decisionCount, SHOW_REVIEW, VISIBLE_DECISIONS } from "@/lib/decisions";
+import { decisionCount, VISIBLE_DECISIONS } from "@/lib/decisions";
 import { DEFECT_CLASSES, type DefectClass } from "@/types/inspection";
 import type { Board } from "@/types/board";
 import { cn } from "cn";
@@ -63,11 +63,9 @@ function topClass(item: Pick<BoardAnalytics, "defects_by_class">): DefectClass |
 /** All PCB types combined (no defect map: positions only make sense on one design). */
 function combine(items: BoardAnalytics[]): BoardAnalytics {
   const byClass = Object.fromEntries(DEFECT_CLASSES.map((name) => [name, 0])) as Record<DefectClass, number>;
-  const reasons = new Map<string, number>();
   const timed = { comparison: 0, ai: 0, total: 0, count: 0 };
   for (const item of items) {
     for (const name of DEFECT_CLASSES) byClass[name] += item.defects_by_class[name] ?? 0;
-    for (const { reason, count } of item.review_reasons) reasons.set(reason, (reasons.get(reason) ?? 0) + count);
     if (item.timed_inspections > 0 && item.timings_ms.total != null) {
       timed.comparison += (item.timings_ms.comparison ?? 0) * item.timed_inspections;
       timed.ai += (item.timings_ms.ai ?? 0) * item.timed_inspections;
@@ -75,16 +73,15 @@ function combine(items: BoardAnalytics[]): BoardAnalytics {
       timed.count += item.timed_inspections;
     }
   }
-  const sum = (key: "inspected" | "pass" | "fail" | "review" | "defects") => items.reduce((total, item) => total + item[key], 0);
+  const sum = (key: "inspected" | "pass" | "fail" | "defects") => items.reduce((total, item) => total + item[key], 0);
   return {
     board_id: ALL, board_name: "All PCB types", width_mm: null, height_mm: null,
-    inspected: sum("inspected"), pass: sum("pass"), fail: sum("fail"), review: sum("review"), defects: sum("defects"),
+    inspected: sum("inspected"), pass: sum("pass"), fail: sum("fail"), defects: sum("defects"),
     defects_by_class: byClass,
     timings_ms: timed.count
       ? { comparison: timed.comparison / timed.count, ai: timed.ai / timed.count, total: timed.total / timed.count }
       : { comparison: null, ai: null, total: null },
     timed_inspections: timed.count,
-    review_reasons: [...reasons].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count).slice(0, 8),
     defect_points: [],
     last_inspected_at: items.map((item) => item.last_inspected_at).filter(Boolean).sort().at(-1) ?? null,
   };
@@ -96,7 +93,7 @@ export default function AnalyticsPage() {
   const [selected, setSelected] = useState<string>(ALL);
 
   const items = useMemo(() => (data?.boards ?? []).filter(
-    item => decisionCount(item.pass, item.fail, item.review) > 0
+    item => decisionCount(item.pass, item.fail) > 0
   ), [data]);
   const current = useMemo(
     () => (selected === ALL ? combine(items) : items.find((item) => item.board_id === selected) ?? combine([])),
@@ -143,7 +140,6 @@ export default function AnalyticsPage() {
             <DefectMap item={current} board={board} allSelected={selected === ALL} />
             <DefectClasses item={current} />
             <TimeBreakdown item={current} />
-            {SHOW_REVIEW && <ReviewReasons item={current} />}
           </div>
         </>
       )}
@@ -175,9 +171,9 @@ function ResultsByType({ items, selected, onSelect, name }: {
           <tbody>
             {items.map((item) => {
               const common = topClass(item);
-              const total = decisionCount(item.pass, item.fail, item.review);
-              const counts = { PASS: item.pass, FAIL: item.fail, REVIEW: item.review };
-              const colors = { PASS: "bg-decision-pass", FAIL: "bg-decision-fail", REVIEW: "bg-decision-review" };
+              const total = decisionCount(item.pass, item.fail);
+              const counts = { PASS: item.pass, FAIL: item.fail };
+              const colors = { PASS: "bg-decision-pass", FAIL: "bg-decision-fail" };
               return (
                 <tr key={item.board_id} onClick={() => onSelect(item.board_id)}
                   className={cn("cursor-pointer border-b border-foreground/5 transition-colors hover:bg-muted/40", selected === item.board_id && "bg-primary/10")}>
@@ -288,7 +284,7 @@ function TimeBreakdown({ item }: { item: BoardAnalytics }) {
     { label: "Alignment, decision and saving", value: other, color: "var(--color-chart-4)" },
   ];
   return (
-    <ChartCard className={SHOW_REVIEW ? undefined : "lg:col-span-2"} title="Where the time goes" description={`Average per inspection, over ${item.timed_inspections} timed inspection(s).`}>
+    <ChartCard className="lg:col-span-2" title="Where the time goes" description={`Average per inspection, over ${item.timed_inspections} timed inspection(s).`}>
       {total == null ? (
         <EmptyState title="No timing data yet" />
       ) : (
@@ -309,31 +305,6 @@ function TimeBreakdown({ item }: { item: BoardAnalytics }) {
             ))}
           </ul>
         </div>
-      )}
-    </ChartCard>
-  );
-}
-
-function ReviewReasons({ item }: { item: BoardAnalytics }) {
-  const max = Math.max(1, ...item.review_reasons.map((reason) => reason.count));
-  return (
-    <ChartCard title="Why boards went to REVIEW" description={`${item.review} of ${item.inspected} board(s) needed an operator (${percent(item.review, item.inspected)}%).`}>
-      {item.review_reasons.length === 0 ? (
-        <EmptyState title="No REVIEW decisions" description="Every board got a clear PASS or FAIL." />
-      ) : (
-        <ul className="space-y-3">
-          {item.review_reasons.map(({ reason, count }) => (
-            <li key={reason} className="text-sm">
-              <div className="flex items-start justify-between gap-3">
-                <span className="min-w-0 break-words">{reason}</span>
-                <span className="shrink-0 tabular-nums text-muted-foreground">{count}</span>
-              </div>
-              <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-muted">
-                <div className="h-full rounded-full bg-decision-review" style={{ width: `${(count / max) * 100}%` }} />
-              </div>
-            </li>
-          ))}
-        </ul>
       )}
     </ChartCard>
   );

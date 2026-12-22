@@ -44,14 +44,9 @@ test("all stages complete only after confirmed cloud upload", () => {
   }
 });
 
-test("only PASS and FAIL are shown, without changing historical decisions", () => {
+test("only PASS and FAIL are valid decisions", () => {
   assert.deepEqual([...decisions.VISIBLE_DECISIONS], ["PASS", "FAIL"]);
-  const inspections = ["PASS", "REVIEW", "FAIL", null].map(decision => ({ decision }));
-  const history = decisions.visibleHistory({ total: 4, inspections });
-  assert.equal(history.total, 3);
-  assert.deepEqual(history.inspections.map(item => item.decision), ["PASS", "FAIL", null]);
-  assert.equal(inspections[1].decision, "REVIEW");
-  assert.equal(decisions.decisionCount(7, 3, 2), 10);
+  assert.equal(decisions.decisionCount(7, 3), 10);
   assert.equal(decisions.visibleDecision("REVIEW"), null);
   for (const phase of ["annotating", "uploading", "done"]) {
     const steps = sharedPipelineSteps({ ...photo, phase, decision: "REVIEW" });

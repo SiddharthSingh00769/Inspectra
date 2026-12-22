@@ -179,7 +179,7 @@ def compare(golden, inspection, options):
                                 identity, boundary_size_known=True, allow_turns=True)
         metrics["Rotation"] = f"{match.rotation_deg}° CW"
         if match.rotation_margin < identity.min_margin or match.score < identity.unknown_score:
-            return result("Review", "Orientation is uncertain. Check the board, lighting and focus.")
+            return result("FAIL", "Orientation is uncertain. Check the board, lighting and focus.")
         rotated = np.ascontiguousarray(np.rot90(photo.board_image, -(match.rotation_deg//90)))
         mapped = replace(photo, board_image=rotated, board_px=rotated.shape[1::-1],
                          width_mm=width, height_mm=height, px_per_mm_x=rotated.shape[1]/width,
@@ -195,7 +195,7 @@ def compare(golden, inspection, options):
         output, processed = compare_grid(reference, capture, ppm, tuning, tiles, trace)
         region = output["regions"][0]
         if not region["aligned"]:
-            return result("Review", region["error"])
+            return result("FAIL", region["error"])
         mask = region["threshold_image"]
         diff = region["difference_image"]
         record("Difference", cv2.applyColorMap(diff, cv2.COLORMAP_INFERNO), mask,
@@ -239,9 +239,9 @@ def compare(golden, inspection, options):
         metrics["Colour review limit"] = f"{review_limit:g} (base {baseline:g})"
         check_colour(output, baseline, review_limit)
         if output["reference_mismatches"]:
-            return result("Review", output["reference_mismatches"][0]["reason"])
+            return result("FAIL", output["reference_mismatches"][0]["reason"])
         if options.enhanced and raw and not selected:
-            return result("Review", "The second comparison could not confirm the original changes. Check All candidates before accepting this board.")
+            return result("FAIL", "The second comparison could not confirm the original changes. Check All candidates before accepting this board.")
         return result("Differences found" if region["defects"] else "No differences found")
     except (ValueError, cv2.error) as exc:
         return result("Stopped", f"{phase} · {exc}")

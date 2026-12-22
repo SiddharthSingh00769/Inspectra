@@ -8,6 +8,7 @@ import numpy as np
 from inspection.defect_detection import difference_map
 from inspection.local_comparison import _ssim_loss, coarse_support, structural_evidence
 from inspection.preprocess import align, to_gray
+from backend.photo_processing import noise_adjusted_difference, prepare_photos
 
 
 def comparison_scale(reference, photo, canonical):
@@ -35,6 +36,18 @@ class TileComparison:
     # lab edge tolerance (10), SSIM radius (5) and edge filters (6).
     size: int = 1024
     padding: int = 16
+    # The lab's baseline comparison leaves these corrections off.
+    photo_jpeg: tuple[bool, bool] | None = None
+
+    def preprocess(self, reference, capture, mask):
+        if self.photo_jpeg is None:
+            return reference, capture
+        return prepare_photos(reference, capture, mask, self.photo_jpeg)
+
+    def threshold_input(self, difference, valid, minimum):
+        if self.photo_jpeg is None:
+            return difference
+        return noise_adjusted_difference(difference, valid, minimum)
 
     def grid(self, shape):
         h, w = shape[:2]

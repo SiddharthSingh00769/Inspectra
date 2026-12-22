@@ -529,7 +529,7 @@ def align(
     Features (ORB, RANSAC, full affine within plausible limits) are
     matched on structure images, so a golden image rendered in other
     colours than the inspection image still aligns; ECC on grey levels
-    is the fallback. Neither working raises AlignmentError (REVIEW).
+    is the fallback. If neither works, raise AlignmentError.
     """
 
     validate_image(image, "inspection image")
@@ -565,7 +565,7 @@ def align(
     if result is None:
         raise AlignmentError(
             "Could not align image to reference. "
-            "Board should be sent for REVIEW."
+            "Check the board orientation and framing."
         )
 
     transform, score = result

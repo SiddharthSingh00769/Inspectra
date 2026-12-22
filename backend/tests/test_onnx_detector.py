@@ -133,8 +133,8 @@ def test_model_detection_drives_existing_decision_and_sorting_message():
     mqtt.assert_called_once_with(record)
 
 
-def test_cv_pass_skips_ai_and_alignment_failure_is_reviewed():
-    for failures, expected in [([], "PASS"), ([{"reason": "alignment failed"}], "REVIEW")]:
+def test_cv_pass_skips_ai_and_alignment_failure_is_fail():
+    for failures, expected in [([], "PASS"), ([{"reason": "alignment failed"}], "FAIL")]:
         record = {"inspection_id": "INS-test", "board_id": "PCB-test", "comparison_mode": "whole_board",
                   "status": "inspecting", "plan": main.whole_board_plan(10, 5),
                   "regions": {1: {"region_no": 1, "upload_ms": 0}}}
@@ -150,6 +150,12 @@ def test_cv_pass_skips_ai_and_alignment_failure_is_reviewed():
             main.process_inspection("INS-test")
         ai.assert_not_called()
         assert record["decision"] == expected
+        if failures:
+            assert record["failure_reason"] == "alignment failed"
+            assert record["failure_stage"] == "comparison"
+            message = main.iot_mqtt.link.result_message(record)
+            assert message["decision"] == message["tray"] == "FAIL"
+            assert message["failure_reason"] == "alignment failed"
         assert record["model_version"] is None
         assert record["timings"]["ai_inspection_ms"] == 0
 
@@ -196,6 +202,6 @@ def test_unrelated_ai_detection_does_not_classify_cv_difference():
     assert record["decision"] == "FAIL"
     assert record["defects"] == []
     assert len(record["cv_candidates"]) == 1
-    assert "not classified" in record["review_reasons"][0]
+    assert "not classified" in record["failure_reasons"][0]
     assert record["failure_stage"] == "comparison"
     assert "OpenCV" in record["failure_reason"]

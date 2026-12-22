@@ -30,7 +30,7 @@ export const ROLES: RoleView[] = [
     label: "Production Manager",
     description: "Yield, throughput, defect analysis and PCB setup.",
     home: "/overview",
-    pages: ["/overview", "/live", "/history", "/analytics", "/registration"],
+    pages: ["/overview", "/live", "/history", "/analytics", "/opencv", "/registration"],
   },
   {
     id: "owner",

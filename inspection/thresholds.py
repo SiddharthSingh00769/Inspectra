@@ -14,7 +14,7 @@ config/machine.yaml:
                       `target_recall` of the real defects, because an
                       ignored real defect is an escape.
 
-Detections between the two go to REVIEW (an operator decides). Scores
+Detections between the two fail as suspected defects. Scores
 come from `python -m inspection.evaluate --calibrate` today, and from
 operator-reviewed boards once those are recorded.
 """
@@ -90,7 +90,7 @@ def suggest_thresholds(
     fail_confidence = fail["threshold"] if fail else None
     min_confidence = keep["threshold"] if keep else None
 
-    # The REVIEW band must not be inverted.
+    # The minimum score cannot exceed the confirmation threshold.
     if (
         fail_confidence is not None
         and min_confidence is not None

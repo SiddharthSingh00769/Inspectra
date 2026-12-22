@@ -2798,7 +2798,7 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False, *, 
         "total_regions": plan.total_regions,
         "regions": {},
         "decision": None,
-        "review_reasons": [],
+        "failure_reasons": [],
         "defects": [],
         "cv_candidates": [],
         "timings": {},
@@ -3231,16 +3231,8 @@ def decide(
     reference_mismatches: Optional[list] = None,
 ) -> tuple[str, list[str]]:
     """
-    Combines AI defects and CV candidates into PASS / FAIL / REVIEW,
-    with reasons for differences or checks requiring attention.
-
-    - AI detections below decision.min_confidence are ignored as noise
-    - an AI defect at or above its class's fail confidence
-      (decision.class_fail_confidence, else fail_confidence) -> FAIL
-    - a CV difference no AI defect overlaps -> FAIL
-    - otherwise a low-confidence AI defect or a region that could not
-      be aligned -> REVIEW
-    - otherwise -> PASS
+    Pass only a conclusive comparison with no detected or suspected defect.
+    A failed comparison is recorded separately from a confirmed AI detection.
     """
 
     ai_defects = [
@@ -3248,41 +3240,35 @@ def decide(
         if defect["confidence"] >= MIN_CONFIDENCE
     ]
 
-    failed = any(
-        defect["confidence"] >= fail_threshold(defect.get("class", ""))
-        for defect in ai_defects
-    )
+    classes = sorted({defect["class"].replace("_", " ") for defect in ai_defects
+                      if defect.get("class") and defect["confidence"] >= fail_threshold(defect["class"])})
+    reasons = ["AI detected " + ", ".join(classes) + "."] if classes else []
+    reasons.extend(failure["reason"] for failure in alignment_failures or [])
+    reasons.extend(mismatch["reason"] for mismatch in reference_mismatches or [])
 
-    reasons = [failure["reason"] for failure in alignment_failures or []]
-    # A golden reference that does not look like the board under any
-    # lighting cannot clear it, whatever the differences say.
-    reasons += [mismatch["reason"] for mismatch in reference_mismatches or []]
-
-    low_confidence = sum(
-        defect["confidence"] < fail_threshold(defect.get("class", ""))
-        for defect in ai_defects
-    )
-
-    if low_confidence:
-        thresholds = {fail_threshold(defect.get("class", "")) for defect in ai_defects
-                      if defect["confidence"] < fail_threshold(defect.get("class", ""))}
-        limit = (
-            f"{thresholds.pop():g} confidence" if len(thresholds) == 1
-            else "their class's fail confidence"
-        )
-        reasons.append(f"{low_confidence} AI defect(s) below {limit}")
+    for defect in ai_defects:
+        name = defect.get("class") or "defect"
+        confidence = defect["confidence"]
+        limit = fail_threshold(name)
+        if confidence < limit:
+            reasons.append(
+                f"AI flagged a possible {name.replace('_', ' ')} at {confidence:.1%} confidence, "
+                f"below the {limit:.1%} confirmation threshold. The PCB could not be cleared."
+            )
+        elif not defect.get("class"):
+            reasons.append("AI detected an unclassified defect.")
 
     unexplained = unexplained_cv_candidates(cv_candidates or [], ai_defects)
 
     if unexplained:
         regions = sorted({candidate["region_no"] for candidate in unexplained})
         reasons.append(
-            f"{len(unexplained)} visual difference(s) from the golden "
+            f"OpenCV found {len(unexplained)} visual difference(s) from the golden "
             f"reference not classified by the AI (region "
             f"{', '.join(str(number) for number in regions)})"
         )
 
-    return ("FAIL" if failed or unexplained else "REVIEW" if reasons else "PASS"), reasons
+    return ("FAIL" if reasons else "PASS"), list(dict.fromkeys(reasons))
 
 
 def locate_defects(defects: list, regions: dict) -> list:
@@ -3342,19 +3328,21 @@ def comparison_preview(region: dict, matched_ai: list, ppm: float) -> dict:
 
 
 def failure_details(inspection: dict) -> dict:
-    """Describe a FAIL, including older records that only stored review_reasons."""
+    """Use the recorded cause first, then reconstruct older failures from evidence."""
     if inspection.get("decision") != "FAIL":
         return {}
     if inspection.get("failure_reason"):
         return {"failure_stage": inspection["failure_stage"], "failure_reason": inspection["failure_reason"]}
 
-    reasons = inspection.get("review_reasons") or []
+    reasons = inspection.get("failure_reasons") or []
     if reasons and reasons[0].startswith(("Selected PCB type ", "PCB could not be identified", "Photo rejected at stage 1")):
         return {"failure_stage": "identification", "failure_reason": reasons[0]}
 
     classes = sorted({defect["class"].replace("_", " ") for defect in inspection.get("defects", [])
                       if defect.get("class") and defect.get("confidence", 0) >= fail_threshold(defect["class"])})
-    if classes:
+    if reasons:
+        reason = reasons[0]
+    elif classes:
         reason = "AI detected " + ", ".join(classes) + "."
     elif inspection.get("cv_candidates"):
         reason = "OpenCV found differences from the golden reference that the AI could not classify."
@@ -3418,12 +3406,12 @@ def process_inspection(inspection_id: str):
                     matching_ai.append(aligned_defect)
 
         update_live_photo(live_token, "deciding")
-        decision, review_reasons = decide(
+        decision, failure_reasons = decide(
             matching_ai, cv_candidates, alignment_failures,
             cv_result.get("reference_mismatches"),
         )
         if identity_failure:
-            decision, review_reasons = "FAIL", [identity_failure]
+            decision, failure_reasons = "FAIL", [identity_failure]
 
         if inspection.get("comparison_mode") == "whole_board" and cv_result["regions"]:
             try:
@@ -3438,7 +3426,7 @@ def process_inspection(inspection_id: str):
 
         failure = ({"failure_stage": "identification", "failure_reason": identity_failure}
                    if identity_failure else failure_details({
-                       "decision": decision, "defects": matching_ai, "cv_candidates": cv_candidates,
+                       "decision": decision, "failure_reasons": failure_reasons,
                    }))
         update_live_photo(live_token, "annotating", decision=decision, **failure)
         annotation_start = time_module.perf_counter()
@@ -3481,7 +3469,7 @@ def process_inspection(inspection_id: str):
 
         inspection["decision"] = decision
         inspection.update(failure)
-        inspection["review_reasons"] = review_reasons
+        inspection["failure_reasons"] = failure_reasons
         inspection["defects"] = ai_defects
         inspection["cv_candidates"] = cv_candidates
         inspection["model_version"] = ai_result["model_version"]
@@ -3524,7 +3512,7 @@ def process_inspection(inspection_id: str):
 
 
 def tray_for(decision: str) -> str:
-    """The tray a decision goes to: REVIEW boards go to FAIL."""
+    """Only a confirmed pass can use the PASS tray."""
 
     return "PASS" if decision == "PASS" else "FAIL"
 
@@ -4269,7 +4257,7 @@ def get_inspection(inspection_id: str):
         "decision": inspection["decision"],
         **failure_details(inspection),
         "defects": inspection["defects"],
-        "review_reasons": inspection["review_reasons"],
+        "failure_reasons": inspection.get("failure_reasons", []),
         "cv_candidates": inspection["cv_candidates"],
         "timings": inspection["timings"],
         "model_version": inspection["model_version"],
@@ -4302,7 +4290,7 @@ def get_inspections(
     board_id: Optional[str] = Query(default=None),
 
     decision: Optional[
-        Literal["PASS", "FAIL", "REVIEW"]
+        Literal["PASS", "FAIL"]
     ] = Query(default=None),
 
     from_date: Optional[str] = Query(
@@ -4408,7 +4396,6 @@ def record_sorted(
                 )
             )
 
-        # REVIEW boards go to the FAIL tray.
         expected_tray = tray_for(inspection["decision"])
 
         if request.tray != expected_tray:
@@ -4483,7 +4470,7 @@ def get_stats():
         if item["status"] == "done"
     ]
 
-    decision_counts = {"PASS": 0, "FAIL": 0, "REVIEW": 0}
+    decision_counts = {"PASS": 0, "FAIL": 0}
 
     defects_by_class = {name: 0 for name in DEFECT_CLASSES}
 
@@ -4527,7 +4514,6 @@ def get_stats():
         "total_inspections": len(completed),
         "pass_count": decision_counts["PASS"],
         "fail_count": decision_counts["FAIL"],
-        "review_count": decision_counts["REVIEW"],
         "defects_by_class": defects_by_class,
         "defects_by_region": defects_by_region,
         "average_inspection_time_ms": average_time
@@ -4543,7 +4529,7 @@ def get_analytics():
     Read-only quality summary per PCB type, from the same completed
     inspection records as /stats: decisions, defect classes, where defects
     are on the board (box centres as fractions of the board's width and
-    height), average processing times and the most common REVIEW reasons.
+    height) and average processing times.
     """
 
     try:
@@ -4567,17 +4553,16 @@ def get_analytics():
             "board_name": board.get("board_name"),
             "width_mm": board.get("width_mm"),
             "height_mm": board.get("height_mm"),
-            "inspected": 0, "pass": 0, "fail": 0, "review": 0, "defects": 0,
+            "inspected": 0, "pass": 0, "fail": 0, "defects": 0,
             "defects_by_class": {name: 0 for name in DEFECT_CLASSES},
             "timings_ms": {"comparison": 0.0, "ai": 0.0, "total": 0.0, "count": 0},
-            "review_reasons": {},
             "defect_points": [],
             "last_inspected_at": None,
         })
         summary["inspected"] += 1
         summary["last_inspected_at"] = summary["last_inspected_at"] or inspection.get("created_at")
         decision = inspection.get("decision")
-        if decision in ("PASS", "FAIL", "REVIEW"):
+        if decision in ("PASS", "FAIL"):
             summary[decision.lower()] += 1
 
         width, height = summary["width_mm"], summary["height_mm"]
@@ -4601,10 +4586,6 @@ def get_analytics():
             totals["total"] += timings.get("total_inspection_ms") or 0
             totals["count"] += 1
 
-        if decision == "REVIEW":
-            for reason in inspection.get("review_reasons") or []:
-                summary["review_reasons"][reason] = summary["review_reasons"].get(reason, 0) + 1
-
     result = []
     for summary in summaries.values():
         totals = summary["timings_ms"]
@@ -4613,10 +4594,6 @@ def get_analytics():
             key: round(value / count, 1) if count else None for key, value in totals.items()
         }
         summary["timed_inspections"] = count
-        summary["review_reasons"] = [
-            {"reason": reason, "count": number}
-            for reason, number in sorted(summary["review_reasons"].items(), key=lambda pair: -pair[1])[:8]
-        ]
         result.append(summary)
 
     result.sort(key=lambda item: -item["inspected"])

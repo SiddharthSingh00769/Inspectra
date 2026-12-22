@@ -4,7 +4,6 @@ import { useMemo, useState } from "react";
 import {
   CheckCircle2,
   ClipboardCheck,
-  Eye,
   LayoutDashboard,
   Timer,
   XCircle,
@@ -23,7 +22,7 @@ import {
   type ChartConfig,
 } from "@/components/ui/chart";
 import { decisionsOverTime, formatBucket, percent } from "@/lib/stats";
-import { decisionCount, SHOW_REVIEW, VISIBLE_DECISIONS } from "@/lib/decisions";
+import { decisionCount, VISIBLE_DECISIONS } from "@/lib/decisions";
 import type { DashboardStats } from "@/types/inspection";
 
 const DAY = 24 * 60 * 60_000;
@@ -71,7 +70,6 @@ function periodText(period: Period, fromDate: string) {
 
 const THROUGHPUT_CONFIG = {
   PASS: { label: "PASS", color: "var(--color-decision-pass)" },
-  ...(SHOW_REVIEW && { REVIEW: { label: "REVIEW", color: "var(--color-decision-review)" } }),
   FAIL: { label: "FAIL", color: "var(--color-decision-fail)" },
 } satisfies ChartConfig;
 
@@ -91,7 +89,7 @@ export default function OverviewPage() {
     [inspections.data, period, fromDate]
   );
   const label = (value: unknown) => formatBucket(String(value), throughput.stepMs);
-  const trend = (key: "total" | "PASS" | "FAIL" | "REVIEW") =>
+  const trend = (key: "total" | "PASS" | "FAIL") =>
     hourly.slice(-16).map((bucket) => bucket[key]);
 
   return (
@@ -125,12 +123,11 @@ export default function OverviewPage() {
             </p>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 items-center justify-center">
-            {stats.data && decisionCount(stats.data.pass_count, stats.data.fail_count, stats.data.review_count) > 0 ? (
+            {stats.data && decisionCount(stats.data.pass_count, stats.data.fail_count) > 0 ? (
               <YieldRing
                 counts={{
                   PASS: stats.data.pass_count,
                   FAIL: stats.data.fail_count,
-                  REVIEW: stats.data.review_count,
                 }}
               />
             ) : stats.isLoading ? (
@@ -223,12 +220,12 @@ function KpiRow({
   trend,
 }: {
   stats: DashboardStats;
-  trend: (key: "total" | "PASS" | "FAIL" | "REVIEW") => number[];
+  trend: (key: "total" | "PASS" | "FAIL") => number[];
 }) {
-  const total = decisionCount(stats.pass_count, stats.fail_count, stats.review_count);
+  const total = decisionCount(stats.pass_count, stats.fail_count);
 
   return (
-    <div className={`grid shrink-0 grid-cols-2 gap-2.5 md:gap-4 ${SHOW_REVIEW ? "xl:grid-cols-5" : "min-[34rem]:grid-cols-4"}`}>
+    <div className="grid shrink-0 grid-cols-2 gap-2.5 min-[34rem]:grid-cols-4 md:gap-4">
       <KpiCard
         title="Inspected"
         value={total}
@@ -255,17 +252,7 @@ function KpiRow({
         description={`${percent(stats.fail_count, total)}% rejected`}
         trend={trend("FAIL")}
       />
-      {SHOW_REVIEW && <KpiCard
-        title="Review"
-        value={stats.review_count}
-        icon={Eye}
-        tone="review"
-        share={percent(stats.review_count, total)}
-        description="Need an operator"
-        trend={trend("REVIEW")}
-      />}
       <KpiCard
-        className={SHOW_REVIEW ? "col-span-2 xl:col-span-1" : undefined}
         title="Avg. time"
         value={stats.average_inspection_time_ms}
         suffix=" ms"

@@ -112,7 +112,8 @@ def check_colour(output, baseline, limit):
 def inspect_photo_grid(reference, capture, golden, photo, canonical, settings):
     ppm = photo["comparison_ppm"]
     tuning = scale_settings(settings, ppm / canonical)
-    tiles = TileComparison()
+    jpeg = (golden.get("source_jpeg", False), photo.get("source_jpeg", False))
+    tiles = TileComparison(photo_jpeg=jpeg)
     output, processed = compare_grid(reference, capture, ppm, tuning, tiles)
     region = output["regions"][0]
     if not region["aligned"]:
@@ -123,7 +124,6 @@ def inspect_photo_grid(reference, capture, golden, photo, canonical, settings):
         return output
 
     backgrounds = [item.get("background_hint") for item in (golden, photo)]
-    jpeg = [item.get("source_jpeg", False) for item in (golden, photo)]
     selected = confirm_changes(reference, capture, backgrounds, jpeg, processed, region,
                                tiles, tuning, {})
     # Keep the original evidence available for AI matching, even for glare and fine lines.
@@ -133,6 +133,6 @@ def inspect_photo_grid(reference, capture, golden, photo, canonical, settings):
     if not selected:
         output["reference_mismatches"].append({
             "region_no": 1,
-            "reason": "The second comparison could not confirm the initial changes. Inspect the board manually.",
+            "reason": "OpenCV detected possible differences, but the second comparison could not confirm them. Inspect the board manually.",
         })
     return output

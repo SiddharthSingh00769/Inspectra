@@ -399,6 +399,11 @@ def detect_defects(
         if lighting_fit and all(entry["applied"] for entry in lighting_fit):
             reference_view = _match_shading(aligned_view, reference_view, alignment.mask)
 
+    if comparison is not None:
+        reference_view, aligned_view = comparison.preprocess(
+            reference_view, aligned_view, alignment.mask
+        )
+
     # A light blur stops sensor noise and sub-pixel misalignment from
     # showing up as differences.
     if blur_kernel_size > 1:
@@ -429,7 +434,9 @@ def detect_defects(
     )
 
     # 3. Use only valid pixels when calculating Otsu's threshold.
-    valid_pixels = difference[valid_mask > 0]
+    signal = (difference if comparison is None else
+              comparison.threshold_input(difference, valid_mask, min_difference))
+    valid_pixels = signal[valid_mask > 0]
 
     if valid_pixels.size == 0:
         raise ValueError("No valid overlapping image area after alignment")
@@ -458,10 +465,10 @@ def detect_defects(
     # pass when even the largest difference is below its evidence floor.
     if settings.structural_comparison and valid_pixels.max() >= .65 * min_difference:
         evidence = structural_evidence if comparison is None else comparison.evidence
-        strong, weak = evidence(aligned_view, reference_view, difference,
+        strong, weak = evidence(aligned_view, reference_view, signal,
                                 threshold, min_difference, settings.edge_tolerance_px)
     else:
-        strong, weak = difference >= threshold, difference >= min_difference
+        strong, weak = signal >= threshold, signal >= min_difference
     strong &= valid_mask > 0
     weak = (weak & (valid_mask > 0)).astype(np.uint8)
 
