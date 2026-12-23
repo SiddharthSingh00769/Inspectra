@@ -128,10 +128,18 @@ def match_focus(left, right, clean):
 
 
 def jpeg_cleanup(image):
-    """Bound corrections to weak ringing and block edges in JPEG inputs."""
-    smooth = cv2.bilateralFilter(image, 5, 12, 2)
-    return cv2.max(cv2.subtract(image, (5, 5, 5, 0)),
-                   cv2.min(smooth, cv2.add(image, (5, 5, 5, 0))))
+    """Estimate weak ringing in flat areas, away from pad and trace edges."""
+    gray = to_gray(image)
+    gradient = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    flat = gradient < 24
+    samples = cv2.absdiff(gray, cv2.medianBlur(gray, 3))[flat]
+    noise = float(np.percentile(samples, 90)) if samples.size else 0.
+    smooth = cv2.bilateralFilter(image, 5, min(20., 10 + 2 * noise), 2)
+    limit = min(6, 3 + round(noise))
+    corrected = cv2.max(cv2.subtract(image, (limit,) * 4),
+                        cv2.min(smooth, cv2.add(image, (limit,) * 4)))
+    corrected[~flat] = image[~flat]
+    return corrected
 
 
 def highlights(image):
@@ -208,7 +216,9 @@ def assess(processed, region, tiles, settings, exteriors, jpeg, metrics, record)
         overlay[glare] = (255, 190, 0)
         record("Exclusions", active.astype(np.uint8)*255, overlay,
                ("White · compared area", "Blue · possible reflections"))
-    radius = max(2, settings.edge_tolerance_px)
+    # On a matched JPEG grid, two pixels can cover an entire drill hole.
+    # Keep a one-pixel allowance for rounding after subpixel refinement.
+    radius = max(1 if any(jpeg) else 2, settings.edge_tolerance_px)
     delta = tiles.difference(left, right, settings.colour_difference, radius)
     np.maximum(delta, tiles.difference(right, left, settings.colour_difference, radius), out=delta)
     support = (delta >= settings.min_difference) & active
@@ -247,6 +257,18 @@ def assess(processed, region, tiles, settings, exteriors, jpeg, metrics, record)
             keep = votes >= .5 * count and np.any(changed & support[box] & (b[box] < 215))
         else:
             keep = kind != "Speck" and votes >= .5 * count
+        if not keep and any(jpeg) and count >= 5 and kind != "Bright pad change":
+            # A two-pixel neighbourhood can span both sides of a thin cut.
+            # Verify its local structure directly before dropping the finding.
+            # Require a coherent added or missing feature; JPEG ringing tends
+            # to alternate in sign along edges that still have similar SSIM.
+            loss = tiles.loss(a[bounds], b[bounds])
+            delta_y = b[bounds].astype(np.int16) - a[bounds]
+            structural = (pixels > 0) & (loss > .35) & ~glare[bounds]
+            contrast = settings.min_difference * .5
+            support_count = max(np.count_nonzero(structural & (delta_y >= contrast)),
+                                np.count_nonzero(structural & (delta_y <= -contrast)))
+            keep = support_count >= max(5, .35 * count)
         if keep:
             types[kind] += 1
             selected.append(defect)

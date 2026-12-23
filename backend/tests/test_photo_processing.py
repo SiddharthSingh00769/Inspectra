@@ -4,8 +4,9 @@ import numpy as np
 import pytest
 
 from backend import main, photo_processing
-from backend.lab_tiles import TileComparison, scale_settings
+from backend.lab_tiles import TileComparison, comparison_scale, scale_settings
 from backend.whole_board_cv import compare_grid, inspect_photo_grid
+from inspection.golden_reference import resize_board
 
 
 def pcb():
@@ -65,6 +66,46 @@ def test_local_threshold_penalty_is_bounded_and_ignores_invalid_pixels():
 def inspect(reference, capture):
     return inspect_photo_grid(reference, capture, {"source_jpeg": True},
                               {"source_jpeg": True, "comparison_ppm": 10}, 40, main.CV_SETTINGS)
+
+
+@pytest.mark.parametrize("capture_ppm", [5., 10.])
+@pytest.mark.parametrize("change, point_mm", [
+    ("clean", None), ("cut", (21.4, 15.8)), ("short", (21.4, 16.8)),
+    ("scratch", (19., 13.7)), ("faint", (19., 13.8)), ("hole", (21., 14.)),
+])
+def test_recompressed_boards_preserve_defect_locations(change, point_mm, capture_ppm):
+    original = pcb()
+    original[175:182, 165:305] = (70, 184, 202)  # Second parallel trace.
+    reference = camera_frame(original, 12, 1, 95)
+    if change == "cut":
+        original[154:163, 211:218] = (42, 100, 54)
+    elif change == "short":
+        original[155:182, 211:218] = (70, 184, 202)
+    elif change == "scratch":
+        original[136:139, 175:220] = (240, 230, 235)
+    elif change == "faint":
+        original[130:147, 180:215] += 30
+    elif change == "hole":
+        cv2.circle(original, (210, 140), 5, (0, 0, 0), -1)
+    capture = camera_frame(resize_board(original, 48, 32, capture_ppm), 42, 2, 75)
+    ppm = comparison_scale(10, capture_ppm, 40, jpeg=True)
+    assert ppm == capture_ppm
+    result = inspect_photo_grid(
+        resize_board(reference, 48, 32, ppm), capture,
+        {"source_jpeg": True, "native_ppm": 10},
+        {"source_jpeg": True, "comparison_ppm": ppm, "native_ppm": capture_ppm},
+        40, main.CV_SETTINGS,
+    )
+    assert not result["alignment_failures"] and not result["reference_mismatches"]
+    decision, _ = main.decide([], result["defects"], [], [])
+    if point_mm is None:
+        assert decision == "PASS" and not result["defects"]
+    else:
+        # A failure due to lighting or an unrelated artifact is not a detection.
+        x, y = point_mm
+        assert decision == "FAIL"
+        assert any(x0 <= x < x1 and y0 <= y < y1 for x0, y0, x1, y1 in
+                   (defect["bbox_mm"] for defect in result["defects"]))
 
 
 def test_jpeg_and_focus_run_once_before_first_difference(monkeypatch):

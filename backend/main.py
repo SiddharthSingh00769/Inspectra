@@ -3628,10 +3628,11 @@ def whole_board_photo(photo: GoldenAnalysis, board: dict, orientation=None, *, m
     # Legacy PNGs are already resampled to the canonical grid. Preserve that
     # grid so an identical upload takes the same single interpolation step.
     native = golden.get("native_ppm")
+    jpeg = photo.source_jpeg or golden.get("source_jpeg", False)
     ppm = comparison_scale(native or CAMERA.canonical_px_per_mm, mapped.px_per_mm,
-                           CAMERA.canonical_px_per_mm)
+                           CAMERA.canonical_px_per_mm, jpeg=bool(native and jpeg))
     if metadata is not None:
-        metadata.update(comparison_ppm=ppm, source_jpeg=photo.source_jpeg,
+        metadata.update(comparison_ppm=ppm, native_ppm=mapped.px_per_mm, source_jpeg=photo.source_jpeg,
                         background_hint=photo.background_hint)
     return board_at(mapped, ppm), mapped.warnings
 

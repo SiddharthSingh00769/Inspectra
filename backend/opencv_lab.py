@@ -159,9 +159,13 @@ def compare(golden, inspection, options):
                            labels=[f"{n} · {a.board_px[0]} × {a.board_px[1]} · {a.px_per_mm:.1f} px/mm"
                                    for n, a in zip(("Golden","Inspection"), boards)]))
         del images, outlines, image
-        ppm = comparison_scale(ref.px_per_mm, photo.px_per_mm, camera.canonical_px_per_mm)
+        jpeg = tuple(bytes(data[:2]) == b"\xff\xd8" for data in uploads)
+        use_jpeg = options.enhanced and any(jpeg)
+        ppm = comparison_scale(ref.px_per_mm, photo.px_per_mm, camera.canonical_px_per_mm,
+                               jpeg=use_jpeg)
         tuning = scale_settings(tuning, ppm / camera.canonical_px_per_mm)
-        tiles = TileComparison()
+        tiles = TileComparison(photo_jpeg=jpeg if use_jpeg else None,
+                               detail_ratio=ref.px_per_mm / photo.px_per_mm)
         shape = round(height * ppm), round(width * ppm)
         columns, rows = tiles.grid(shape)
         metrics["Scale"] = f"{ppm:.2f} px/mm"
@@ -220,7 +224,6 @@ def compare(golden, inspection, options):
         if raw and (options.enhanced or min(detail) < camera.min_px_per_mm):
             if options.enhanced:
                 phase = "Enhanced comparison"
-                jpeg = [bytes(data[:2]) == b"\xff\xd8" for data in uploads]
                 selected = confirm_changes(reference, capture, backgrounds, jpeg, processed, region,
                                            tiles, tuning, metrics, record)
             else:
@@ -233,7 +236,7 @@ def compare(golden, inspection, options):
         else:
             show("Result", raw, "Aligned inspection · yellow marks candidates")
         baseline = tuning.max_reference_residual
-        review_limit = colour_limit(region, processed, baseline)
+        review_limit = colour_limit(region, processed, baseline, jpeg=use_jpeg)
         residual = max(region["reference_residual"])
         metrics["Colour difference (90th percentile)"] = f"{residual:g}"
         metrics["Colour review limit"] = f"{review_limit:g} (base {baseline:g})"

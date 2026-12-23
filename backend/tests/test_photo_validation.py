@@ -29,6 +29,70 @@ def frame(board):
     return cv2.copyMakeBorder(board, 70, 70, 70, 70, cv2.BORDER_CONSTANT, value=(185, 185, 185))
 
 
+def conveyor(board):
+    """Vertical belt, pale workbench, partial sensor board and a green wire."""
+    photo = np.full((800, 600, 3), 210, np.uint8)
+    photo[:, 190:410] = 18
+    for y in range(0, 800, 54):
+        photo[y:y+3, 190:410] = 90
+    photo[480:680, :140] = (40, 110, 42)
+    cv2.line(photo, (599, 70), (475, 690), (40, 110, 42), 3)
+    if board is not None:
+        photo[225:575, 220:380] = np.rot90(cv2.resize(board, (350, 160)))
+    return photo
+
+
+@pytest.mark.parametrize("turns", range(4))
+def test_conveyor_reference_and_incoming_rotation(board, turns):
+    scene = conveyor(board)
+    ref = analyse_golden(scene, main.CAMERA, 70, 32)
+    assert ref.located_by == "detected"
+    assert ref.board_px == (350, 160)
+    assert (ref.width_mm, ref.height_mm) == (70, 32)
+    assert np.allclose(ref.corners_px, [[220, 575], [220, 225], [380, 225], [380, 575]], atol=1)
+    assert np.mean(cv2.absdiff(ref.board_image, cv2.resize(board, (350, 160)))) < 2
+    incoming = analyse_golden(np.rot90(scene, turns), main.CAMERA, allow_turns=True)
+    assert incoming.located_by == "detected"
+    profile = DesignProfile.from_image("A", 70, 32, ref.board_image, main.ID_SETTINGS)
+    design = {"width_mm": 70, "height_mm": 32, "_profile": profile}
+    aligned, _ = main.whole_board_photo(incoming, design)
+    assert np.mean(cv2.absdiff(aligned, cv2.resize(ref.board_image, aligned.shape[1::-1]))) < 2
+
+
+def test_conveyor_does_not_become_the_reference(board):
+    for scene in (conveyor(None), conveyor(board)[:450]):
+        with pytest.raises(GoldenImageError):
+            analyse_golden(scene, main.CAMERA)
+    with pytest.raises(GoldenImageError) as error:
+        analyse_golden(conveyor(board), main.CAMERA, 60, 32)
+    assert error.value.code == "size_mismatch"
+
+
+def test_conveyor_selects_central_board_over_larger_sensor(board):
+    scene = conveyor(board)
+    scene[355:700, 10:185] = (40, 110, 42)
+    scene[:, :8] = 210
+    photo = analyse_golden(scene, main.CAMERA, 70, 32)
+    assert photo.board_px == (350, 160)
+    assert min(x for x, _ in photo.corners_px) > 215
+
+
+def test_conveyor_tilted_jpeg_and_perspective(board):
+    scene = conveyor(None)
+    src = np.float32([[0, 0], [159, 0], [159, 349], [0, 349]])
+    dst = np.float32([[204, 233], [365, 220], [392, 568], [235, 580]])
+    upright = np.rot90(cv2.resize(board, (350, 160)))
+    cv2.warpPerspective(upright, cv2.getPerspectiveTransform(src, dst), (600, 800),
+                        dst=scene, borderMode=cv2.BORDER_TRANSPARENT)
+    raw = cv2.imencode(".jpg", scene, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+    reference = main._analyse_image(raw, 70, 32, False)
+    incoming = main._analyse_image(raw, 70, 32, True)
+    assert np.allclose(incoming.corners_px, dst, atol=3)
+    assert reference.board_px == incoming.board_px[::-1]
+    assert (incoming.width_mm, incoming.height_mm) == (32, 70)
+    assert np.array_equal(reference.board_image, np.rot90(incoming.board_image, -1))
+
+
 @pytest.fixture
 def local_photo_client(tmp_path, monkeypatch):
     # Exercise the real routes and PNG storage without cloud services.
@@ -447,6 +511,29 @@ def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_cli
         "defects": [{"class": "missing_hole", "confidence": .99, "source": "AI",
                      "bbox": [320, 225, 365, 255], "region_no": 1}], "model_version": "test"})
     assert inspect(marked)["decision"] == "FAIL"
+
+
+def test_lower_resolution_jpeg_uses_capture_scale(board, local_photo_client):
+    def upload(image, quality):
+        encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])[1]
+        return {"file": ("board.jpg", encoded.tobytes(), "image/jpeg")}
+
+    original = frame(board)
+    registration = local_photo_client.post(
+        "/boards/golden", files=upload(original, 95),
+        data={"board_name": "Mixed JPEG", "width_mm": 72, "height_mm": 48})
+    assert registration.status_code == 201
+    capture = cv2.resize(original, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+    response = local_photo_client.post(
+        "/inspections/from-photo", files=upload(capture, 75),
+        data={"board_id": registration.json()["board_id"]})
+    assert response.status_code == 200
+    record = main.inspections[response.json()["inspection_id"]]
+    assert record["decision"] == "PASS"
+    region = record["regions"][1]
+    assert region["native_ppm"] == pytest.approx(5, abs=.1)
+    assert region["comparison_ppm"] == region["native_ppm"]
+    assert not record["cv_candidates"]
 
 
 def test_legacy_canonical_golden_matches_original_photo(board, local_photo_client):

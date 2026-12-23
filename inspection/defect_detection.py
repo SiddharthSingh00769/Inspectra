@@ -390,6 +390,14 @@ def detect_defects(
         reference_view = local_reference(aligned_view, reference_view, alignment.mask,
                                          settings.local_alignment_px)
 
+    # A sharp pad and a compressed, colour-fringed pad can otherwise bias
+    # the gain estimate for the entire board before the images are matched.
+    early = getattr(comparison, "preprocess_before_lighting", False)
+    if early:
+        reference_view, aligned_view = comparison.preprocess(
+            reference_view, aligned_view, alignment.mask
+        )
+
     lighting_fit = None
     if settings.match_lighting:
         lighting_fit = []
@@ -399,7 +407,7 @@ def detect_defects(
         if lighting_fit and all(entry["applied"] for entry in lighting_fit):
             reference_view = _match_shading(aligned_view, reference_view, alignment.mask)
 
-    if comparison is not None:
+    if comparison is not None and not early:
         reference_view, aligned_view = comparison.preprocess(
             reference_view, aligned_view, alignment.mask
         )
