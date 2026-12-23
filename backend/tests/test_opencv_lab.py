@@ -56,8 +56,8 @@ def test_all_resolutions_use_same_cropping_and_adaptive_review(resolution, monke
     original_limit = lab.colour_limit
     calls = []
 
-    def observe(region, processed, baseline):
-        calls.append(original_limit(region, processed, baseline))
+    def observe(region, processed, baseline, **kwargs):
+        calls.append(original_limit(region, processed, baseline, **kwargs))
         return calls[-1]
 
     monkeypatch.setattr(lab, "colour_limit", observe)

@@ -22,8 +22,8 @@ A photo for inspection goes through the same steps, possibly without a
 size: it then has only proportions (analysis.measured is False) until
 it is identified and mapped onto its design's registered size.
 
-Width is along the camera travel (the image's horizontal axis), as in
-registration.
+Width is horizontal in the registered reference. The camera may see
+either side of the board along its horizontal axis.
 """
 
 import math
@@ -538,27 +538,168 @@ def _rectify(image, corners, angle, rectangularity, *, edge_coordinates=False):
     }
 
 
-def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
+def _mask_side(image, start, end, radius, band):
+    """Fit the first solder-mask transition along native pixel rows or columns."""
+    dx, dy = end - start
+    horizontal = abs(dx) > abs(dy)
+    if horizontal:
+        a, b, sign = start, end, np.sign(dx)
+    else:
+        a, b, sign = start[::-1], end[::-1], -np.sign(dy)
+    lo, hi = sorted((a[0], b[0]))
+    margin = .06 * (hi - lo)
+    x = np.arange(math.ceil(lo + margin), math.floor(hi - margin) + 1, dtype=np.float32)
+    if len(x) < 8:
+        return None
+    predicted = a[1] + (x - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
+    y = np.rint(predicted[:, None]) + sign * np.arange(-radius, radius + 1, dtype=np.float32)
+    x_grid = np.broadcast_to(x[:, None], y.shape)
+    u, v = (x_grid, y) if horizontal else (y, x_grid)
+    samples = cv2.remap(image, u, v, cv2.INTER_NEAREST)
+    hue, sat, value = cv2.split(cv2.cvtColor(samples, cv2.COLOR_BGR2HSV))
+    # JPEG subsamples colour. Measure the midpoint of the chroma transition
+    # rather than taking the first faintly tinted pixel on the belt.
+    chroma = np.where(band[hue] & (value >= 35), sat.astype(np.float32) * value / 255, 0)
+    level = .5 * np.median(chroma.max(axis=1))
+    if level < 5:
+        return None
+    hit = (chroma >= level).argmax(axis=1)
+    idx = np.arange(len(x))
+    before, after = chroma[idx, hit - 1], chroma[idx, hit]
+    edge = y[idx, hit] - sign * (after - level) / np.maximum(after - before, 1)
+    good = hit > 0
+    # Reject local interruptions from fittings and traces, keeping support
+    # across the length of the edge as the fit tightens.
+    for tolerance in (max(2., radius * .5), max(1.5, radius * .12)):
+        if good.mean() < .5 or np.ptp(x[good]) < .65 * (hi - lo):
+            return None
+        slope, offset = np.polyfit(x[good], edge[good], 1)
+        good = (hit > 0) & (abs(edge - (slope * x + offset)) <= tolerance)
+    if good.mean() < .5 or np.ptp(x[good]) < .65 * (hi - lo):
+        return None
+    slope, offset = np.polyfit(x[good], edge[good], 1)
+    return np.array([slope, -1, offset] if horizontal else [-1, slope, offset])
+
+
+def _conveyor_outline(image, expected_aspect, min_confidence, *, multiple_only=False):
+    """Find separate solder-mask regions even when the belt crosses the frame."""
+    h, w = image.shape[:2]
+    scale = min(1., 960 / max(h, w))
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    hue, sat, value = cv2.split(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))
+    rows, cols = hue.shape
+    cutoff, _ = cv2.threshold(sat, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    cutoff = np.clip(cutoff, 35, 95)
+    coloured = (sat >= cutoff) & (value >= 35)
+    # Learn the dominant hues from this capture. Hue wraps around at red.
+    hist = np.bincount(hue[coloured], minlength=180)
+    bins = np.arange(180)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    candidates = []
+    for _ in range(4):
+        peak = np.convolve(np.pad(hist, 5, mode="wrap"), np.ones(11), "valid").argmax()
+        delta = abs((bins - peak + 90) % 180 - 90)
+        band = delta <= 12
+        if hist[band].sum() < .015 * hue.size:
+            break
+        hist[band] = 0
+        mask = np.uint8(coloured & band[hue]) * 255
+        # Break thin wires first, then bridge holes in the PCB markings.
+        clean = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel, iterations=2)
+        contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if area < .04 * hue.size:
+                continue
+            x, y, cw, ch = cv2.boundingRect(contour)
+            if min(x, y, cols-x-cw, rows-y-ch) < 1:
+                continue  # A partial board or a fixture cut off by the frame.
+            rect = cv2.minAreaRect(contour)
+            rectangularity = area / np.prod(rect[1])
+            if rectangularity < max(.8, min_confidence):
+                continue
+            hull = cv2.convexHull(contour, clockwise=False)
+            quad = cv2.approxPolyDP(hull, .018 * cv2.arcLength(hull, True), True)
+            points = quad.reshape(4, 2) if len(quad) == 4 else cv2.boxPoints(rect)
+            # Start with the edge pointing most nearly to the right.
+            edges = np.roll(points, -1, axis=0) - points
+            lengths = np.linalg.norm(edges, axis=1)
+            first = np.argmax(edges[:, 0] / lengths)
+            points = np.roll(points, -first, axis=0)
+            lengths = np.roll(lengths, -first)
+            if np.any(np.minimum(lengths[:2], lengths[2:]) < .75 * np.maximum(lengths[:2], lengths[2:])):
+                continue
+            bw, bh = (lengths[:2] + lengths[2:]) / 2
+            centre = points.mean(axis=0) / (cols, rows)
+            score = rectangularity + np.sqrt(area / hue.size) - np.linalg.norm(centre - .5)
+            if expected_aspect and expected_aspect > 0:
+                # Proportions are evidence for choosing an object, never a
+                # substitute for measuring the four edges at full resolution.
+                error = abs(abs(math.log(bw / bh)) - abs(math.log(expected_aspect)))
+                score -= min(error, .5)
+            candidates.append((score, points, rectangularity, band))
+    if not candidates or (multiple_only and len(candidates) < 2):
+        return None
+    _, points, rectangularity, band = max(candidates, key=lambda item: item[0])
+    corners = np.float32((points + .5) * (w / cols, h / rows) - .5)
+    # Follow the first transition into solder mask, even when a white
+    # legend or an inner copper trace has a stronger gradient than the edge.
+    lengths = np.linalg.norm(np.roll(corners, -1, axis=0) - corners, axis=1)
+    radius = int(np.clip(.06 * min(lengths), 5, 72))
+    # Re-sample from the fitted sides once. Rounded contour corners can
+    # otherwise change the sampled rows after a quarter turn on small frames.
+    initial = corners
+    for _ in range(2):
+        lines = [_mask_side(image, a, b, radius, band)
+                 for a, b in zip(corners, np.roll(corners, -1, axis=0))]
+        if any(line is None for line in lines):
+            break
+        refined = _outline(lines, initial, 1.3 * radius, (w, h))
+        if refined is None:
+            break
+        corners = np.float32(refined)
+    dx, dy = corners[1] - corners[0]
+    found = _rectify(image, corners, math.degrees(math.atan2(dy, dx)), float(rectangularity),
+                     edge_coordinates=True)
+    found["mask_edges"] = corners is not initial
+    return found
+
+
+def _check_crop(image):
+    # Long belt edges alone can pass the layout test. A tight crop should
+    # have a common substrate colour on all four sides and in the interior.
+    view = cv2.resize(image, (160, 160), interpolation=cv2.INTER_AREA)
+    centre = view[60:100, 60:100]
+    substrate = np.median(centre, axis=(0, 1))
+    background, _ = _border_background(view)
+    sides = (view[:8], view[-8:], view[:, :8], view[:, -8:])
+    if not any(_colour_share(centre, colour) >= .15 and
+               all(_colour_share(side, colour) >= .15 for side in sides)
+               for colour in (substrate, background)):
+        raise GoldenImageError("board_unclear", "Could not isolate a complete PCB. "
+                               "Centre the board with all four edges visible or upload a tight crop.")
+    _require_layout(image)
+
+
+def _coarse_board(image: np.ndarray, min_confidence: float, expected_aspect=None) -> dict:
     """
     The board in the image: cut out and straightened. Raises
     GoldenImageError when no whole, rectangular board can be found.
 
-    The image is either cropped to the board, or shows it on a plain
-    background. The border colour tells which: on a background, it is
-    the background's, and the board found inside is mostly other
-    colours; cropped, it is the board's own (solder mask) colour, which
-    then covers much of the image, and what differs from it (parts,
-    copper) is no clean rectangle.
+    A mixed border can indicate a conveyor scene or a pre-cropped board.
+    A uniform border usually permits direct background subtraction.
     """
 
     height, width = image.shape[:2]
     background, unlike = _border_background(image)
 
     if unlike > CROPPED_BORDER_SHARE:
-        candidate = _adaptive_outline(image, min_confidence) or _texture_outline(image, min_confidence)
+        candidate = (_conveyor_outline(image, expected_aspect, min_confidence)
+                     or _adaptive_outline(image, min_confidence) or _texture_outline(image, min_confidence))
         if candidate is not None:
             return candidate
-        _require_layout(image)
+        _check_crop(image)
         return _cropped(image)
 
     # estimate_boundary works in mm; give it a nominal scale so its
@@ -569,7 +710,15 @@ def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
         min_confidence=min_confidence, scale_uncertainty=0.0,
     )
 
-    if boundary.status == "ok" and _colour_share(boundary.board_image, background) < BOARD_IS_BACKGROUND:
+    # Background subtraction keeps only the largest object. When it is
+    # small enough for other boards to fit, compare separate candidates.
+    simple = boundary.status == "ok" and _colour_share(boundary.board_image, background) < BOARD_IS_BACKGROUND
+    if not simple or boundary.board_image.size < .5 * image.size:
+        candidate = _conveyor_outline(image, expected_aspect, min_confidence, multiple_only=simple)
+        if candidate is not None:
+            return candidate
+
+    if simple:
 
         found = boundary.board_image.shape[0] * boundary.board_image.shape[1]
         if found < 0.05 * height * width:
@@ -619,7 +768,7 @@ def _coarse_board(image: np.ndarray, min_confidence: float) -> dict:
     if share >= BOARD_IS_BACKGROUND:
         # Sparse scratches and fabric can have high sharpness even in
         # an empty frame. Require some long structural edges in this case.
-        _require_layout(image)
+        _check_crop(image)
         # No board outline inside, yet the border colour covers much of
         # the image: most likely the board's own colour (the image is
         # cropped to the board). Said, so a wrong guess is seen.
@@ -797,8 +946,8 @@ def _outline(lines, corners, limit, image_size):
 def locate_board(image: np.ndarray, min_confidence: float = 0.8, *,
                  expected_aspect=None, allow_turns=False) -> dict:
     """Refine the selected outline on the original photo at native resolution."""
-    found = _coarse_board(image, min_confidence)
-    if found["located_by"] == "cropped":
+    found = _coarse_board(image, min_confidence, expected_aspect)
+    if found["located_by"] == "cropped" or found.pop("mask_edges", False):
         return found
     corners = np.float32(found["corners_px"])
     radius = int(np.clip(min(found["board_image"].shape[:2]) * .058, 4, 72))
@@ -880,9 +1029,8 @@ def resolve_scale(board_px, width_mm=None, height_mm=None) -> Optional[dict]:
                 f"(proportions {image_ratio:.3f}), which does not match "
                 f"{width_mm:g} x {height_mm:g} mm ({pcb_ratio:.3f}): "
                 f"{100 * error:.1f}% off, more than the "
-                f"{100 * ASPECT_TOLERANCE:g}% allowed. Check the width and height "
-                "(width is the image's horizontal side), or upload an image of the "
-                "correct board taken straight on (not at an angle)",
+                f"{100 * ASPECT_TOLERANCE:g}% allowed. Check the dimensions and "
+                "photograph the whole PCB from directly above.",
             )
         return {"width_mm": width_mm, "height_mm": height_mm, "px_per_mm_x": sx,
                 "px_per_mm_y": sy, "scale_source": "user_dimensions", "warnings": warnings}
@@ -937,7 +1085,7 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     if width_mm and height_mm and width_mm > 0 and height_mm > 0:
         design_aspect = width_mm / height_mm
     located = locate_board(image, min_confidence, expected_aspect=design_aspect,
-                           allow_turns=allow_turns)
+                           allow_turns=allow_turns or bool(width_mm and height_mm))
     if corrected:
         # The dashboard draws the outline over the original uploaded photo.
         k = calibration.camera_matrix
@@ -950,14 +1098,26 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     board = located["board_image"]
     board_px = (board.shape[1], board.shape[0])
 
-    try:
-        scale = resolve_scale(board_px, width_mm, height_mm)
-    except GoldenImageError as exc:
-        if not allow_turns or exc.code != "size_mismatch":
-            raise
-        # The operator may supply registered dimensions for a sideways
-        # capture. Keep measurements in photo coordinates until matching.
-        scale = resolve_scale(board_px, height_mm, width_mm)
+    # Validate in the entered coordinate system so the same 3% tolerance
+    # applies to a board in either orientation, including at the cutoff.
+    sideways = (width_mm and height_mm and width_mm > 0 and height_mm > 0
+                and (width_mm > height_mm) != (board_px[0] > board_px[1])
+                and abs(board_px[0] / board_px[1] / width_mm * height_mm - 1) > ASPECT_TOLERANCE)
+    scale = resolve_scale(board_px[::-1] if sideways else board_px, width_mm, height_mm)
+    if sideways:
+        if allow_turns:
+            # Inspection keeps the photo axes until the design matcher
+            # determines which of the four orientations matches the traces.
+            scale["width_mm"], scale["height_mm"] = height_mm, width_mm
+            scale["px_per_mm_x"], scale["px_per_mm_y"] = scale["px_per_mm_y"], scale["px_per_mm_x"]
+        else:
+            # Registration defines the reference axes. Preserve the mapping
+            # back to the uploaded image when turning the reference.
+            board = cv2.rotate(board, cv2.ROTATE_90_CLOCKWISE)
+            board_px = board_px[::-1]
+            corners = located["corners_px"]
+            located["corners_px"] = corners[-1:] + corners[:-1]
+            located["warnings"].append("Rotated the reference 90 degrees clockwise to match the PCB dimensions.")
     if scale is None:
         scale = {"width_mm": None, "height_mm": None, "px_per_mm_x": None,
                  "px_per_mm_y": None, "scale_source": None}

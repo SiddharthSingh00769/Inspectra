@@ -254,7 +254,7 @@ export function GoldenRegistration({
             placeholder="e.g. 68.6"
             className="h-10 sm:h-8"
           />
-          <FieldDescription>Along the image&apos;s horizontal side.</FieldDescription>
+          <FieldDescription>Width in the saved reference.</FieldDescription>
           <FieldError>{touched.width ? widthCheck.error : null}</FieldError>
         </Field>
         <Field data-invalid={touched.height && Boolean(heightCheck.error)}>
@@ -276,7 +276,7 @@ export function GoldenRegistration({
             placeholder="e.g. 53.3"
             className="h-10 sm:h-8"
           />
-          <FieldDescription>Along the image&apos;s vertical side.</FieldDescription>
+          <FieldDescription>Sideways photos rotate automatically.</FieldDescription>
           <FieldError>{touched.height ? heightCheck.error : null}</FieldError>
         </Field>
       </FieldGroup>

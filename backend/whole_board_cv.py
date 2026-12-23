@@ -3,25 +3,21 @@ import cv2
 import numpy as np
 
 from inspection.defect_detection import EDGE_MARGIN_PX
-from inspection.golden_reference import GoldenImageError, analyse_golden
+from inspection.golden_reference import analyse_golden
 from inspection.inspection import inspect_regions
+from inspection.local_comparison import _ssim_loss
+from inspection.preprocess import to_gray
 from backend.lab_refinement import assess, exterior
 from backend.lab_tiles import TileComparison, scale_settings
 
 
 def locate_photo(frame, camera, width, height, confidence, calibration, allow_turns, design_aspect=None):
-    # Always use registration geometry first. Retry sideways photos only if needed.
-    for turns in ([False, True] if allow_turns else [False]):
-        try:
-            return analyse_golden(frame, camera, width, height, min_confidence=confidence,
-                                  allow_turns=turns, calibration=calibration,
-                                  design_aspect=design_aspect)
-        except GoldenImageError as exc:
-            if turns or not allow_turns or exc.code != "size_mismatch":
-                raise
+    return analyse_golden(frame, camera, width, height, min_confidence=confidence,
+                          allow_turns=allow_turns, calibration=calibration,
+                          design_aspect=design_aspect)
 
 
-def colour_limit(region, processed, baseline):
+def colour_limit(region, processed, baseline, *, jpeg=False):
     """Estimate background variation after detection, without editing its inputs."""
     # Never relax an unsuccessful lighting fit or a broad scene change.
     changed = region["threshold_image"]
@@ -60,8 +56,19 @@ def colour_limit(region, processed, baseline):
                 return baseline
     # Three robust standard deviations, capped at twice the configured
     # baseline. Still compare against the original, unmasked 90th percentile.
-    mad = np.median(np.abs(values - centre), axis=0)
-    return float(np.clip(np.ceil(3 * 1.4826 * np.max(mad)), baseline, 2 * baseline))
+    deviations = np.abs(values - centre)
+    mad = np.median(deviations, axis=0)
+    limit = max(baseline, np.ceil(3 * 1.4826 * np.max(mad)))
+    # Flat JPEG blocks can give a tiny MAD despite ringing at many shared
+    # edges. Estimate the same three-sigma bound from the upper quartile
+    # only when the unaffected structure agrees. Never clear a candidate.
+    if jpeg and limit < max(region["reference_residual"]) <= 2 * baseline:
+        a, b = (to_gray(processed[key][sample]) for key in ("left", "right"))
+        if _ssim_loss(a, b)[keep].mean() < .06:
+            upper = np.percentile(deviations, 75, axis=0)
+            # Residuals are measured from zero rather than the median.
+            limit = max(limit, np.ceil(np.max(np.abs(centre) + 3 * upper / 1.15)))
+    return float(min(limit, 2 * baseline))
 
 
 def review_message(region, reason, limit):
@@ -113,13 +120,15 @@ def inspect_photo_grid(reference, capture, golden, photo, canonical, settings):
     ppm = photo["comparison_ppm"]
     tuning = scale_settings(settings, ppm / canonical)
     jpeg = (golden.get("source_jpeg", False), photo.get("source_jpeg", False))
-    tiles = TileComparison(photo_jpeg=jpeg)
+    native = golden.get("native_ppm"), photo.get("native_ppm")
+    ratio = native[0] / native[1] if all(native) else 1.
+    tiles = TileComparison(photo_jpeg=jpeg, detail_ratio=ratio)
     output, processed = compare_grid(reference, capture, ppm, tuning, tiles)
     region = output["regions"][0]
     if not region["aligned"]:
         return output
     baseline = tuning.max_reference_residual
-    check_colour(output, baseline, colour_limit(region, processed, baseline))
+    check_colour(output, baseline, colour_limit(region, processed, baseline, jpeg=any(jpeg)))
     if not region["defects"]:
         return output
 

@@ -2,7 +2,8 @@
 import cv2
 import numpy as np
 
-from backend.lab_refinement import jpeg_cleanup, match_focus
+from backend.lab_refinement import jpeg_cleanup, match_focus, refine
+from inspection.local_comparison import _ssim_loss
 from inspection.preprocess import to_gray
 
 
@@ -48,19 +49,64 @@ def paired_clahe(left, right, mask):
     return adjust(left, a, enhanced[:, ::2]), adjust(right, b, enhanced[:, 1::2])
 
 
-def smooth_chroma(image):
+def chroma_spread(left, right, mask):
+    """Measure distributed colour fringes without following isolated defects."""
+    stride = max(1, max(mask.shape) // 600)
+    sample = np.s_[::stride, ::stride]
+    valid = mask[sample] > 0
+    if valid.sum() < 1024:
+        return 0.
+    a, b = (cv2.cvtColor(x[sample], cv2.COLOR_BGR2YCrCb)[:, :, 1:] for x in (left, right))
+    difference = a[valid].astype(np.int16) - b[valid]
+    # A global colour cast should still be checked by the lighting model.
+    deviation = np.abs(difference - np.median(difference, axis=0))
+    return float(np.percentile(deviation.max(axis=1), 90))
+
+
+def smooth_chroma(image, spread=0.):
     """Reduce JPEG colour fringes while leaving luminance edges in place."""
     channels = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
-    channels[:, :, 1:] = cv2.GaussianBlur(channels[:, :, 1:], (5, 5), 1.2)
+    sigma = 1.2 + np.clip((spread - 10) / 20, 0., .5)
+    size = 7 if sigma > 1.2 else 5
+    channels[:, :, 1:] = cv2.GaussianBlur(channels[:, :, 1:], (size, size), sigma)
     return cv2.cvtColor(channels, cv2.COLOR_YCrCb2BGR)
 
 
-def prepare_photos(left, right, mask, jpeg):
+def match_sampling(left, right, mask, ratio, spread, loss_fn):
+    """Suppress resampling fringes where the two views share the same structure."""
+    # Area resampling and camera/JPEG filtering have different point spreads.
+    # Bound the additional anti-aliasing to less than one comparison pixel.
+    mismatch = 1 - min(ratio, 1 / ratio)
+    if spread >= 8:
+        mismatch = max(mismatch, .5)
+    if mismatch < .2:
+        return left, right
+    sigma = .4 + .3 * mismatch
+    # Compare structure at a common bandwidth. Pixel-scale JPEG ringing
+    # around an otherwise identical edge should not protect the ringing.
+    a, b = (cv2.GaussianBlur(to_gray(x), (5, 5), .75) for x in (left, right))
+    # Keep the original detail around new and missing features.
+    protected = (loss_fn(a, b) > .35) | (mask == 0)
+    protected = cv2.dilate(protected.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+
+    def filter_view(image, sharper):
+        blurred = cv2.GaussianBlur(image, (5, 5), sigma + (.1 if sharper else 0.))
+        blurred[protected] = image[protected]
+        return blurred
+
+    return filter_view(left, ratio > 1.25), filter_view(right, ratio < .8)
+
+
+def prepare_photos(left, right, mask, jpeg, detail_ratio=1., *, loss_fn=_ssim_loss):
     """Work on comparison copies only. Keep original pixels for AI and display."""
     def clean_image(image, compressed):
         filtered = denoise(image, mask)
         return jpeg_cleanup(filtered) if compressed else filtered
 
+    colour_jpeg = any(jpeg) and left.ndim == 3
+    spread = chroma_spread(left, right, mask) if colour_jpeg else 0.
+    if colour_jpeg and (spread >= 8 or detail_ratio < .8 or detail_ratio > 1.25):
+        left, _ = refine(left, right, mask)
     left, right = clean_image(left, jpeg[0]), clean_image(right, jpeg[1])
     # Estimate focus only on edges present in both views. Noise on flat
     # areas and a missing component must not determine the blur strength.
@@ -74,8 +120,9 @@ def prepare_photos(left, right, mask, jpeg):
     left, right, _ = match_focus(left, right, clean)
     left, right = paired_clahe(left, right, mask)
     # Match chroma bandwidth even when only one input was JPEG encoded.
-    if any(jpeg) and left.ndim == 3:
-        left, right = smooth_chroma(left), smooth_chroma(right)
+    if colour_jpeg:
+        left, right = smooth_chroma(left, spread), smooth_chroma(right, spread)
+        left, right = match_sampling(left, right, mask, detail_ratio, spread, loss_fn)
     return left, right
 
 

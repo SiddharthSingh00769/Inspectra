@@ -11,8 +11,11 @@ from inspection.preprocess import align, to_gray
 from backend.photo_processing import noise_adjusted_difference, prepare_photos
 
 
-def comparison_scale(reference, photo, canonical):
-    # Preserve the more detailed crop up to the detector's configured scale.
+def comparison_scale(reference, photo, canonical, *, jpeg=False):
+    # Upsampling a low-detail JPEG also magnifies its blocks and ringing.
+    # Use the common optical resolution when both native scales are known.
+    if jpeg:
+        return min(canonical, reference, photo)
     return min(canonical, max(reference, photo))
 
 
@@ -38,11 +41,17 @@ class TileComparison:
     padding: int = 16
     # The lab's baseline comparison leaves these corrections off.
     photo_jpeg: tuple[bool, bool] | None = None
+    detail_ratio: float = 1.
+
+    @property
+    def preprocess_before_lighting(self):
+        return any(self.photo_jpeg or ())
 
     def preprocess(self, reference, capture, mask):
         if self.photo_jpeg is None:
             return reference, capture
-        return prepare_photos(reference, capture, mask, self.photo_jpeg)
+        return prepare_photos(reference, capture, mask, self.photo_jpeg, self.detail_ratio,
+                              loss_fn=self.loss)
 
     def threshold_input(self, difference, valid, minimum):
         if self.photo_jpeg is None:
