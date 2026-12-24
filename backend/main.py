@@ -72,7 +72,6 @@ from inspection.board_identifier import (  # noqa: E402
 )
 from inspection.golden_reference import (  # noqa: E402
     PROVISIONAL_LONG_SIDE_MM,
-    CameraROI,
     GoldenAnalysis,
     GoldenImageError,
     resize_board,
@@ -126,20 +125,6 @@ CONFIG = load_config(CONFIG_PATH)
 # Camera calibration. The number of regions is NOT global: each board
 # gets its own scan plan from its size (see inspection/scan_plan.py).
 CAMERA = CameraConfig.from_config(CONFIG)
-
-# Conveyor inspection area for raw ESP32-CAM photos (inspection_roi).
-CAMERA_ROI = CameraROI.from_config(CONFIG.get("inspection_roi"))
-if CAMERA_ROI is None and (CONFIG.get("inspection_roi") or {}).get("enabled") is True:
-    logger.warning("machine.yaml: invalid inspection_roi, camera ROI disabled")
-
-# The Content-Type the ESP32-CAM firmware sends with golden registration
-# and inspection photos. Used only to choose how a photo is prepared
-# (camera ROI, never the whole frame as the board), not to authenticate.
-ESP32_CONTENT_TYPE = "multipart/form-data; boundary=----InspectraESP32Boundary"
-
-
-def is_esp32_capture(request: Request) -> bool:
-    return request.headers.get("content-type") == ESP32_CONTENT_TYPE
 
 MAX_FILE_SIZE = int(
     CONFIG.get("upload", {}).get("max_file_size_mb", 15)
@@ -1787,7 +1772,7 @@ def golden_response(golden: Optional[dict]) -> Optional[dict]:
 
 
 async def analyse_upload(file: UploadFile, width_mm, height_mm, *, allow_turns=False,
-                         design_aspect=None, raw_capture=False):
+                         design_aspect=None):
     """(analysis, contents, extension) of an uploaded golden image or
     inspection photo. The size, when given, is validated here
     (resolve_scale): positive, finite, and matching the board's
@@ -1797,11 +1782,11 @@ async def analyse_upload(file: UploadFile, width_mm, height_mm, *, allow_turns=F
 
     # Large camera photos must not block the server's event loop.
     analysis = await run_in_threadpool(_analyse_image, contents, width_mm, height_mm,
-                                       allow_turns, design_aspect, raw_capture)
+                                       allow_turns, design_aspect)
     return analysis, contents, extension
 
 
-def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=None, raw_capture=False):
+def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=None):
     image = cv2.imdecode(np.frombuffer(contents, dtype=np.uint8), cv2.IMREAD_COLOR)
 
     try:
@@ -1812,8 +1797,7 @@ def _analyse_image(contents, width_mm, height_mm, allow_turns, design_aspect=Non
     try:
         analysis = locate_photo(image, CAMERA, width_mm, height_mm,
                                 OVERVIEW_SETTINGS.min_boundary_confidence,
-                                calibration, allow_turns, design_aspect,
-                                raw_capture=raw_capture, camera_roi=CAMERA_ROI)
+                                calibration, allow_turns, design_aspect)
         hint = background_hint(image, analysis)
         if hint is not None:
             analysis.background_hint = [hint[0].tolist(), float(hint[1])]
@@ -1999,7 +1983,6 @@ def golden_report(analysis: GoldenAnalysis, *, registration_features: Optional[d
 
 @app.post("/boards/golden/analyze", dependencies=[Depends(board_access)])
 async def analyze_golden(
-    request: Request,
     file: UploadFile = File(...),
     # The board's physical size: required (pixels have no size).
     width_mm: float = Form(...),
@@ -2017,15 +2000,13 @@ async def analyze_golden(
     confirm before POST /boards/golden.
     """
 
-    analysis, _, _ = await analyse_upload(file, width_mm, height_mm,
-                                          raw_capture=is_esp32_capture(request))
+    analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
 
     return await run_in_threadpool(golden_report, analysis)
 
 
 @app.post("/boards/golden", status_code=201, dependencies=[Depends(board_access)])
 async def register_from_golden(
-    request: Request,
     board_name: str = Form(..., min_length=1),
     file: UploadFile = File(...),
     width_mm: float = Form(...),
@@ -2045,8 +2026,7 @@ async def register_from_golden(
     if not board_name:
         raise HTTPException(status_code=422, detail="Enter a PCB name")
 
-    analysis, _, _ = await analyse_upload(file, width_mm, height_mm,
-                                          raw_capture=is_esp32_capture(request))
+    analysis, _, _ = await analyse_upload(file, width_mm, height_mm)
     return await run_in_threadpool(_register_golden, analysis, board_name, description)
 
 
@@ -3853,20 +3833,19 @@ async def inspect_from_photo(
     # Photo analysis and cloud calls are blocking. Run the existing work in
     # a worker so progress and other requests can be served concurrently.
     progress_token = progress_token or uuid4().hex
-    camera = is_esp32_capture(request)
     begin_live_photo(progress_token, board_id)
     set_photo_progress(progress_token, "identifying")
     try:
         response = await run_in_threadpool(
             lambda: asyncio.run(_inspect_from_photo(
-                background_tasks, file, width_mm, height_mm, board_id, progress_token, batch_id, batch_item,
-                raw_capture=camera,
+                background_tasks, file, width_mm, height_mm, board_id, progress_token, batch_id, batch_item
             ))
         )
         # This firmware requires a legacy acknowledgement to wait for MQTT.
         # For an accepted stage-1 FAIL the comparison was skipped. Preserve
         # the actual identification in storage and never report a false MATCH.
-        if (board_id and camera
+        if (board_id and request.headers.get("content-type") ==
+                "multipart/form-data; boundary=----InspectraESP32Boundary"
                 and response.get("board_id") == board_id and response.get("inspection_id")):
             result = response["result"]
             if (response.get("failure_stage") == "identification" and response.get("failure_reason")
@@ -3981,8 +3960,6 @@ async def _inspect_from_photo(
     progress_token: Optional[str] = None,
     batch_id: Optional[str] = None,
     batch_item: Optional[int] = None,
-    # A raw ESP32-CAM photo (is_esp32_capture): camera ROI, no whole-frame crop.
-    raw_capture: bool = False,
 ):
     """
     Finds and identifies the board in one photo. On a MATCH (to the
@@ -4022,8 +3999,7 @@ async def _inspect_from_photo(
     photo_rejection = None
     try:
         analysis, contents, _ = await analyse_upload(file, width_mm, height_mm, allow_turns=True,
-                                                    design_aspect=design_aspect,
-                                                    raw_capture=raw_capture)
+                                                    design_aspect=design_aspect)
     except HTTPException as exc:
         cause = exc.__cause__
         # Not a photo problem (e.g. an invalid typed size): still a 4xx.
@@ -4040,8 +4016,7 @@ async def _inspect_from_photo(
             size_mismatch = True
             await file.seek(0)
             try:
-                analysis, contents, _ = await analyse_upload(file, None, None, allow_turns=True,
-                                                            raw_capture=raw_capture)
+                analysis, contents, _ = await analyse_upload(file, None, None, allow_turns=True)
             except HTTPException as again:
                 if not isinstance(again.__cause__, GoldenImageError):
                     raise
@@ -4197,8 +4172,7 @@ async def _inspect_from_photo(
     if (width_mm, height_mm) != registered_size:
         # The identification crop can include protruding connectors. Locate
         # the board again on the original upload using the golden dimensions.
-        analysis = await run_in_threadpool(_analyse_image, contents, *registered_size, True,
-                                           None, raw_capture)
+        analysis = await run_in_threadpool(_analyse_image, contents, *registered_size, True)
         orientation = None  # Verify orientation on the final crop.
     if supplied_size != registered_size:
         analysis.scale_source = "design"
