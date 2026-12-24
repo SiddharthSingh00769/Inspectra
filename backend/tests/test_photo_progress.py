@@ -15,7 +15,7 @@ def test_progress_can_be_read_while_photo_preparation_is_blocked():
     release = threading.Event()
     responses = []
 
-    async def prepare(_tasks, _file, _width, _height, _board, token, _batch, _item):
+    async def prepare(_tasks, _file, _width, _height, _board, token, _batch, _item, **_source):
         main.set_photo_progress(token, "preparing_regions", regions_received=1, total_regions=3)
         main.update_live_photo(token, "preparing_image", board_id="PCB-1")
         started.set()
@@ -46,7 +46,7 @@ def test_progress_can_be_read_while_photo_preparation_is_blocked():
 
 
 def test_photo_preparation_failure_is_visible_to_other_devices():
-    async def fail(*_args):
+    async def fail(*_args, **_source):
         raise RuntimeError("image could not be read")
 
     with patch.dict(main._live_photo, {}, clear=True), \
@@ -86,7 +86,7 @@ def test_batch_is_shared_counts_success_once_and_keeps_retries_separate():
 def test_photo_request_passes_batch_metadata_to_preparation():
     observed = []
 
-    async def prepare(_tasks, _file, _width, _height, _board, _token, batch_id, batch_item):
+    async def prepare(_tasks, _file, _width, _height, _board, _token, batch_id, batch_item, **_source):
         observed.append((batch_id, batch_item))
         return {"inspection_id": "INS-1"}
 
@@ -100,7 +100,7 @@ def test_photo_request_passes_batch_metadata_to_preparation():
 
 
 def test_esp32_cannot_acknowledge_an_unconfirmed_selection():
-    async def prepare(*_args):
+    async def prepare(*_args, **_source):
         return {"inspection_id": "INS-12345678", "board_id": "PCB-1", "resolved_board_id": None,
                 "result": {"result": "MATCH", "board_id": "PCB-2"}}
 

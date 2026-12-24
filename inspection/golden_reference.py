@@ -62,6 +62,49 @@ MAX_ANGLE_DEG = 8.0
 PROVISIONAL_LONG_SIDE_MM = 100.0
 
 
+@dataclass(frozen=True)
+class CameraROI:
+    """The conveyor's inspection area in a raw ESP32-CAM capture
+    (inspection_roi in config/machine.yaml), as shares of the frame.
+    Board detection runs inside it; it is never the board itself."""
+
+    x_min: float
+    x_max: float
+    y_min: float
+    y_max: float
+    # The framing the shares were measured on. A frame with other
+    # proportions may see another field of view, so the ROI is skipped.
+    reference_px: tuple[int, int] = (1600, 1200)
+
+    @classmethod
+    def from_config(cls, config: Optional[dict]) -> Optional["CameraROI"]:
+        """None when the section is missing, disabled or invalid."""
+        if not config or config.get("enabled") is not True:
+            return None
+        try:
+            roi = cls(*(float(config[key]) for key in ("x_min", "x_max", "y_min", "y_max")),
+                      tuple(int(v) for v in config.get("reference_px", (1600, 1200))))
+        except (KeyError, TypeError, ValueError):
+            return None
+        valid = (all(math.isfinite(v) for v in (roi.x_min, roi.x_max, roi.y_min, roi.y_max))
+                 and 0 <= roi.x_min < roi.x_max <= 1 and 0 <= roi.y_min < roi.y_max <= 1
+                 and len(roi.reference_px) == 2 and min(roi.reference_px) > 0)
+        return roi if valid else None
+
+    def box(self, shape) -> Optional[tuple[int, int, int, int]]:
+        """(x0, y0, x1, y1) px for a frame, or None when its proportions
+        differ from reference_px or the box would be under 2 px."""
+        height, width = shape[:2]
+        ref_w, ref_h = self.reference_px
+        if abs(width * ref_h - height * ref_w) > 0.005 * width * ref_h:
+            return None
+        x0, x1 = round(self.x_min * width), round(self.x_max * width)
+        y0, y1 = round(self.y_min * height), round(self.y_max * height)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            return None
+        return x0, y0, x1, y1
+
+
 class GoldenImageError(ValueError):
     """The image cannot be used; code says why (for the API)."""
 
@@ -682,13 +725,16 @@ def _check_crop(image):
     _require_layout(image)
 
 
-def _coarse_board(image: np.ndarray, min_confidence: float, expected_aspect=None) -> dict:
+def _coarse_board(image: np.ndarray, min_confidence: float, expected_aspect=None,
+                  raw_capture=False) -> dict:
     """
     The board in the image: cut out and straightened. Raises
     GoldenImageError when no whole, rectangular board can be found.
 
     A mixed border can indicate a conveyor scene or a pre-cropped board.
     A uniform border usually permits direct background subtraction.
+    A raw camera capture (raw_capture) is never taken as already cropped:
+    the whole image is not returned as the board.
     """
 
     height, width = image.shape[:2]
@@ -699,8 +745,11 @@ def _coarse_board(image: np.ndarray, min_confidence: float, expected_aspect=None
                      or _adaptive_outline(image, min_confidence) or _texture_outline(image, min_confidence))
         if candidate is not None:
             return candidate
-        _check_crop(image)
-        return _cropped(image)
+        if not raw_capture:
+            _check_crop(image)
+            return _cropped(image)
+        # On the conveyor a mixed border is the belt, platform, pads and
+        # fixtures, not the board: continue with the boundary detection below.
 
     # estimate_boundary works in mm; give it a nominal scale so its
     # smoothing suits the image size, and convert back to pixels.
@@ -765,7 +814,7 @@ def _coarse_board(image: np.ndarray, min_confidence: float, expected_aspect=None
     share = _colour_share(image, background)
     if share > 0.8 and boundary.status in ("incomplete", "unsupported"):
         raise GoldenImageError("board_cut_off", "Only part of the board is visible. Leave a margin around all four sides.")
-    if share >= BOARD_IS_BACKGROUND:
+    if share >= BOARD_IS_BACKGROUND and not raw_capture:
         # Sparse scratches and fabric can have high sharpness even in
         # an empty frame. Require some long structural edges in this case.
         _check_crop(image)
@@ -944,9 +993,9 @@ def _outline(lines, corners, limit, image_size):
 
 
 def locate_board(image: np.ndarray, min_confidence: float = 0.8, *,
-                 expected_aspect=None, allow_turns=False) -> dict:
+                 expected_aspect=None, allow_turns=False, raw_capture=False) -> dict:
     """Refine the selected outline on the original photo at native resolution."""
-    found = _coarse_board(image, min_confidence, expected_aspect)
+    found = _coarse_board(image, min_confidence, expected_aspect, raw_capture)
     if found["located_by"] == "cropped" or found.pop("mask_edges", False):
         return found
     corners = np.float32(found["corners_px"])
@@ -1065,7 +1114,9 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
                    width_mm=None, height_mm=None,
                    min_confidence: float = 0.8, allow_turns: bool = False,
                    calibration: Optional[CameraCalibration] = None,
-                   design_aspect: Optional[float] = None) -> GoldenAnalysis:
+                   design_aspect: Optional[float] = None,
+                   raw_capture: bool = False,
+                   camera_roi: Optional[CameraROI] = None) -> GoldenAnalysis:
     """
     Locates the board (locate_board), checks its proportions against the
     typed size and measures the native pixel density for resampling.
@@ -1074,6 +1125,10 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
     without: it is then returned unmeasured, its proportions known, and
     is mapped onto its design's registered size once identified.
     Problems with the image raise GoldenImageError.
+
+    raw_capture: a raw ESP32-CAM frame. The board is searched only inside
+    camera_roi (when set) and the whole frame is never taken as the board.
+    corners_px and image_px stay in the full frame's coordinates.
     """
 
     if image is None or image.ndim != 3 or image.shape[2] != 3 or min(image.shape[:2]) < 2:
@@ -1084,8 +1139,22 @@ def analyse_golden(image: np.ndarray, camera: CameraConfig,
         image = undistort(image, calibration)
     if width_mm and height_mm and width_mm > 0 and height_mm > 0:
         design_aspect = width_mm / height_mm
-    located = locate_board(image, min_confidence, expected_aspect=design_aspect,
-                           allow_turns=allow_turns or bool(width_mm and height_mm))
+    # The ROI is cut from the lens-corrected frame (calibration is for the
+    # full frame), and the outline is shifted back to that frame below.
+    roi = camera_roi.box(image.shape) if raw_capture and camera_roi is not None else None
+    search = image
+    if roi:
+        x0, y0, x1, y1 = roi
+        search = np.ascontiguousarray(image[y0:y1, x0:x1])
+    located = locate_board(search, min_confidence, expected_aspect=design_aspect,
+                           allow_turns=allow_turns or bool(width_mm and height_mm),
+                           raw_capture=raw_capture)
+    if roi:
+        located["corners_px"] = (np.float64(located["corners_px"]) + (x0, y0)).round(2).tolist()
+    elif raw_capture and camera_roi is not None:
+        located["warnings"].append(
+            f"Camera ROI skipped: the photo is {image.shape[1]} x {image.shape[0]} px, and the ROI "
+            f"is set for {camera_roi.reference_px[0]} x {camera_roi.reference_px[1]} px framing.")
     if corrected:
         # The dashboard draws the outline over the original uploaded photo.
         k = calibration.camera_matrix
