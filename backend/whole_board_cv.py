@@ -11,10 +11,12 @@ from backend.lab_refinement import assess, exterior
 from backend.lab_tiles import TileComparison, scale_settings
 
 
-def locate_photo(frame, camera, width, height, confidence, calibration, allow_turns, design_aspect=None):
+def locate_photo(frame, camera, width, height, confidence, calibration, allow_turns, design_aspect=None,
+                 raw_capture=False, camera_roi=None):
     return analyse_golden(frame, camera, width, height, min_confidence=confidence,
                           allow_turns=allow_turns, calibration=calibration,
-                          design_aspect=design_aspect)
+                          design_aspect=design_aspect, raw_capture=raw_capture,
+                          camera_roi=camera_roi)
 
 
 def colour_limit(region, processed, baseline, *, jpeg=False):
