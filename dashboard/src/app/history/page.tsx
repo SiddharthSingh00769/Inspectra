@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { History as HistoryIcon, Search, X } from "lucide-react";
+import { downloadHistoryReport, USE_MOCKS } from "@/lib/api";
+import { Download, History as HistoryIcon, Search, X } from "lucide-react";
 
 import { useBoards, useInspections } from "@/hooks/use-inspection";
 import { InspectionTable } from "@/components/inspections/InspectionTable";
@@ -29,6 +30,33 @@ const segments: Segment<DecisionFilter>[] = [
   { value: "FAIL", label: "Fail", tone: "text-decision-fail" },
 ];
 
+function ReportDownload({ ids }: { ids: string[] }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function download() {
+    setBusy(true);
+    setError("");
+    try {
+      await downloadHistoryReport(ids);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not download the PDF. Please retry.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <Button disabled={busy || !ids.length} onClick={download} aria-busy={busy}>
+        <Download aria-hidden="true" className="size-4" />
+        {busy ? "Preparing PDF..." : `Download PDF (${ids.length})`}
+      </Button>
+      {error && <p role="alert" className="max-w-sm text-sm text-destructive">{error}</p>}
+    </div>
+  );
+}
+
 export default function HistoryPage() {
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
@@ -48,6 +76,9 @@ export default function HistoryPage() {
     (decision === "ALL" || item.decision === decision) &&
     (!term || item.inspection_id.toLowerCase().includes(term) || item.board_id.toLowerCase().includes(term))
   );
+  const reportIds = inspections
+    .filter((item) => item.status === "done" && item.decision)
+    .map((item) => item.inspection_id);
   const totalPages = Math.max(1, Math.ceil(inspections.length / PAGE_SIZE));
   const currentPage = Math.min(page, totalPages);
   const pageInspections = inspections.slice(
@@ -76,8 +107,9 @@ export default function HistoryPage() {
       />
 
       <Card>
-        <CardHeader>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
           <CardTitle className="text-base">Previous inspections</CardTitle>
+          {!USE_MOCKS && <ReportDownload ids={reportIds} />}
         </CardHeader>
         <CardContent className="space-y-5">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -86,7 +118,7 @@ export default function HistoryPage() {
               <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input
                 aria-label="Search by inspection or PCB ID"
-                placeholder="Search inspection or PCB ID…"
+                placeholder="Search inspection or PCB ID..."
                 value={search}
                 onChange={(event) => { setSearch(event.target.value); setPage(1); }}
                 className="h-9 pr-8 pl-9 text-sm"
@@ -94,8 +126,8 @@ export default function HistoryPage() {
               {search && <button type="button" onClick={() => { setSearch(""); setPage(1); }} aria-label="Clear search" className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 text-muted-foreground hover:bg-foreground/10 hover:text-foreground"><X className="size-3.5" /></button>}
             </div>
           </div>
-          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-            <div className="space-y-1.5">
+          <div className="grid items-end gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor="board-filter">Board</Label>
               <Select
                 value={boardFilter}
@@ -110,7 +142,7 @@ export default function HistoryPage() {
                   id="board-filter"
                   aria-label="Filter by board"
                   disabled={boards.isLoading || boards.isError}
-                  className="h-10 w-full rounded-md sm:h-8"
+                  className="w-full rounded-md data-[size=default]:h-10 sm:data-[size=default]:h-8"
                 >
                   <SelectValue placeholder="All boards" />
                 </SelectTrigger>
@@ -118,14 +150,14 @@ export default function HistoryPage() {
                   <SelectItem value={ALL_BOARDS}>All boards</SelectItem>
                   {(boards.data?.boards ?? []).map((board) => (
                     <SelectItem key={board.board_id} value={board.board_id}>
-                      {board.board_id} · {board.board_name}
+                      {board.board_id} &middot; {board.board_name}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
 
-            <div className="space-y-1.5">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor="from">From</Label>
               <Input
                 id="from"
@@ -139,7 +171,7 @@ export default function HistoryPage() {
                 className="h-10 sm:h-8"
               />
             </div>
-            <div className="space-y-1.5">
+            <div className="flex min-w-0 flex-col gap-1.5">
               <Label htmlFor="to">To</Label>
               <Input
                 id="to"
@@ -155,16 +187,14 @@ export default function HistoryPage() {
             </div>
 
             {(from || to || boardFilter !== ALL_BOARDS || decision !== "ALL" || search) && (
-              <div className="flex items-end">
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="h-10 w-full sm:h-8 lg:w-auto"
-                  onClick={clearFilters}
-                >
-                  Clear filters
-                </Button>
-              </div>
+              <Button
+                type="button"
+                variant="outline"
+                className="h-10 w-full sm:h-8 lg:w-auto lg:justify-self-start"
+                onClick={clearFilters}
+              >
+                Clear filters
+              </Button>
             )}
           </div>
 
@@ -176,7 +206,7 @@ export default function HistoryPage() {
           )}
 
           {isLoading ? (
-            <p role="status" className="text-sm text-muted-foreground">Loading history…</p>
+            <p role="status" className="text-sm text-muted-foreground">Loading history...</p>
           ) : isError && !data ? (
             <ErrorState error={error} onRetry={() => refetch()} />
           ) : (
@@ -188,7 +218,7 @@ export default function HistoryPage() {
                 aria-label="History pagination"
               >
                 <p className="text-sm text-muted-foreground" aria-live="polite">
-                  Showing {firstResult}–{lastResult} of {inspections.length}{" "}
+                  Showing {firstResult}-{lastResult} of {inspections.length}{" "}
                   inspections
                 </p>
                 <div className="flex items-center justify-between gap-3 sm:justify-end">

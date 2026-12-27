@@ -10,7 +10,8 @@ from fastapi import (
     UploadFile
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from backend.inspection_report import inspection_pdf
 from starlette.concurrency import run_in_threadpool
 from dataclasses import replace
 from pydantic import BaseModel, ConfigDict, Field
@@ -4278,6 +4279,34 @@ def get_inspection(inspection_id: str):
         "machine_logs": inspection.get("machine_logs"),
         "stitched_image": inspection.get("stitched_image")
     }
+
+
+class HistoryReportRequest(BaseModel):
+    inspection_ids: list[str] = Field(min_length=1)
+
+
+@app.post("/inspections/report.pdf", response_class=Response)
+def download_history_report(request: HistoryReportRequest):
+    # Preserve the filtered order and selection as they were when Download was clicked.
+    try:
+        history = persistence.cloud_inspections()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Could not read inspections from cloud") from exc
+
+    records = []
+    for identifier in dict.fromkeys(request.inspection_ids):
+        item = history.get(identifier)
+        if not item or item["status"] != "done" or item["decision"] not in ("PASS", "FAIL"):
+            raise HTTPException(status_code=409, detail="History changed. Refresh and retry the download.")
+        records.append({**item, **failure_details(item)})
+
+    def image_path(key):
+        return cached_file(key) if goes_to_s3(key) else local_path(key)
+
+    return Response(inspection_pdf(records, image_path), media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="Inspectra-History.pdf"',
+        "Cache-Control": "private, no-store",
+    })
 
 
 # ============================================================
