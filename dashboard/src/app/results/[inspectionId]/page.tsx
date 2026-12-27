@@ -189,16 +189,10 @@ export default function InspectionDetailPage() {
             <DecisionBadge decision={data.decision} status={data.status} size="lg" />
           </div>
 
-          {data.decision === "FAIL" && data.failure_reason && (
-            <div className="rounded-xl border border-decision-fail/30 bg-decision-fail/10 p-4 text-sm">
-              <p className="flex items-center gap-2 font-semibold text-decision-fail">
-                <TriangleAlert className="size-4" />
-                {unconfirmed ? "PCB identification failed" : "Defect check failed"}
-              </p>
-              <p className="mt-1">{data.failure_reason}</p>
-              {data.failure_reasons?.filter(reason => reason !== data.failure_reason).map(reason => (
-                <p className="mt-1" key={reason}>{reason}</p>
-              ))}
+          {data.decision === "FAIL" && data.display_reason && (
+            <div className="flex items-center gap-2 rounded-xl border border-decision-fail/30 bg-decision-fail/10 p-4 text-sm">
+              <TriangleAlert className="size-4 shrink-0 text-decision-fail" />
+              <p>{data.display_reason}</p>
             </div>
           )}
 

@@ -173,7 +173,7 @@ export default function LivePage() {
       : ["uploading", "upload_failed", "done"].includes(live.phase) ? "done"
       : uploading ? "receiving" : "inspecting",
     decision: live.decision, error: live.error,
-    failure_stage: live.failure_stage, failure_reason: live.failure_reason,
+    failure_stage: live.failure_stage, display_reason: live.display_reason,
     stitched_status: live.phase === "done" ? "uploaded" : live.phase === "upload_failed" ? "failed" : null,
     identification_method: live.identification_method,
   } : baseView;
@@ -217,8 +217,8 @@ export default function LivePage() {
             <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-card px-5 py-4">
               <div><p className="text-sm text-muted-foreground">Latest decision · {view.inspection_id}</p>
                 <p className="text-xl font-semibold break-all">{boardName ?? currentBoardId}</p>
-                {view.decision === "FAIL" && view.failure_reason && (
-                  <p className="mt-1 text-sm text-decision-fail">{view.failure_reason}</p>
+                {view.decision === "FAIL" && view.display_reason && (
+                  <p className="mt-1 text-sm text-decision-fail">{view.display_reason}</p>
                 )}
               </div>
               <DecisionBadge size="lg" decision={decision} />
@@ -342,7 +342,7 @@ function mergeLiveInspection(live: LiveStatus, inspection: InspectionDetail): Li
     status: inspection.status,
     decision: inspection.decision,
     failure_stage: inspection.failure_stage,
-    failure_reason: inspection.failure_reason,
+    display_reason: inspection.display_reason,
     error: inspection.error,
     regions_received: inspection.regions_received,
     total_regions: inspection.total_regions,
@@ -362,7 +362,7 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
     return sharedPipelineSteps({
       token: data.inspection_id ?? "", board_id: data.board_id, inspection_id: data.inspection_id,
       phase: data.stitched_status === "uploaded" ? "done" : data.stitched_status === "failed" ? "upload_failed" : "uploading",
-      decision: data.decision, failure_stage: data.failure_stage, failure_reason: data.failure_reason,
+      decision: data.decision, failure_stage: data.failure_stage, display_reason: data.display_reason,
       identification_method: method === "selected" ? "selected" : "automatic", error: data.error,
     });
   }

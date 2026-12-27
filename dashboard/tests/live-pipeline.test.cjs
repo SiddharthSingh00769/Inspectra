@@ -76,13 +76,13 @@ test("selected boards are still verified", () => {
 test("identification failures finish as FAIL and never show comparison as running", () => {
   for (const method of ["automatic", "selected"]) {
     const reason = method === "selected" ? "Incoming board matches another type." : "No registered golden reference matched this PCB.";
-    const failed = { ...photo, identification_method: method, failure_stage: "identification", failure_reason: reason };
+    const failed = { ...photo, identification_method: method, failure_stage: "identification", failure_reason: reason, display_reason: "Unable to identify the PCB type." };
     for (const phase of ["starting_inspection", "deciding", "annotating", "saving_result", "uploading", "done"]) {
       const steps = sharedPipelineSteps({ ...failed, phase, decision: "FAIL" });
       assert.equal(steps[1].skipped, true);
       assert.equal(steps[2].skipped, true);
       assert.equal(steps[2].state, "done");
-      assert.equal(steps[3].detail, reason);
+      assert.equal(steps[3].detail, failed.display_reason);
       assert.equal(steps[3].state, ["uploading", "done"].includes(phase) ? "done" : "active");
       if (phase === "done") assert.match(steps[5].detail, /FAIL/);
     }
@@ -91,9 +91,15 @@ test("identification failures finish as FAIL and never show comparison as runnin
 
 test("a defect failure preserves the comparison stage and its own reason", () => {
   const steps = sharedPipelineSteps({ ...photo, phase: "done", decision: "FAIL",
-    failure_stage: "comparison", failure_reason: "AI detected open." });
+    failure_stage: "comparison", failure_reason: "AI detected open.", display_reason: "Defect detected by both OpenCV and AI." });
   assert.equal(steps[2].skipped, false);
-  assert.equal(steps[3].detail, "AI detected open.");
+  assert.equal(steps[3].detail, "Defect detected by both OpenCV and AI.");
+});
+
+test("technical diagnostics stay hidden on a failed inspection", () => {
+  const steps = sharedPipelineSteps({ ...photo, phase: "done", decision: "FAIL",
+    failure_stage: "comparison", failure_reason: "Colour difference exceeded the limit." });
+  assert.equal(steps[3].detail, "Decision: FAIL");
 });
 
 test("fast stages catch up in order while showing the actual upload stage", () => {

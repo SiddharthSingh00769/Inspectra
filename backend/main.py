@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal, Optional
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 import base64
 import asyncio
@@ -1346,7 +1347,7 @@ async def inspection_events(request: Request):
     )
 
 
-@app.get(FILES_URL_PREFIX + "/{storage_key:path}")
+@app.get(FILES_URL_PREFIX + "/{storage_key:path}", dependencies=[Depends(board_access)])
 def get_stored_file(storage_key: str):
     """A stored file (image, CSV) by its storage key, from the local
     cache or S3."""
@@ -1553,6 +1554,7 @@ class DeleteBoard(BaseModel):
     board_name: str = Field(min_length=1)
     created_at: str = Field(min_length=1)
     record_version: int | None
+    delete_inspections: Literal[True]
 
 
 def registration_files(board_id: str):
@@ -1574,6 +1576,76 @@ def registration_files(board_id: str):
                 raise OSError("Unexpected board object")
             keys.append(key)
     return keys, paths
+
+
+def inspection_files(identifier: str):
+    """Inventory only the validated inspection directory, including region images and records."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identifier):
+        raise OSError("Invalid inspection ID")
+    prefix = f"inspections/{identifier}/"
+    directory = STORAGE_ROOT.resolve() / prefix
+    paths = []
+
+    def visit(path):
+        if path.is_symlink() or path.resolve() != path:
+            raise OSError("Unexpected inspection cache location")
+        if path.is_dir():
+            for child in path.iterdir():
+                visit(child)
+        elif not path.is_file():
+            raise OSError("Unexpected inspection cache entry")
+        paths.append(path)
+
+    if directory.exists() or directory.is_symlink():
+        visit(directory)
+    keys = s3_client.list_files(prefix)
+    if any(not key.startswith(prefix) for key in keys):
+        raise OSError("Unexpected inspection object")
+    return keys, paths
+
+
+def remove_inventory(inventory):
+    keys, paths = inventory
+    failed = 0
+    for key in keys:
+        try:
+            s3_client.delete_file(key)
+        except RuntimeError:
+            failed += 1
+            logger.exception("Could not remove PCB object %s", key)
+    for path in paths:
+        try:
+            if path.is_dir():
+                path.rmdir()
+            else:
+                path.unlink(missing_ok=True)
+                _verified_golden.pop(path, None)
+        except OSError:
+            failed += 1
+            logger.exception("Could not remove PCB cache entry %s", path)
+    return failed
+
+
+def forget_inspections(identifiers):
+    with STATE_LOCK:
+        for identifier in identifiers:
+            inspections.pop(identifier, None)
+            _log_attempts.pop(identifier, None)
+            persistence.forget("inspection", identifier)
+            discard_photo_batch_item(identifier)
+    with _photo_progress_lock:
+        for token, progress in list(_photo_progress.items()):
+            if progress.get("inspection_id") in identifiers:
+                del _photo_progress[token]
+    with _live_photo_lock:
+        if _live_photo.get("inspection_id") in identifiers:
+            _live_photo.clear()
+        for token, photo in list(_overlapping_photos.items()):
+            if photo.get("inspection_id") in identifiers:
+                del _overlapping_photos[token]
+        retained = [event for event in _photo_events if event.get("inspection_id") not in identifiers]
+        _photo_events.clear()
+        _photo_events.extend(retained)
 
 
 def check_deletion_origin(request: Request):
@@ -1605,27 +1677,45 @@ def delete_board(board_id: str, confirmation: DeleteBoard):
             )
             if not board:
                 raise HTTPException(404, "PCB no longer registered.")
-            if any(board.get(k) != v for k, v in confirmation.model_dump().items()):
+            if any(board.get(k) != v for k, v in confirmation.model_dump(exclude={"delete_inspections"}).items()):
                 raise HTTPException(409, "PCB details changed. Refresh and confirm again.")
             with STATE_LOCK:
-                local = list(inspections.values())
+                local = dict(inspections)
                 cached = boards.get(board_id) or {}
                 if cached.get("pending_files") or board.get("pending_files"):
                     raise HTTPException(409, "Reference uploads are still pending.")
-            def busy(rows):
-                return any(row.get("board_id") == board_id and row.get("status") not in
-                           ("done", "error") for row in rows)
 
-            if busy(local) or busy(persistence.cloud_inspections().values()):
-                raise HTTPException(409, "This PCB has an unfinished inspection. Finish it before deleting.")
-            keys, paths = registration_files(board_id)
-            # Remove the registration conditionally before its files. A failed
-            # database check must leave the current design completely intact.
-            dynamodb_client.delete_registration(
-                board_id, confirmation.board_name, confirmation.created_at, confirmation.record_version
-            )
+            cloud = persistence.cloud_inspections()
+            related = set()
+            for source in (local, cloud):
+                for identifier, row in source.items():
+                    if row.get("board_id") != board_id:
+                        continue
+                    if row.get("status") not in ("done", "error"):
+                        raise HTTPException(409, "This PCB has an unfinished inspection. Finish it before deleting.")
+                    if any(identifier in other and other[identifier].get("board_id") != board_id
+                           for other in (local, cloud)):
+                        raise HTTPException(409, "Inspection ownership changed. Refresh and retry.")
+                    related.add(identifier)
+
+            registration = registration_files(board_id)
+            ids = sorted(related)
+            failed = 0
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                # Finish all storage checks before the first destructive operation.
+                inventories = dict(zip(ids, pool.map(inspection_files, ids)))
+                # DynamoDB transactions allow 100 operations including the registration.
+                for start in range(0, max(1, len(ids)), 99):
+                    batch = ids[start:start + 99]
+                    final = start + 99 >= len(ids)
+                    dynamodb_client.delete_registration(
+                        board_id, confirmation.board_name, confirmation.created_at, confirmation.record_version,
+                        [identifier for identifier in batch if identifier in cloud], final=final,
+                    )
+                    forget_inspections(set(batch))
+                    failed += sum(pool.map(remove_inventory, (inventories[i] for i in batch)))
         except AlreadyExists as exc:
-            raise HTTPException(409, "Registration changed. Refresh and confirm again.") from exc
+            raise HTTPException(409, "Registration or inspection changed. Refresh and confirm again.") from exc
         except (OSError, RuntimeError) as exc:
             logger.exception("Could not delete PCB %s", board_id)
             raise HTTPException(503, "Storage check or deletion failed. Refresh to verify the PCB.") from exc
@@ -1633,24 +1723,9 @@ def delete_board(board_id: str, confirmation: DeleteBoard):
         with STATE_LOCK:
             TAKEN_BOARD_IDS.add(board_id)
             boards.pop(board_id, None)
-            for row in local:
-                if row.get("board_id") == board_id:
-                    row.pop("_selected_design", None)
         persistence.forget("board", board_id)
-        failed = 0
-        for key in keys:
-            try:
-                s3_client.delete_file(key)
-            except RuntimeError:
-                failed += 1
-                logger.exception("Could not remove PCB object %s", key)
-        for path in paths:
-            try:
-                path.unlink(missing_ok=True)
-                _verified_golden.pop(path, None)
-            except OSError:
-                failed += 1
-                logger.exception("Could not remove PCB cache file %s", path)
+        failed += remove_inventory(registration)
+        notify_live_photo()
         logger.info("Deleted PCB %s, file cleanup failures: %d", board_id, failed)
         return {"board_id": board_id, "files_failed": failed}
 
@@ -2868,7 +2943,7 @@ def _create_inspection(request: InspectionCreate, whole_board: bool = False, *, 
 # POST /inspections/{id}/regions
 # ============================================================
 
-@app.post("/inspections/{inspection_id}/regions")
+@app.post("/inspections/{inspection_id}/regions", dependencies=[Depends(board_access)])
 async def upload_region(
 
     inspection_id: str,
@@ -3352,6 +3427,29 @@ def failure_details(inspection: dict) -> dict:
     return {"failure_stage": "comparison", "failure_reason": reason}
 
 
+def display_failure(inspection: dict) -> dict:
+    """Dashboard and PDF wording only. Preserve the recorded diagnostics for other consumers."""
+    details = failure_details(inspection)
+    if inspection.get("decision") != "FAIL":
+        return details
+    if details.get("failure_stage") == "identification":
+        return {**details, "display_reason": "Unable to identify the PCB type."}
+
+    cv = inspection.get("cv_candidates") or []
+    ai = inspection.get("defects") or []
+    reasons = inspection.get("failure_reasons") or [details.get("failure_reason") or ""]
+    # AI detections in the inspection record have already been matched to OpenCV evidence.
+    confirmed = any(reason.startswith("AI detected ") for reason in reasons)
+    unclassified = any(reason.startswith("OpenCV found ") and "not classified" in reason
+                       for reason in reasons)
+    messages = []
+    if cv and ai and confirmed:
+        messages.append("Defect detected by both OpenCV and AI.")
+    if cv and (not ai or unclassified):
+        messages.append("Defect detected by OpenCV but could not be classified by AI.")
+    return {**details, "display_reason": " ".join(messages)} if messages else details
+
+
 def process_inspection(inspection_id: str):
     """Runs in the background after POST /run returns 202."""
 
@@ -3429,7 +3527,11 @@ def process_inspection(inspection_id: str):
                    if identity_failure else failure_details({
                        "decision": decision, "failure_reasons": failure_reasons,
                    }))
-        update_live_photo(live_token, "annotating", decision=decision, **failure)
+        live_details = display_failure({
+            **failure, "decision": decision, "failure_reasons": failure_reasons,
+            "cv_candidates": cv_candidates, "defects": ai_defects,
+        })
+        update_live_photo(live_token, "annotating", decision=decision, **live_details)
         annotation_start = time_module.perf_counter()
         annotated_images = save_annotated_images(
             inspection_id,
@@ -3675,8 +3777,8 @@ def photo_changes(after: str = ""):
         if reset:
             photos = [dict(_live_photo)] if _live_photo else []
         else:
-            count = _photo_sequence - sequence
-            photos = list(_photo_events)[-count:] if count else []
+            # Deleted inspections may leave gaps in the sequence.
+            photos = [event for event in _photo_events if event["sequence"] > sequence]
         return {"cursor": cursor, "reset": reset, "photos": photos}
 
 
@@ -4257,7 +4359,7 @@ def get_inspection(inspection_id: str):
         "regions_received": inspection["regions_received"],
         "total_regions": inspection["total_regions"],
         "decision": inspection["decision"],
-        **failure_details(inspection),
+        **display_failure(inspection),
         "defects": inspection["defects"],
         "failure_reasons": inspection.get("failure_reasons", []),
         "cv_candidates": inspection["cv_candidates"],
@@ -4285,7 +4387,7 @@ class HistoryReportRequest(BaseModel):
     inspection_ids: list[str] = Field(min_length=1)
 
 
-@app.post("/inspections/report.pdf", response_class=Response)
+@app.post("/inspections/report.pdf", response_class=Response, dependencies=[Depends(board_access)])
 def download_history_report(request: HistoryReportRequest):
     # Preserve the filtered order and selection as they were when Download was clicked.
     try:
@@ -4298,7 +4400,7 @@ def download_history_report(request: HistoryReportRequest):
         item = history.get(identifier)
         if not item or item["status"] != "done" or item["decision"] not in ("PASS", "FAIL"):
             raise HTTPException(status_code=409, detail="History changed. Refresh and retry the download.")
-        records.append({**item, **failure_details(item)})
+        records.append({**item, **display_failure(item)})
 
     def image_path(key):
         return cached_file(key) if goes_to_s3(key) else local_path(key)
@@ -4380,7 +4482,7 @@ def get_inspections(
             "inspection_id": item["inspection_id"],
             "board_id": item["board_id"],
             "decision": item["decision"],
-            **failure_details(item),
+            **display_failure(item),
             "status": item["status"],
             "defect_count": len(item["defects"]),
             "model_version": item["model_version"],
@@ -4401,7 +4503,7 @@ def get_inspections(
 # ============================================================
 
 
-@app.post("/inspections/{inspection_id}/sorted")
+@app.post("/inspections/{inspection_id}/sorted", dependencies=[Depends(board_access)])
 def record_sorted(
     inspection_id: str,
     request: SortingRequest
@@ -4453,7 +4555,7 @@ def record_sorted(
     }
 
 
-@app.post("/inspections/{inspection_id}/machine-logs")
+@app.post("/inspections/{inspection_id}/machine-logs", dependencies=[Depends(board_access)])
 def retry_machine_logs(inspection_id: str):
     """
     Uploads the annotated stitched image again if it is not in S3 (node
@@ -4753,6 +4855,12 @@ def records_with_pending_files() -> list:
 
 
 def retry_pending_work(force: bool = False) -> dict:
+    # An upload retry must not re-create files or records during a deletion.
+    with contextmanager(board_access)():
+        return _retry_pending_work(force)
+
+
+def _retry_pending_work(force: bool) -> dict:
     """
     One round of retries: unsaved record changes, file uploads and
     annotated stitched images (each inspection at most every
@@ -4797,7 +4905,12 @@ def maintenance_loop(stop: threading.Event) -> None:
         try:
             if not STORAGE_STATUS["loaded"]:
                 recover_state()
-            retry_pending_work()
+            try:
+                retry_pending_work()
+            except HTTPException as exc:
+                if exc.status_code == 409:
+                    continue  # Deletion owns storage until the next maintenance pass.
+                raise
             now = time_module.monotonic()
             if STORAGE_STATUS["loaded"] and now - last_cache_sweep >= ANNOTATED_CACHE_SWEEP_INTERVAL_S:
                 last_cache_sweep = now

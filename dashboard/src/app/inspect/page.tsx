@@ -323,15 +323,7 @@ function PhotoRow({
 
           {photo.state === "not_identified" && response && (
             <div className="space-y-1 text-xs text-decision-review">
-              <p>
-                Not inspected: the photo was not recognised as a registered design.
-                Select its PCB type above and press Inspect again.
-              </p>
-              {response.result.reasons.map((reason) => (
-                <p key={reason} className="text-muted-foreground">
-                  {reason}
-                </p>
-              ))}
+              <p>Unable to identify the PCB type.</p>
             </div>
           )}
 
@@ -389,8 +381,8 @@ function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-xs">
       <DecisionBadge decision={data?.decision ?? null} status={data?.status ?? "inspecting"} />
-      {data?.decision === "FAIL" && data.failure_reason && (
-        <span className="text-decision-fail">{data.failure_reason}</span>
+      {data?.decision === "FAIL" && data.display_reason && (
+        <span className="text-decision-fail">{data.display_reason}</span>
       )}
       {data?.status === "error" && <span className="text-decision-fail">{data.error}</span>}
       {data?.status === "done" && !stored && (

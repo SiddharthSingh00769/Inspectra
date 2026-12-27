@@ -66,6 +66,39 @@ def test_unfinished_inspection_has_no_report(report):
     assert download().status_code == 409
 
 
+@pytest.mark.parametrize("stage,ai,cv,reasons,expected", [
+    ("comparison", True, True, ["AI detected open."], "Defect detected by both OpenCV and AI."),
+    ("comparison", False, True, ["Colour difference 13", "OpenCV found 2 differences not classified by the AI"],
+     "Defect detected by OpenCV but could not be classified by AI."),
+    ("identification", False, False, ["Selected PCB type mismatch"], "Unable to identify the PCB type."),
+    ("comparison", False, False, ["The second comparison could not confirm them."], None),
+    ("comparison", True, True, ["AI flagged a possible open below the confirmation threshold."], None),
+    ("comparison", False, False, ["Alignment failed."], None),
+])
+def test_display_reasons_preserve_diagnostics(report, stage, ai, cv, reasons, expected, monkeypatch):
+    record, download = report
+    record.update(decision="FAIL", failure_stage=stage, failure_reason=reasons[0],
+                  failure_reasons=reasons, defects=[{"class": "open"}] if ai else [],
+                  cv_candidates=[{}] if cv else [])
+    details = main.display_failure(record)
+    assert details.get("display_reason") == expected
+    assert details["failure_reason"] == reasons[0]
+    from backend import inspection_report
+    texts = []
+    original = inspection_report.paragraph
+
+    def capture(value, *args, **kwargs):
+        texts.append(value)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(inspection_report, "paragraph", capture)
+    assert download().status_code == 200
+    assert not set(reasons).intersection(texts)
+    if expected:
+        assert expected in texts
+    assert record["decision"] == "FAIL" and "display_reason" not in record
+
+
 def test_filtered_pages(report, monkeypatch):
     record, download = report
     history = {str(i): dict(record, inspection_id=str(i)) for i in range(15)}

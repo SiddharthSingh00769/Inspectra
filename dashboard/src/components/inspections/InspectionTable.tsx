@@ -75,7 +75,7 @@ export function InspectionTable({
                     `${item.defect_count} defect${item.defect_count === 1 ? "" : "s"}`} ·{" "}
                   {formatRelative(item.created_at)}
                 </p>
-                {item.failure_reason && <p className="text-xs text-decision-fail">{item.failure_reason}</p>}
+                {item.display_reason && <p className="text-xs text-decision-fail">{item.display_reason}</p>}
               </div>
               <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
             </Link>
@@ -126,8 +126,8 @@ export function InspectionTable({
                 </TableCell>
                 <TableCell>
                   <DecisionBadge decision={item.decision} status={item.status} />
-                  {item.failure_reason && (
-                    <p className="mt-1 max-w-xs text-xs whitespace-normal text-muted-foreground">{item.failure_reason}</p>
+                  {item.display_reason && (
+                    <p className="mt-1 max-w-xs text-xs whitespace-normal text-muted-foreground">{item.display_reason}</p>
                   )}
                 </TableCell>
                 <TableCell className="text-center">
