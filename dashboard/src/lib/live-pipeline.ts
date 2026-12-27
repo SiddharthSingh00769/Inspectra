@@ -1,4 +1,4 @@
-import { visibleDecision } from "@/lib/decisions";
+import { failureReasons, visibleDecision } from "@/lib/decisions";
 import type { LivePhotoProgress } from "@/lib/api";
 
 export interface PipelineStep {
@@ -33,21 +33,20 @@ export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
     : photo.phase === "error" ? (positions[photo.error_phase ?? ""] ?? 0)
     : (positions[photo.phase] ?? 0);
   const details = [
-    unconfirmed ? "Unable to identify the PCB type." : photo.identification_method === "selected"
+    unconfirmed ? "PCB type could not be confirmed" : photo.identification_method === "selected"
       ? "Verify the selected PCB type against the photo"
       : position > 0 ? "PCB type identified automatically" : "Finding and identifying the PCB type",
     unconfirmed ? "No reference image selected for comparison" : "Straighten the complete board image",
     unconfirmed ? "CV comparison and AI detection skipped" :
       photo.phase === "starting_inspection" ? "Starting comparison with the golden reference" : "Compare the board with the golden reference",
-    photo.decision === "FAIL" && photo.display_reason ? photo.display_reason :
-      decision ? `Decision: ${decision}` : photo.decision ? "Inspection processed" : "Prepare the inspection decision",
+    failureReasons(photo).join(" ") || (decision ? `Decision: ${decision}` : photo.decision ? "Inspection processed" : "Prepare the inspection decision"),
     photo.phase === "done" ? "Annotated image saved to cloud" : "Upload the annotated image to the cloud",
     photo.phase === "done" ? (decision ? `Inspection finished: ${decision}` : "Inspection finished") : "Waiting for the annotated image upload",
   ];
   const names = ["Photo & identification", "Prepare board image", "Compare images", "Inspection result", "Upload annotated image", "Inspection complete"];
   if (failure) {
     details[position] = photo.phase === "not_identified"
-      ? "Unable to identify the PCB type."
+      ? `PCB not identified: ${photo.identification_result ?? "no confident match"}`
       : (photo.error || (photo.phase === "upload_failed" ? "Image upload failed" : "Inspection failed"));
   }
   return names.map((name, index) => ({

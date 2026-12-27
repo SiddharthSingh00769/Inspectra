@@ -68,7 +68,7 @@ export interface Timings {
 export interface FailureDetails {
   failure_stage?: "identification" | "comparison";
   failure_reason?: string;
-  display_reason?: string;
+  failure_reasons?: string[];
 }
 
 /** GET /inspections/{id} */
@@ -81,8 +81,6 @@ export interface InspectionDetail extends FailureDetails {
   regions_received: number;
   total_regions: number;
   decision: Decision | null;
-  /** Raw inspection diagnostics. Only display_reason is for presentation. */
-  failure_reasons?: string[];
   defects: Defect[];
   cv_candidates: CVCandidate[];
   timings: Timings;

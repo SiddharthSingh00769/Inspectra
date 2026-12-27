@@ -63,10 +63,12 @@ def inspection_section(record, number, image_path):
     counts = (f"AI detections  {len(record.get('defects') or [])}     /     "
               f"OpenCV findings  {len(record.get('cv_candidates') or [])}")
     if record.get("failure_stage") == "identification":
-        counts = "Defect checks skipped"
+        counts = "Identification failed"
     block = [header, Spacer(1, 6), paragraph(f"{stamp}     /     {counts}", 10, MUTED)]
-    if decision == "FAIL" and record.get("display_reason"):
-        block.extend([Spacer(1, 3), paragraph(record["display_reason"])])
+    if decision == "FAIL":
+        reasons = [record.get("failure_reason"), *(record.get("failure_reasons") or [])]
+        for reason in dict.fromkeys(filter(None, reasons)) or ["No reason recorded."]:
+            block.extend([Spacer(1, 3), paragraph(reason)])
     images = evidence(record, image_path)
     block.append(Spacer(1, 9))
     block.extend(next(images, [paragraph("Annotated image unavailable.", colour=MUTED)]))

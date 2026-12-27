@@ -66,23 +66,18 @@ def test_unfinished_inspection_has_no_report(report):
     assert download().status_code == 409
 
 
-@pytest.mark.parametrize("stage,ai,cv,reasons,expected", [
-    ("comparison", True, True, ["AI detected open."], "Defect detected by both OpenCV and AI."),
-    ("comparison", False, True, ["Colour difference 13", "OpenCV found 2 differences not classified by the AI"],
-     "Defect detected by OpenCV but could not be classified by AI."),
-    ("identification", False, False, ["Selected PCB type mismatch"], "Unable to identify the PCB type."),
-    ("comparison", False, False, ["The second comparison could not confirm them."], None),
-    ("comparison", True, True, ["AI flagged a possible open below the confirmation threshold."], None),
-    ("comparison", False, False, ["Alignment failed."], None),
+@pytest.mark.parametrize("stage,reasons", [
+    ("comparison", ["AI detected open."]),
+    ("comparison", ["Colour difference 13", "OpenCV found 2 differences not classified by the AI"]),
+    ("identification", ["Selected PCB type mismatch"]),
+    ("comparison", ["The second comparison could not confirm them."]),
+    ("comparison", ["AI flagged a possible open below the confirmation threshold."]),
+    ("comparison", ["Alignment failed."]),
 ])
-def test_display_reasons_preserve_diagnostics(report, stage, ai, cv, reasons, expected, monkeypatch):
+def test_report_shows_all_recorded_reasons_once(report, stage, reasons, monkeypatch):
     record, download = report
     record.update(decision="FAIL", failure_stage=stage, failure_reason=reasons[0],
-                  failure_reasons=reasons, defects=[{"class": "open"}] if ai else [],
-                  cv_candidates=[{}] if cv else [])
-    details = main.display_failure(record)
-    assert details.get("display_reason") == expected
-    assert details["failure_reason"] == reasons[0]
+                  failure_reasons=reasons)
     from backend import inspection_report
     texts = []
     original = inspection_report.paragraph
@@ -93,10 +88,8 @@ def test_display_reasons_preserve_diagnostics(report, stage, ai, cv, reasons, ex
 
     monkeypatch.setattr(inspection_report, "paragraph", capture)
     assert download().status_code == 200
-    assert not set(reasons).intersection(texts)
-    if expected:
-        assert expected in texts
-    assert record["decision"] == "FAIL" and "display_reason" not in record
+    assert [text for text in texts if text in reasons] == reasons
+    assert record["decision"] == "FAIL"
 
 
 def test_filtered_pages(report, monkeypatch):

@@ -1,5 +1,6 @@
 "use client";
 
+import { failureReasons } from "@/lib/decisions";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ChevronRight, SearchX } from "lucide-react";
@@ -75,7 +76,7 @@ export function InspectionTable({
                     `${item.defect_count} defect${item.defect_count === 1 ? "" : "s"}`} ·{" "}
                   {formatRelative(item.created_at)}
                 </p>
-                {item.display_reason && <p className="text-xs text-decision-fail">{item.display_reason}</p>}
+                {failureReasons(item).map(reason => <p key={reason} className="text-xs text-decision-fail">{reason}</p>)}
               </div>
               <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground" />
             </Link>
@@ -126,9 +127,9 @@ export function InspectionTable({
                 </TableCell>
                 <TableCell>
                   <DecisionBadge decision={item.decision} status={item.status} />
-                  {item.display_reason && (
-                    <p className="mt-1 max-w-xs text-xs whitespace-normal text-muted-foreground">{item.display_reason}</p>
-                  )}
+                  {failureReasons(item).map(reason => (
+                    <p key={reason} className="mt-1 max-w-xs text-xs whitespace-normal text-muted-foreground">{reason}</p>
+                  ))}
                 </TableCell>
                 <TableCell className="text-center">
                   {item.failure_stage === "identification" ? "Skipped" : <DefectCount count={item.defect_count} />}

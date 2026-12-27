@@ -3427,29 +3427,6 @@ def failure_details(inspection: dict) -> dict:
     return {"failure_stage": "comparison", "failure_reason": reason}
 
 
-def display_failure(inspection: dict) -> dict:
-    """Dashboard and PDF wording only. Preserve the recorded diagnostics for other consumers."""
-    details = failure_details(inspection)
-    if inspection.get("decision") != "FAIL":
-        return details
-    if details.get("failure_stage") == "identification":
-        return {**details, "display_reason": "Unable to identify the PCB type."}
-
-    cv = inspection.get("cv_candidates") or []
-    ai = inspection.get("defects") or []
-    reasons = inspection.get("failure_reasons") or [details.get("failure_reason") or ""]
-    # AI detections in the inspection record have already been matched to OpenCV evidence.
-    confirmed = any(reason.startswith("AI detected ") for reason in reasons)
-    unclassified = any(reason.startswith("OpenCV found ") and "not classified" in reason
-                       for reason in reasons)
-    messages = []
-    if cv and ai and confirmed:
-        messages.append("Defect detected by both OpenCV and AI.")
-    if cv and (not ai or unclassified):
-        messages.append("Defect detected by OpenCV but could not be classified by AI.")
-    return {**details, "display_reason": " ".join(messages)} if messages else details
-
-
 def process_inspection(inspection_id: str):
     """Runs in the background after POST /run returns 202."""
 
@@ -3527,11 +3504,8 @@ def process_inspection(inspection_id: str):
                    if identity_failure else failure_details({
                        "decision": decision, "failure_reasons": failure_reasons,
                    }))
-        live_details = display_failure({
-            **failure, "decision": decision, "failure_reasons": failure_reasons,
-            "cv_candidates": cv_candidates, "defects": ai_defects,
-        })
-        update_live_photo(live_token, "annotating", decision=decision, **live_details)
+        update_live_photo(live_token, "annotating", decision=decision,
+                          failure_reasons=failure_reasons, **failure)
         annotation_start = time_module.perf_counter()
         annotated_images = save_annotated_images(
             inspection_id,
@@ -4359,7 +4333,7 @@ def get_inspection(inspection_id: str):
         "regions_received": inspection["regions_received"],
         "total_regions": inspection["total_regions"],
         "decision": inspection["decision"],
-        **display_failure(inspection),
+        **failure_details(inspection),
         "defects": inspection["defects"],
         "failure_reasons": inspection.get("failure_reasons", []),
         "cv_candidates": inspection["cv_candidates"],
@@ -4400,7 +4374,7 @@ def download_history_report(request: HistoryReportRequest):
         item = history.get(identifier)
         if not item or item["status"] != "done" or item["decision"] not in ("PASS", "FAIL"):
             raise HTTPException(status_code=409, detail="History changed. Refresh and retry the download.")
-        records.append({**item, **display_failure(item)})
+        records.append({**item, **failure_details(item)})
 
     def image_path(key):
         return cached_file(key) if goes_to_s3(key) else local_path(key)
@@ -4482,7 +4456,8 @@ def get_inspections(
             "inspection_id": item["inspection_id"],
             "board_id": item["board_id"],
             "decision": item["decision"],
-            **display_failure(item),
+            **failure_details(item),
+            "failure_reasons": item.get("failure_reasons", []),
             "status": item["status"],
             "defect_count": len(item["defects"]),
             "model_version": item["model_version"],

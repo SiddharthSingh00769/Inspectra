@@ -18,7 +18,7 @@ import { cn } from "cn";
 import { useInspection } from "@/hooks/use-inspection";
 import { BoardComparison } from "@/components/inspections/BoardComparison";
 import { ApiError } from "@/lib/api";
-import { visibleDecision } from "@/lib/decisions";
+import { failureReasons, visibleDecision } from "@/lib/decisions";
 import { DecisionBadge } from "@/components/dashboard/DecisionBadge";
 import { PipelineSteps } from "@/components/dashboard/PipelineSteps";
 import {
@@ -153,6 +153,7 @@ export default function InspectionDetailPage() {
 
   const cvCount = (data.cv_candidates ?? []).length;
   const decision = visibleDecision(data.decision);
+  const reasons = failureReasons(data);
   const unconfirmed = data.failure_stage === "identification";
   const annotatedImage = data.stitched_image?.image_url ?? data.annotated_preview_url ?? data.annotated_image_urls?.[0];
 
@@ -189,10 +190,15 @@ export default function InspectionDetailPage() {
             <DecisionBadge decision={data.decision} status={data.status} size="lg" />
           </div>
 
-          {data.decision === "FAIL" && data.display_reason && (
-            <div className="flex items-center gap-2 rounded-xl border border-decision-fail/30 bg-decision-fail/10 p-4 text-sm">
-              <TriangleAlert className="size-4 shrink-0 text-decision-fail" />
-              <p>{data.display_reason}</p>
+          {reasons.length > 0 && (
+            <div className="rounded-xl border border-decision-fail/30 bg-decision-fail/10 p-4 text-sm">
+              <p className="flex items-center gap-2 font-semibold text-decision-fail">
+                <TriangleAlert className="size-4" />
+                {unconfirmed ? "PCB identification failed" : "Defect check failed"}
+              </p>
+              {reasons.map(reason => (
+                <p className="mt-1" key={reason}>{reason}</p>
+              ))}
             </div>
           )}
 
