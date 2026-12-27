@@ -26,19 +26,24 @@ export function DeleteBoardButton({ board, onDeleted }: { board: Board; onDelete
       dialog.current?.close();
       onDeleted(result.files_failed
         ? target.board_id + " was deleted, but " + result.files_failed + " file(s) could not be removed. Check the backend logs for remaining files."
-        : target.board_name + " (" + target.board_id + ") permanently deleted. Inspection history kept.");
+        : target.board_name + " (" + target.board_id + ") and all its inspections and images were deleted.");
       await client.cancelQueries({ queryKey: ["boards"] });
       client.setQueriesData<BoardList>({ queryKey: ["boards"] }, old => {
         if (!old) return old;
         const boards = old.boards.filter(item => item.board_id !== target.board_id || item.created_at !== target.created_at);
         return { ...old, boards, total: old.total - (old.boards.length - boards.length) };
       });
-      void client.invalidateQueries({ queryKey: ["analytics"] });
+      client.removeQueries({
+        queryKey: ["inspection"],
+        predicate: query => (query.state.data as { board_id?: string } | undefined)?.board_id === target.board_id,
+      });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not confirm deletion. Refresh the board list.");
     } finally {
       setBusy(false);
-      void client.invalidateQueries({ queryKey: ["boards"] });
+      for (const key of ["boards", "inspections", "stats", "analytics", "live-status"]) {
+        void client.invalidateQueries({ queryKey: [key] });
+      }
     }
   }
 
@@ -59,8 +64,9 @@ export function DeleteBoardButton({ board, onDeleted }: { board: Board; onDelete
       <h2 id={title} className="text-xl font-semibold">Permanently delete PCB?</h2>
       <p className="mt-3 text-base font-semibold break-words">{target.board_name} · {target.board_id}</p>
       <p className="my-4 text-sm leading-relaxed">
-        This removes the registration and reference images from AWS and the local cache.
-        Past inspections and analytics stay available, but the golden image will no longer be available for comparison.
+        This permanently deletes this PCB registration, its golden references, all related
+        inspections and their annotated images from AWS and the local cache.
+        These inspections will also disappear from History and Analytics.
         This cannot be undone.
       </p>
       <label className="block text-sm break-words">

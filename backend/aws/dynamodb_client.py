@@ -208,8 +208,9 @@ def get_record(table_name: str, key: dict, *, consistent_read: bool = False):
         raise _failure("read from", table_name, error) from error
 
 
-def delete_registration(board_id: str, name: str, created_at: str, version: int | None) -> None:
-    """Only delete the exact registration checked by the dashboard."""
+def delete_registration(board_id: str, name: str, created_at: str, version: int | None,
+                        inspection_ids=(), *, final=True) -> None:
+    """Bind each inspection batch to the confirmed registration, deleting it in the last batch."""
     condition = "created_at = :created AND board_name = :name"
     values = {":created": created_at, ":name": name}
     if version is None:
@@ -217,13 +218,28 @@ def delete_registration(board_id: str, name: str, created_at: str, version: int 
     else:
         condition += " AND record_version = :version"
         values[":version"] = version
+    registration = dict(Key={"board_id": board_id}, ConditionExpression=condition,
+                        ExpressionAttributeValues=values)
     try:
-        table(BOARDS_TABLE).delete_item(
-            Key={"board_id": board_id}, ConditionExpression=condition,
-            ExpressionAttributeValues=values,
-        )
+        if inspection_ids or not final:
+            operations = [{"Delete" if final else "ConditionCheck": {
+                "TableName": BOARDS_TABLE, **registration,
+            }}]
+            for identifier in inspection_ids:
+                operations.append({"Delete": {
+                    "TableName": INSPECTIONS_TABLE, "Key": {"inspection_id": identifier},
+                    "ConditionExpression": "board_id = :board AND #state IN (:done, :error)",
+                    "ExpressionAttributeNames": {"#state": "status"},
+                    "ExpressionAttributeValues": {":board": board_id, ":done": "done", ":error": "error"},
+                }})
+            table(BOARDS_TABLE).meta.client.transact_write_items(TransactItems=operations)
+        else:
+            table(BOARDS_TABLE).delete_item(**registration)
     except ClientError as error:
-        if error.response["Error"]["Code"] == "ConditionalCheckFailedException":
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException" or any(
+            reason.get("Code") == "ConditionalCheckFailed"
+            for reason in error.response.get("CancellationReasons", [])
+        ):
             raise AlreadyExists(board_id) from error
         raise _failure("delete from", BOARDS_TABLE, error) from error
     except BotoCoreError as error:

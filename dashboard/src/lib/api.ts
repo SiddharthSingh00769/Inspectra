@@ -256,6 +256,7 @@ export function deleteBoard(board: Board, name: string) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         board_name: name, created_at: board.created_at, record_version: board.record_version ?? null,
+        delete_inspections: true,
       }),
     },
   );
@@ -442,6 +443,7 @@ export async function getLiveStatus(preferredId?: string): Promise<LiveStatus> {
     decision: latest.decision,
     failure_stage: latest.failure_stage,
     failure_reason: latest.failure_reason,
+    failure_reasons: latest.failure_reasons,
     stitched_status: latest.stitched_image?.status ?? null,
     identification_method: identificationMethod,
     last_decision: lastDone?.decision ?? null,

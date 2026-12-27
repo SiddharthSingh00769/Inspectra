@@ -1,5 +1,6 @@
 "use client";
 
+import { failureReasons } from "@/lib/decisions";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -389,9 +390,9 @@ function InspectionLine({ id, photoKey }: { id: string; photoKey: string }) {
   return (
     <div className="flex flex-wrap items-center gap-3 text-xs">
       <DecisionBadge decision={data?.decision ?? null} status={data?.status ?? "inspecting"} />
-      {data?.decision === "FAIL" && data.failure_reason && (
-        <span className="text-decision-fail">{data.failure_reason}</span>
-      )}
+      {data && failureReasons(data).map(reason => (
+        <span key={reason} className="text-decision-fail">{reason}</span>
+      ))}
       {data?.status === "error" && <span className="text-decision-fail">{data.error}</span>}
       {data?.status === "done" && !stored && (
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">

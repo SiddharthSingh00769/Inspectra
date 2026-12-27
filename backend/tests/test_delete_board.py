@@ -23,6 +23,7 @@ def station(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "STORAGE_STATUS", {"loaded": True})
     monkeypatch.setattr(main.persistence, "dirty_count", lambda: 0)
     monkeypatch.setattr(main.persistence, "forget", Mock())
+    monkeypatch.setattr(main, "notify_live_photo", Mock())
     monkeypatch.setattr(main.persistence, "cloud_inspections", Mock(return_value={}))
     table = Mock()
     table.get_item.return_value = {"Item": board}
@@ -37,10 +38,10 @@ def station(monkeypatch, tmp_path):
 
 
 def remove(client, **changes):
-    return client.request("DELETE", "/boards/PCB-0001", json={**DATA, **changes})
+    return client.request("DELETE", "/boards/PCB-0001", json={**DATA, "delete_inspections": True, **changes})
 
 
-def test_delete_only_confirmed_registration(station):
+def test_delete_confirmed_registration_and_local_inspections(station):
     client, table = station
     assert remove(client).json() == {"board_id": "PCB-0001", "files_failed": 0}
     args = table.delete_item.call_args.kwargs
@@ -50,10 +51,76 @@ def test_delete_only_confirmed_registration(station):
     main.s3_client.delete_file.assert_called_once_with(KEY)
     assert not main.local_path(KEY).exists()
     assert main.local_path(KEY.replace("0001", "0002")).exists()
-    assert main.local_path("inspections/old/annotated.png").exists()
-    assert main.inspections["old"]["status"] == "done"
+    assert not main.local_path("inspections/old").exists()
+    assert "old" not in main.inspections
     assert list(main.boards) == ["PCB-0002"]
     assert main.generate_board_id() != "PCB-0001"
+
+
+def test_old_confirmation_cannot_delete_history(station):
+    client, table = station
+    assert client.request("DELETE", "/boards/PCB-0001", json=DATA).status_code == 422
+    table.get_item.assert_not_called()
+
+
+def test_cascade_only_the_selected_board(station, monkeypatch):
+    client, table = station
+    other = {"board_id": "PCB-0002", "status": "done"}
+    main.inspections["old-other"] = other
+    main.persistence.cloud_inspections.return_value = {
+        **main.inspections, "remote": {"board_id": "PCB-0001", "status": "error"},
+    }
+    keys = [KEY, "inspections/old/annotated_stitched.png", "inspections/remote/annotated/region_1.png",
+            "inspections/remote/record/defects.json", "inspections/old-other/annotated_stitched.png"]
+    for key in keys[1:]:
+        path = main.local_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test")
+    monkeypatch.setattr(main.s3_client, "list_files", lambda prefix: [k for k in keys if k.startswith(prefix)])
+    monkeypatch.setattr(main, "_live_photo", {"inspection_id": "old", "phase": "done"})
+    assert remove(client).status_code == 200
+    transaction = table.meta.client.transact_write_items.call_args.kwargs["TransactItems"]
+    assert transaction[0]["Delete"]["Key"] == {"board_id": "PCB-0001"}
+    assert [op["Delete"]["Key"]["inspection_id"] for op in transaction[1:]] == ["old", "remote"]
+    for op in transaction[1:]:
+        assert op["Delete"]["TableName"] == main.dynamodb_client.INSPECTIONS_TABLE
+        assert op["Delete"]["ExpressionAttributeValues"][":board"] == "PCB-0001"
+    assert {call.args[0] for call in main.s3_client.delete_file.call_args_list} == set(keys[:-1])
+    assert all(not main.local_path(key).exists() for key in keys[:-1])
+    assert main.local_path(keys[-1]).exists()
+    assert main.inspections == {"old-other": other}
+    assert main.get_live_photo() == {"phase": "idle"}
+
+
+def test_large_history_keeps_registration_until_last_batch(station):
+    client, table = station
+    main.persistence.cloud_inspections.return_value = {
+        f"INS-{i}": {"board_id": "PCB-0001", "status": "done"} for i in range(118)
+    }
+    assert remove(client).status_code == 200
+    first, last = table.meta.client.transact_write_items.call_args_list
+    assert "ConditionCheck" in first.kwargs["TransactItems"][0]
+    assert len(first.kwargs["TransactItems"]) == 100
+    assert "Delete" in last.kwargs["TransactItems"][0]
+    assert len(last.kwargs["TransactItems"]) == 20
+
+
+def test_failed_inspection_delete_preserves_files(station):
+    client, table = station
+    main.persistence.cloud_inspections.return_value = dict(main.inspections)
+    table.meta.client.transact_write_items.side_effect = RuntimeError("denied")
+    assert remove(client).status_code == 503
+    main.s3_client.delete_file.assert_not_called()
+    assert main.local_path("inspections/old/annotated.png").exists()
+    assert "PCB-0001" in main.boards and "old" in main.inspections
+
+
+def test_unsafe_inspection_id_stops_deletion(station):
+    client, table = station
+    main.persistence.cloud_inspections.return_value = {"../boards": {"board_id": "PCB-0001", "status": "done"}}
+    assert remove(client).status_code == 503
+    table.meta.client.transact_write_items.assert_not_called()
+    main.s3_client.delete_file.assert_not_called()
 
 
 @pytest.mark.parametrize("change", [{"board_name": "Wrong"}, {"record_version": 2}, {"created_at": "old"}])

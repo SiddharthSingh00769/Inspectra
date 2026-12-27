@@ -96,6 +96,14 @@ test("a defect failure preserves the comparison stage and its own reason", () =>
   assert.equal(steps[3].detail, "AI detected open.");
 });
 
+test("all failure reasons appear once, including technical diagnostics", () => {
+  const result = { ...photo, phase: "done", decision: "FAIL",
+    failure_reason: "Colour difference exceeded the limit.",
+    failure_reasons: ["Colour difference exceeded the limit.", "Alignment failed."] };
+  assert.equal(sharedPipelineSteps(result)[3].detail, "Colour difference exceeded the limit. Alignment failed.");
+  assert.equal(decisions.failureReasons({ ...result, decision: "PASS" }).length, 0);
+});
+
 test("fast stages catch up in order while showing the actual upload stage", () => {
   const steps = sharedPipelineSteps({ ...photo, phase: "uploading", decision: "PASS" });
   const display = pipelineDisplay(steps, 3);

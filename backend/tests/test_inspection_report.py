@@ -66,6 +66,32 @@ def test_unfinished_inspection_has_no_report(report):
     assert download().status_code == 409
 
 
+@pytest.mark.parametrize("stage,reasons", [
+    ("comparison", ["AI detected open."]),
+    ("comparison", ["Colour difference 13", "OpenCV found 2 differences not classified by the AI"]),
+    ("identification", ["Selected PCB type mismatch"]),
+    ("comparison", ["The second comparison could not confirm them."]),
+    ("comparison", ["AI flagged a possible open below the confirmation threshold."]),
+    ("comparison", ["Alignment failed."]),
+])
+def test_report_shows_all_recorded_reasons_once(report, stage, reasons, monkeypatch):
+    record, download = report
+    record.update(decision="FAIL", failure_stage=stage, failure_reason=reasons[0],
+                  failure_reasons=reasons)
+    from backend import inspection_report
+    texts = []
+    original = inspection_report.paragraph
+
+    def capture(value, *args, **kwargs):
+        texts.append(value)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(inspection_report, "paragraph", capture)
+    assert download().status_code == 200
+    assert [text for text in texts if text in reasons] == reasons
+    assert record["decision"] == "FAIL"
+
+
 def test_filtered_pages(report, monkeypatch):
     record, download = report
     history = {str(i): dict(record, inspection_id=str(i)) for i in range(15)}

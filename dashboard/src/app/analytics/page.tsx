@@ -9,7 +9,6 @@ import {
   EmptyState,
   ErrorState,
   PageHeader,
-  formatDate,
   formatLabel,
 } from "@/components/dashboard/QueryState";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,7 +21,7 @@ import {
 } from "@/components/ui/chart";
 import { resolveImageUrl, type BoardAnalytics } from "@/lib/api";
 import { DEFECT_COLORS } from "@/lib/stats";
-import { decisionCount, VISIBLE_DECISIONS } from "@/lib/decisions";
+import { decisionCount } from "@/lib/decisions";
 import { DEFECT_CLASSES, type DefectClass } from "@/types/inspection";
 import type { Board } from "@/types/board";
 import { cn } from "cn";
@@ -51,14 +50,6 @@ function ChartCard({ title, description, className, children }: {
 }
 
 const percent = (part: number, whole: number) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
-
-function topClass(item: Pick<BoardAnalytics, "defects_by_class">): DefectClass | null {
-  let best: DefectClass | null = null;
-  for (const name of DEFECT_CLASSES) {
-    if ((item.defects_by_class[name] ?? 0) > (best ? item.defects_by_class[best] ?? 0 : 0)) best = name;
-  }
-  return best;
-}
 
 /** All PCB types combined (no defect map: positions only make sense on one design). */
 function combine(items: BoardAnalytics[]): BoardAnalytics {
@@ -156,24 +147,19 @@ function ResultsByType({ items, selected, onSelect, name }: {
   return (
     <ChartCard title="Results by PCB type" description="Select a row to analyse that design below.">
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[720px] text-sm">
+        <table className="w-full min-w-[440px] text-sm">
           <thead>
             <tr className="border-b text-left text-xs text-muted-foreground">
               <th className="py-2 pr-3 font-medium">PCB type</th>
               <th className="py-2 pr-3 text-right font-medium">Inspected</th>
-              <th className="w-[30%] py-2 pr-3 font-medium">{VISIBLE_DECISIONS.join(" · ")}</th>
-              <th className="py-2 pr-3 text-right font-medium">Yield</th>
-              <th className="py-2 pr-3 text-right font-medium">Defects / board</th>
-              <th className="py-2 pr-3 font-medium">Most common defect</th>
-              <th className="py-2 font-medium">Last inspected</th>
+              <th className="py-2 pr-3 text-right font-medium text-decision-pass">Passed</th>
+              <th className="py-2 pr-3 text-right font-medium text-decision-fail">Failed</th>
+              <th className="py-2 text-right font-medium whitespace-nowrap">Pass Rate</th>
             </tr>
           </thead>
           <tbody>
             {items.map((item) => {
-              const common = topClass(item);
               const total = decisionCount(item.pass, item.fail);
-              const counts = { PASS: item.pass, FAIL: item.fail };
-              const colors = { PASS: "bg-decision-pass", FAIL: "bg-decision-fail" };
               return (
                 <tr key={item.board_id} onClick={() => onSelect(item.board_id)}
                   className={cn("cursor-pointer border-b border-foreground/5 transition-colors hover:bg-muted/40", selected === item.board_id && "bg-primary/10")}>
@@ -182,24 +168,9 @@ function ResultsByType({ items, selected, onSelect, name }: {
                     <p className="font-mono text-xs text-muted-foreground">{item.board_id}</p>
                   </td>
                   <td className="py-2.5 pr-3 text-right tabular-nums">{total}</td>
-                  <td className="py-2.5 pr-3">
-                    <div className="flex h-2.5 overflow-hidden rounded-full bg-muted"
-                      title={VISIBLE_DECISIONS.map(key => `${key} ${counts[key]}`).join(" · ")}>
-                      {VISIBLE_DECISIONS.map(key => <div key={key} className={colors[key]} style={{ flex: counts[key] }} />)}
-                    </div>
-                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">{VISIBLE_DECISIONS.map(key => counts[key]).join(" · ")}</p>
-                  </td>
-                  <td className="py-2.5 pr-3 text-right font-semibold tabular-nums">{percent(item.pass, total)}%</td>
-                  <td className="py-2.5 pr-3 text-right tabular-nums">{item.inspected ? (item.defects / item.inspected).toFixed(2) : "—"}</td>
-                  <td className="py-2.5 pr-3">
-                    {common ? (
-                      <span className="inline-flex items-center gap-1.5 capitalize">
-                        <span className="size-2.5 rounded-full" style={{ background: DEFECT_COLORS[common] }} />
-                        {formatLabel(common)} ({item.defects_by_class[common]})
-                      </span>
-                    ) : <span className="text-muted-foreground">None</span>}
-                  </td>
-                  <td className="py-2.5 text-xs text-muted-foreground">{item.last_inspected_at ? formatDate(item.last_inspected_at) : "—"}</td>
+                  <td className="py-2.5 pr-3 text-right font-medium tabular-nums text-decision-pass">{item.pass}</td>
+                  <td className="py-2.5 pr-3 text-right font-medium tabular-nums text-decision-fail">{item.fail}</td>
+                  <td className="py-2.5 text-right font-semibold tabular-nums">{percent(item.pass, total)}%</td>
                 </tr>
               );
             })}

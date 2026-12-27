@@ -1,4 +1,4 @@
-import { visibleDecision } from "@/lib/decisions";
+import { failureReasons, visibleDecision } from "@/lib/decisions";
 import type { LivePhotoProgress } from "@/lib/api";
 
 export interface PipelineStep {
@@ -39,8 +39,7 @@ export function sharedPipelineSteps(photo: LivePhotoProgress): PipelineStep[] {
     unconfirmed ? "No reference image selected for comparison" : "Straighten the complete board image",
     unconfirmed ? "CV comparison and AI detection skipped" :
       photo.phase === "starting_inspection" ? "Starting comparison with the golden reference" : "Compare the board with the golden reference",
-    photo.decision === "FAIL" && photo.failure_reason ? photo.failure_reason :
-      decision ? `Decision: ${decision}` : photo.decision ? "Inspection processed" : "Prepare the inspection decision",
+    failureReasons(photo).join(" ") || (decision ? `Decision: ${decision}` : photo.decision ? "Inspection processed" : "Prepare the inspection decision"),
     photo.phase === "done" ? "Annotated image saved to cloud" : "Upload the annotated image to the cloud",
     photo.phase === "done" ? (decision ? `Inspection finished: ${decision}` : "Inspection finished") : "Waiting for the annotated image upload",
   ];
