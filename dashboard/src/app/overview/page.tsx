@@ -8,7 +8,7 @@ import {
   Timer,
   XCircle,
 } from "lucide-react";
-import { Area, AreaChart, CartesianGrid, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
 import { useDashboardStats, useInspections } from "@/hooks/use-inspection";
 import { KpiCard } from "@/components/dashboard/KpiCard";
@@ -18,15 +18,15 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   ChartContainer,
   ChartTooltip,
-  ChartTooltipContent,
   type ChartConfig,
 } from "@/components/ui/chart";
-import { decisionsOverTime, formatBucket, percent } from "@/lib/stats";
+import { decisionsOverTime, percent } from "@/lib/stats";
 import { decisionCount, VISIBLE_DECISIONS } from "@/lib/decisions";
 import type { DashboardStats } from "@/types/inspection";
 
+import { throughputSeries, type Period } from "./throughput";
+
 const DAY = 24 * 60 * 60_000;
-type Period = "today" | "7d" | "30d" | "all" | "from";
 const PERIODS: { id: Period; label: string }[] = [
   { id: "today", label: "Today" },
   { id: "7d", label: "Last 7 days" },
@@ -41,36 +41,9 @@ function localDate(timestamp: number) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-/** The chart window, from local midnight of the first day until now; undefined: all time. */
-function periodRange(period: Period, fromDate: string): { from: number; to: number } | undefined {
-  const now = Date.now();
-  const midnight = (daysBack: number) => {
-    const date = new Date(now - daysBack * DAY);
-    date.setHours(0, 0, 0, 0);
-    return date.getTime();
-  };
-  if (period === "today") return { from: midnight(0), to: now };
-  if (period === "7d") return { from: midnight(6), to: now };
-  if (period === "30d") return { from: midnight(29), to: now };
-  if (period === "from") {
-    const [year, month, day] = fromDate.split("-").map(Number);
-    const from = new Date(year, month - 1, day).getTime();
-    return Number.isFinite(from) ? { from: Math.min(from, now), to: now } : undefined;
-  }
-  return undefined;
-}
-
-function periodText(period: Period, fromDate: string) {
-  if (period === "from") {
-    const [year, month, day] = fromDate.split("-").map(Number);
-    return `from ${new Date(year, month - 1, day).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })} until now`;
-  }
-  return PERIODS.find((option) => option.id === period)?.label.toLowerCase() ?? "";
-}
-
 const THROUGHPUT_CONFIG = {
-  PASS: { label: "PASS", color: "var(--color-decision-pass)" },
-  FAIL: { label: "FAIL", color: "var(--color-decision-fail)" },
+  PASS: { label: "Passed", color: "var(--color-decision-pass)" },
+  FAIL: { label: "Failed", color: "var(--color-decision-fail)" },
 } satisfies ChartConfig;
 
 export default function OverviewPage() {
@@ -85,10 +58,9 @@ export default function OverviewPage() {
   const [today] = useState(() => localDate(Date.now()));
   const [fromDate, setFromDate] = useState(() => localDate(Date.now() - 6 * DAY));
   const throughput = useMemo(
-    () => decisionsOverTime(inspections.data?.inspections ?? [], 30, periodRange(period, fromDate)),
-    [inspections.data, period, fromDate]
+    () => throughputSeries(inspections.data?.inspections ?? [], period, fromDate, inspections.dataUpdatedAt),
+    [inspections.data, inspections.dataUpdatedAt, period, fromDate]
   );
-  const label = (value: unknown) => formatBucket(String(value), throughput.stepMs);
   const trend = (key: "total" | "PASS" | "FAIL") =>
     hourly.slice(-16).map((bucket) => bucket[key]);
 
@@ -141,7 +113,7 @@ export default function OverviewPage() {
         <Card className="min-h-0 min-w-0 min-[34rem]:col-span-2 max-md:[--card-spacing:0.625rem] [@media(max-height:500px)]:[--card-spacing:0.5rem]">
           <CardHeader className="shrink-0 gap-1.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <CardTitle className="text-base">Throughput</CardTitle>
+              <CardTitle className="text-base">Inspection Throughput</CardTitle>
               <select aria-label="Throughput period" className="rounded-lg border bg-card p-1.5 text-xs xl:hidden"
                 value={period} onChange={(event) => setPeriod(event.target.value as Period)}>
                 {PERIODS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
@@ -155,10 +127,18 @@ export default function OverviewPage() {
                 ))}
               </div>
             </div>
-            <div className="flex items-center justify-between gap-2 [@media(max-height:600px)]:not-has-[input]:hidden">
-              <p className="text-xs text-muted-foreground">
-                Inspections {throughput.unit}<span className="hidden md:inline">, {periodText(period, fromDate)} (local time)</span>
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
+              <p className="text-muted-foreground">
+                PCBs inspected per {throughput.unit} <span className="hidden md:inline">(local time)</span>
               </p>
+              <div className="flex items-center gap-3">
+                {VISIBLE_DECISIONS.map((key) => (
+                  <span key={key} className="flex items-center gap-1.5">
+                    <span className="size-2.5 rounded-sm" style={{ backgroundColor: THROUGHPUT_CONFIG[key].color }} />
+                    {THROUGHPUT_CONFIG[key].label}
+                  </span>
+                ))}
+              </div>
               {period === "from" && (
                 <input type="date" aria-label="Show throughput from this date" value={fromDate} max={today}
                   onChange={(event) => event.target.value && setFromDate(event.target.value)}
@@ -176,36 +156,42 @@ export default function OverviewPage() {
             ) : throughput.buckets.length === 0 ? (
               <p className="text-center text-sm text-muted-foreground">No inspections in this period. Choose a longer period or an earlier date.</p>
             ) : (
-              <ChartContainer config={THROUGHPUT_CONFIG} className="aspect-auto h-full w-full">
-                <AreaChart data={throughput.buckets} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
-                  <defs>
-                    {VISIBLE_DECISIONS.map((key) => (
-                      <linearGradient key={key} id={`fill-${key}`} x1="0" x2="0" y1="0" y2="1">
-                        <stop offset="5%" stopColor={`var(--color-${key})`} stopOpacity={0.45} />
-                        <stop offset="95%" stopColor={`var(--color-${key})`} stopOpacity={0.02} />
-                      </linearGradient>
-                    ))}
-                  </defs>
+              <ChartContainer config={THROUGHPUT_CONFIG} className="aspect-auto h-full w-full [container-type:size]">
+                <BarChart data={throughput.buckets} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
                   <CartesianGrid vertical={false} strokeDasharray="3 3" />
-                  <XAxis dataKey="time" tickLine={false} axisLine={false} minTickGap={32} tickFormatter={label} />
-                  <YAxis allowDecimals={false} tickLine={false} axisLine={false} width={36} />
+                  <XAxis dataKey="label" tickLine={false} axisLine={false} minTickGap={12} interval="preserveStartEnd" />
+                  <YAxis
+                    allowDecimals={false} tickLine={false} axisLine={false} width={54}
+                    label={{
+                      value: "Number of PCBs inspected", angle: -90, position: "insideLeft",
+                      style: { textAnchor: "middle" }, className: "fill-muted-foreground [@container(height<210px)]:hidden",
+                    }}
+                  />
                   <ChartTooltip
-                    cursor={{ stroke: "oklch(1 0 0 / 20%)" }}
-                    content={<ChartTooltipContent labelFormatter={label} />}
+                    cursor={{ fillOpacity: 0.4 }}
+                    content={({ active, payload }) => {
+                      const bucket: (typeof throughput.buckets)[number] | undefined = payload?.[0]?.payload;
+                      if (!active || !bucket) return null;
+                      return (
+                        <div className="rounded-lg border bg-popover p-3 text-xs text-popover-foreground shadow-md">
+                          <div className="mb-2 text-muted-foreground">{bucket.range}</div>
+                          <div className="flex justify-between gap-5 font-semibold">Total inspected <span>{bucket.total}</span></div>
+                          {VISIBLE_DECISIONS.map((key) => (
+                            <div key={key} className="mt-1 flex items-center gap-2">
+                              <span className="size-2 rounded-sm" style={{ backgroundColor: THROUGHPUT_CONFIG[key].color }} />
+                              {THROUGHPUT_CONFIG[key].label}
+                              <span className="ml-auto tabular-nums">{bucket[key]}</span>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    }}
                   />
                   {VISIBLE_DECISIONS.map((key) => (
-                    <Area
-                      key={key}
-                      dataKey={key}
-                      type="monotone"
-                      stackId="d"
-                      stroke={`var(--color-${key})`}
-                      strokeWidth={2}
-                      fill={`url(#fill-${key})`}
-                      isAnimationActive={false}
-                    />
+                    <Bar key={key} dataKey={key} stackId="inspections" maxBarSize={56}
+                      fill={`var(--color-${key})`} isAnimationActive={false} />
                   ))}
-                </AreaChart>
+                </BarChart>
               </ChartContainer>
             )}
           </CardContent>

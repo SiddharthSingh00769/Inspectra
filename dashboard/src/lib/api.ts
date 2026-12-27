@@ -38,7 +38,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function requestResponse(path: string, init: RequestInit = {}): Promise<Response> {
   let response: Response;
 
   try {
@@ -79,7 +79,31 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(detail || `Request failed: ${path}`, response.status);
   }
 
+  return response;
+}
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const response = await requestResponse(path, init);
   return response.json() as Promise<T>;
+}
+
+export async function downloadHistoryReport(ids: string[]) {
+  const response = await requestResponse("/inspections/report.pdf", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ inspection_ids: ids }),
+  });
+  if (!response.headers.get("content-type")?.startsWith("application/pdf")) {
+    throw new Error("The server did not return a PDF. Please retry.");
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "Inspectra-History.pdf";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 async function mock<T>(file: string): Promise<T> {
