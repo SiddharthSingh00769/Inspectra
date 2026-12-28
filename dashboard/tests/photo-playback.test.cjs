@@ -1,20 +1,14 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
+const compileSource = require("./load-source.cjs");
 
-const source = readFileSync(path.join(__dirname, "../src/lib/photo-playback.ts"), "utf8");
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+const loadModule = compileSource("lib/photo-playback.ts");
 
 function runtime() {
   const timers = new Set();
-  const context = { exports: {}, clearTimeout: (fn) => timers.delete(fn),
-    setTimeout: (fn) => { timers.add(fn); return fn; } };
-  vm.runInNewContext(js, context);
-  const feed = context.exports.photoPlayback;
+  const { photoPlayback: feed } = loadModule({ clearTimeout: (fn) => timers.delete(fn),
+    setTimeout: (fn) => { timers.add(fn); return fn; } });
   const frames = [];
   let previous;
   feed.subscribe(() => {

@@ -1,21 +1,18 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { existsSync, readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
-const js = ts.transpileModule(readFileSync(path.join(__dirname, "../src/lib/roles.ts"), "utf8"),
-  { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+const compileSource = require("./load-source.cjs");
+const { existsSync } = require("node:fs");
+const path = require("node:path");
+
+const loadModule = compileSource("lib/roles.ts");
 
 function load(data = new Map()) {
   const window = {
     sessionStorage: { getItem: (key) => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: (key) => data.delete(key) },
     addEventListener() {}, removeEventListener() {},
   };
-  const roles = {};
-  vm.runInNewContext(js, { exports: roles, window, require: () => ({ useSyncExternalStore: (_s, get) => get() }) });
-  return roles;
+  return loadModule({ window, require: () => ({ useSyncExternalStore: (_s, get) => get() }) });
 }
 
 test("each role requires its own password and survives a reload", () => {

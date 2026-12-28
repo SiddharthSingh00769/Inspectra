@@ -103,18 +103,6 @@ export function decisionsOverTime(
   return { buckets: Array.from(buckets.values()), stepMs: step.ms, unit: step.unit };
 }
 
-/** Axis / tooltip label for a bucket start. */
-export function formatBucket(value: string, stepMs: number): string {
-  const date = new Date(value);
-  if (stepMs >= 24 * 60 * MINUTE) {
-    return date.toLocaleDateString(undefined, { month: "short", day: "numeric" });
-  }
-  if (stepMs >= 60 * MINUTE) {
-    return date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", hour12: false });
-  }
-  return date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-
 /** Share of `part` in `total` as a whole percentage (0 when total is 0). */
 export function percent(part: number, total: number): number {
   return total > 0 ? Math.round((part / total) * 100) : 0;

@@ -1,16 +1,11 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
+const compileSource = require("./load-source.cjs");
 
-const source = readFileSync(path.join(__dirname, "../src/lib/photo-queue.ts"), "utf8");
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+const loadModule = compileSource("lib/photo-queue.ts");
 
 function runtime(events, options = {}) {
-  const exports = {};
   let count = 0;
   const api = {
     createPhotoBatch: async (total) => ({ batch_id: "batch", total, completed: 0 }),
@@ -27,14 +22,13 @@ function runtime(events, options = {}) {
     },
     getInspectionById: async (id) => ({ inspection_id: id, status: "done", decision: "PASS", stitched_image: { status: "uploaded" } }),
   };
-  vm.runInNewContext(js, { exports, crypto: { randomUUID: () => `token-${count}` },
+  return loadModule({ crypto: { randomUUID: () => `token-${count}` },
     URL: { revokeObjectURL() {} }, setTimeout,
     require: (name) => {
       if (name === "react") return { useSyncExternalStore: (_sub, get) => get() };
       if (name === "@/lib/api") return api;
       throw new Error(name);
     } });
-  return exports;
 }
 
 test("simulation gates the existing worker before submission and between photos", async () => {

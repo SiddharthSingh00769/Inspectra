@@ -1,13 +1,8 @@
 # Inspectra node events (schema 1.1)
 
 This describes the historical simulator event format for reference when
-integrating physical nodes. The simulator application and audit CLI have
-been removed; the schema does not imply that physical nodes currently emit
-these events. Physical nodes would use `simulation=False` and their own
-`device_id`.
-
-- Code: `backend/event_logger/event_schema.py` (`create_event`) and
-  `event_service.py` (`EventLogger`, `RunEvents`)
+integrating physical nodes. The original simulator, CSV logger and audit CLI
+have been retired. Physical stations do not currently emit these CSV events.
 
 ## Historical run folder
 
@@ -40,7 +35,7 @@ with no events has an empty file, never a missing one.
 | `action` | See the lifecycle below |
 | `input_data`, `output_data` | JSON objects |
 | `status` | `SUCCESS`, `FAILED` (attempted and failed, or a wrong result) or `HELD` (not identified, held for the operator) |
-| `simulation` | `True` / `False`; `create_event` requires it |
+| `simulation` | Required boolean (`True` or `False`) |
 | `identification_id` | Backend identification (overview sweep), if any |
 | `device_id` | Node instance, e.g. `conveyor-sim-01` |
 | `sim_time_s` | Simulated machine clock. Blank on hardware and in batch runs |

@@ -1,26 +1,19 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
+const compileSource = require("./load-source.cjs");
 
-const source = readFileSync(path.join(__dirname, "../src/lib/machine-simulation.ts"), "utf8");
-const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+const loadModule = compileSource("lib/machine-simulation.ts");
 
 function runtime(worker) {
   let clock = 0;
-  const exports = {};
-  const context = { exports, performance: { now: () => clock },
+  return loadModule({ performance: { now: () => clock },
     setTimeout: (callback, ms) => setTimeout(() => { clock += ms; callback(); }, 0),
     require: (name) => {
       if (name === "react") return { useSyncExternalStore: (_subscribe, get) => get() };
       if (name === "@/lib/photo-queue") return { inspectAll: worker };
       throw new Error(name);
-    } };
-  vm.runInNewContext(js, context);
-  return exports;
+    } });
 }
 const photo = { key: "photo-a", file: { name: "board.png" }, url: "blob:board", state: "queued", boardId: "", response: { inspection_id: "INS-a" } };
 const result = (id, decision, upload = "uploaded") => ({ inspection_id: id, status: "done", decision, stitched_image: { status: upload } });
@@ -292,16 +285,14 @@ test("recovery: a PCB with no inspection ID and no progress is taken off unsorte
 
 // ------------------------------------------------------------------ scene geometry
 
+const loadScene = compileSource("components/simulation/MachineScene.tsx");
+
 function sceneRuntime() {
-  const scene = readFileSync(path.join(__dirname, "../src/components/simulation/MachineScene.tsx"), "utf8");
-  const code = ts.transpileModule(scene, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX } }).outputText;
-  const exports = {};
   const stub = new Proxy({}, { get: () => function Stub() {} });
-  vm.runInNewContext(code, { exports, performance: { now: () => 0 }, require: (name) => {
+  return loadScene({ performance: { now: () => 0 }, require: (name) => {
     if (name === "three") return { MathUtils: { lerp: (a, b, t) => a + (b - a) * t }, DoubleSide: 2, SRGBColorSpace: "srgb", Color: function Color() {}, TextureLoader: function TextureLoader() {} };
     return stub;
   } });
-  return exports;
 }
 
 test("scene: the positioning IR at the end of the camera view stops the PCB immediately, fully in view", () => {

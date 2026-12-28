@@ -1,15 +1,9 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
+const compileSource = require("./load-source.cjs");
 
-const js = ts.transpileModule(readFileSync(path.join(__dirname, "../src/lib/stats.ts"), "utf8"),
-  { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
-const stats = {};
-vm.runInNewContext(js, { exports: stats, require: () => ({}) });
+const stats = compileSource("lib/stats.ts")({ require: () => ({}) });
 
 const DAY = 86_400_000;
 const now = Date.now();

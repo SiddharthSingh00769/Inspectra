@@ -108,11 +108,6 @@ def unavailable() -> dict:
     return dict(_unavailable)
 
 
-def reset_availability() -> None:
-    """Forgets which kinds were unavailable (tests, or after the table is created)."""
-    _unavailable.clear()
-
-
 def _check_table(kind: str) -> bool:
     """False when this kind is memory-only (no table name configured, or
     the table was found missing)."""
@@ -407,13 +402,6 @@ def forget(kind: str, record_id: str) -> None:
 
     with _lock:
         _dirty.pop((kind, record_id), None)
-
-
-def clear_dirty() -> None:
-    """Forgets every unsaved change (tests)."""
-
-    with _lock:
-        _dirty.clear()
 
 
 def delete(kind: str, record_id: str) -> None:
