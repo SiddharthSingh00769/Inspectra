@@ -28,7 +28,7 @@ export default function LoginPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-background px-4 py-10">
       <div className="w-full max-w-md space-y-6">
-        <div className="flex justify-center"><Brand /></div>
+        <div className="flex justify-center"><Brand large /></div>
         <Card className="border-foreground/10 shadow-xl shadow-black/20">
           <CardHeader className="space-y-2">
             <div className="flex size-10 items-center justify-center rounded-xl bg-primary/12 text-primary"><LockKeyhole className="size-5" /></div>

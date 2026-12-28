@@ -6,7 +6,6 @@ import type {
   InspectionFilters,
   InspectionHistory,
   PhotoInspectionResponse,
-  SortingResponse,
   StitchedImage,
 } from "@/types/inspection";
 import type {
@@ -206,26 +205,6 @@ export async function getInspectionById(
   }
 
   return request(`/inspections/${encodeURIComponent(id)}`);
-}
-
-/**
- * POST /inspections/{id}/sorted: records the tray the board went into
- * after the inspection. Node CSVs are no longer generated
- * (machine_logs is null).
- */
-export function recordSorting(
-  id: string,
-  tray: "PASS" | "FAIL"
-): Promise<SortingResponse> {
-  if (USE_MOCKS) {
-    return Promise.reject(new ApiError("Sorting needs the backend (mock mode is on).", 503));
-  }
-
-  return request(`/inspections/${encodeURIComponent(id)}/sorted`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tray }),
-  });
 }
 
 /** POST /inspections/{id}/machine-logs: retries a failed upload of the annotated stitched image. */
@@ -448,20 +427,4 @@ export async function getLiveStatus(preferredId?: string): Promise<LiveStatus> {
     identification_method: identificationMethod,
     last_decision: lastDone?.decision ?? null,
   };
-}
-
-/** A message received back from AWS IoT Core by the backend's MQTT client. */
-export interface IotMessage {
-  topic: string;
-  payload: Record<string, unknown>;
-  received_at: string;
-  inspection_id_matches: boolean;
-  duplicates: number;
-}
-
-/** The IoT Core messages for one inspection (enabled false: IoT is off). */
-export function getIotMessages(
-  inspectionId: string
-): Promise<{ enabled: boolean; messages: IotMessage[] }> {
-  return request(`/iot/messages?inspection_id=${encodeURIComponent(inspectionId)}`);
 }

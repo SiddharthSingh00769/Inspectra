@@ -109,18 +109,3 @@ def suggest_thresholds(
         "min_confidence": min_confidence,
         "min_recall": keep["recall"] if keep else None,
     }
-
-
-def suggest_by_class(
-    detections: list[ScoredDetection], **kwargs
-) -> dict[str, dict]:
-    """suggest_thresholds() for each defect class separately."""
-
-    classes = sorted({d.defect_class for d in detections})
-
-    return {
-        name: suggest_thresholds(
-            [d for d in detections if d.defect_class == name], **kwargs
-        )
-        for name in classes
-    }

@@ -307,30 +307,3 @@ def inspect_regions(
         }
 
     return output
-
-
-def inspect_region(
-    image,
-    reference,
-    region_no: int,
-    scan_x_mm: float,
-    image_px_per_mm: float,
-    canonical_px_per_mm: float = 40.0,
-    min_blob_area: Optional[float] = None,
-    settings: Optional[DetectionSettings] = None,
-) -> dict:
-    """Convenience function for inspecting one region (no stitching)."""
-
-    return inspect_regions(
-        regions=[{
-            "region_no": region_no,
-            "scan_x_mm": scan_x_mm,
-            "image": image,
-            "reference": reference,
-            "image_px_per_mm": image_px_per_mm,
-        }],
-        canonical_px_per_mm=canonical_px_per_mm,
-        min_blob_area=min_blob_area,
-        stitch=False,
-        settings=settings,
-    )

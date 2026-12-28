@@ -116,65 +116,6 @@ def resize_to_px_per_mm(
     return cv2.resize(image, size, interpolation=interpolation)
 
 
-def normalize(
-    image: np.ndarray,
-    width_mm: float,
-    height_mm: float,
-    target_px_per_mm: float,
-    min_px_per_mm: float = 20.0
-) -> np.ndarray:
-    """
-    Normalize an image representing a known physical area.
-
-    Physical width and height must be known. The input resolution is
-    validated independently in both dimensions.
-    """
-
-    validate_image(image)
-
-    if not np.isfinite(width_mm) or not np.isfinite(height_mm):
-        raise ValueError("Physical dimensions must be finite")
-
-    if width_mm <= 0 or height_mm <= 0:
-        raise ValueError("Physical dimensions must be positive")
-
-    if not np.isfinite(target_px_per_mm) or target_px_per_mm <= 0:
-        raise ValueError("Target px_per_mm must be positive")
-
-    height, width = image.shape[:2]
-
-    source_x = width / width_mm
-    source_y = height / height_mm
-
-    validate_resolution(source_x, min_px_per_mm)
-    validate_resolution(source_y, min_px_per_mm)
-
-    # Prevent silently stretching an incorrectly proportioned image.
-    if abs(source_x - source_y) / max(source_x, source_y) > 0.02:
-        raise ImageValidationError(
-            "Image aspect ratio does not match the supplied "
-            "physical dimensions within 2%"
-        )
-
-    target_size = (
-        max(1, round(width_mm * target_px_per_mm)),
-        max(1, round(height_mm * target_px_per_mm))
-    )
-
-    shrinking = (
-        target_size[0] < width or
-        target_size[1] < height
-    )
-
-    return cv2.resize(
-        image,
-        target_size,
-        interpolation=(
-            cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
-        )
-    )
-
-
 def to_gray(image: np.ndarray) -> np.ndarray:
     validate_image(image)
 

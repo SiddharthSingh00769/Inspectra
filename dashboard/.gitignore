@@ -17,6 +17,9 @@
 /.next/
 /out/
 
+# Generated from contracts/mocks by the predev and prebuild scripts
+/public/mock/
+
 # production
 /build
 

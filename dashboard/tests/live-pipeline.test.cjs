@@ -1,20 +1,15 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Node's built-in CommonJS test runner. */
 const assert = require("node:assert/strict");
-const { readFileSync } = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const ts = require("typescript");
+const compileSource = require("./load-source.cjs");
 
-function loadLibrary(file, dependencies = {}) {
-  const source = readFileSync(path.join(__dirname, "../src/lib", file), "utf8");
-  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
-  const context = { exports: {}, require: (name) => dependencies[name] };
-  vm.runInNewContext(js, context);
-  return context.exports;
-}
-const decisions = loadLibrary("decisions.ts");
-const { sharedPipelineSteps, pipelineDisplay } = loadLibrary("live-pipeline.ts", { "@/lib/decisions": decisions });
+const decisions = compileSource("lib/decisions.ts")();
+const { sharedPipelineSteps, pipelineDisplay } = compileSource("lib/live-pipeline.ts")({
+  require: (name) => {
+    if (name === "@/lib/decisions") return decisions;
+    throw new Error(name);
+  },
+});
 
 const photo = {
   token: "token", phase: "identifying", identification_method: "automatic",

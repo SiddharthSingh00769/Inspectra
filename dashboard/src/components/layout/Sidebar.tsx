@@ -1,20 +1,21 @@
-import { Cpu, PanelLeftClose, PanelLeftOpen } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen } from "lucide-react";
 import { NavLinks } from "@/components/layout/NavLinks";
 import { SessionControl } from "@/components/layout/SessionControl";
 
-export function Brand({ compact = false }: { compact?: boolean }) {
+export function Brand({ compact = false, large = false }: { compact?: boolean; large?: boolean }) {
+  // Frame the original transparent PNG around the emblem or the full wordmark.
   return (
-    <div className={`flex min-w-0 items-center ${compact ? "gap-2 sm:gap-3" : "gap-3"}`}>
-      <div className="relative flex size-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary to-chart-2 shadow-lg shadow-primary/25">
-        <Cpu className="size-5 text-primary-foreground" />
-      </div>
-      <div className="leading-tight">
-        <span className="block whitespace-nowrap text-lg font-semibold tracking-tight">Inspectra</span>
-        <span className={`${compact ? "hidden sm:block" : "block"} whitespace-nowrap text-xs tracking-[0.16em] text-muted-foreground uppercase`}>
-          PCB Optical AOI
-        </span>
-      </div>
-    </div>
+    <div
+      role="img"
+      aria-label="Inspectra"
+      className={`bg-transparent bg-[url('/inspectra.png')] bg-no-repeat ${
+        compact ? "size-10" : large ? "aspect-[7/2] w-80 max-w-full" : "aspect-[7/2] w-46 min-w-0"
+      }`}
+      style={{
+        backgroundSize: compact ? "465.12% auto" : "119.05% auto",
+        backgroundPosition: compact ? "11.46% center" : "54% center",
+      }}
+    />
   );
 }
 

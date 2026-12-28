@@ -145,16 +145,6 @@ export interface MachineLogs {
   attempted_at: string;
 }
 
-/** POST /inspections/{id}/sorted */
-export interface SortingResponse {
-  inspection_id: string;
-  decision: Decision;
-  sorted_tray: "PASS" | "FAIL";
-  status: "sorting_recorded";
-  sorted_at: string;
-  machine_logs: MachineLogs | null;
-}
-
 /** One row of GET /inspections */
 export interface InspectionSummary extends FailureDetails {
   inspection_id: string;
