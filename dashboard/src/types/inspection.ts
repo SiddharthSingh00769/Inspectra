@@ -83,6 +83,7 @@ export interface InspectionDetail extends FailureDetails {
   decision: Decision | null;
   defects: Defect[];
   cv_candidates: CVCandidate[];
+  unverified_cv_boxes?: Defect["bbox"][];
   timings: Timings;
   model_version: string | null;
   /** Storage keys, one annotated image per region. */

@@ -152,6 +152,7 @@ export default function InspectionDetailPage() {
   }
 
   const cvCount = (data.cv_candidates ?? []).length;
+  const unverifiedCount = data.unverified_cv_boxes?.length ?? 0;
   const decision = visibleDecision(data.decision);
   const reasons = failureReasons(data);
   const unconfirmed = data.failure_stage === "identification";
@@ -205,7 +206,8 @@ export default function InspectionDetailPage() {
           <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
             <Stat icon={Images} label={data.comparison_mode === "whole_board" ? "Board image" : "Regions"} value={data.comparison_mode === "whole_board" ? (data.regions_received ? "Received" : "Waiting") : `${data.regions_received} / ${data.total_regions}`} />
             <Stat icon={Bug} label="AI detections" value={unconfirmed ? "Skipped" : data.defects.length} />
-            <Stat icon={ScanSearch} label="CV differences" value={unconfirmed ? "Skipped" : cvCount} />
+            <Stat icon={ScanSearch} label={unverifiedCount ? "Unverified OpenCV differences" : "CV differences"}
+              value={unconfirmed ? "Skipped" : unverifiedCount || cvCount} />
             <Stat icon={Split} label="Sorted tray" value={data.sorted_tray ?? "—"} />
           </div>
           <details>
@@ -233,6 +235,7 @@ export default function InspectionDetailPage() {
           <CardTitle className="text-xl">{data.comparison_mode === "whole_board" ? "Inspected board" : "Scanned regions"}</CardTitle>
           <p className="text-xs text-muted-foreground">
             {unconfirmed ? "The PCB type could not be confirmed. CV comparison and AI detection were skipped." :
+              unverifiedCount ? "Yellow CV? boxes show unverified OpenCV differences from the first comparison. Red boxes show AI detections." :
               data.comparison_mode === "whole_board" ? "The saved photo shows AI detections in red and OpenCV differences in yellow." : "AI defects are drawn in their class colour, OpenCV differences in yellow."}
           </p>
         </CardHeader>

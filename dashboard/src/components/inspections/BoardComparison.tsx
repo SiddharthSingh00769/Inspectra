@@ -83,6 +83,10 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
       box: item.bbox_px, source: "CV",
       detail: "Visual difference · " + item.area_px + " px²",
     })),
+    ...(inspection.unverified_cv_boxes ?? []).map(box => ({
+      box, source: "CV?",
+      detail: "Unverified OpenCV difference from the first comparison",
+    })),
   ];
   const active = selected == null ? null : markers[selected];
   const zoom = zoomStyle(active?.box, width, height);
@@ -107,7 +111,7 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
           aria-pressed={selected === i} onClick={() => select(selected === i ? null : i)}
           className={"absolute min-h-2 min-w-2 cursor-zoom-in rounded-sm focus-visible:ring-2 focus-visible:ring-white " +
             (selected === i ? "z-10 border-2 border-white ring-2 ring-cyan-400" : isHeat ? "" :
-              source === "CV" ? "border-2 border-yellow-300" : "border-2 border-red-500")}
+              source === "AI" ? "border-2 border-red-500" : "border-2 border-yellow-300")}
           style={bounds(box)} />
       ))}
     </div>;
@@ -165,7 +169,7 @@ export function BoardComparison({ inspection, imageUrl }: { inspection: Inspecti
         {markers.map(({source, detail}, i) => <button key={i} aria-pressed={selected === i} title={detail}
           onClick={() => select(selected === i ? null : i)}
           className="flex min-h-10 items-center gap-2 rounded-lg bg-muted px-3 text-sm font-semibold hover:bg-primary/10 aria-pressed:ring-2 aria-pressed:ring-primary">
-          <span className={"size-2.5 rounded-full " + (source === "CV" ? "bg-yellow-400" : "bg-red-500")}/>
+          <span className={"size-2.5 rounded-full " + (source === "AI" ? "bg-red-500" : "bg-yellow-400")}/>
           {source} {i+1}
         </button>)}
       </div>
