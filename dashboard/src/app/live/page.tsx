@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import "./live.css";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Activity, ArrowRight, Check, CircleAlert, Clock3, Cpu, Fingerprint, LoaderCircle, Minus } from "lucide-react";
@@ -12,7 +13,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { usePhotoQueue } from "@/lib/photo-queue";
 import { StatusPill } from "@/components/dashboard/StatusPill";
-import { CountUp } from "@/components/dashboard/Motion";
 import { getCurrentPhotoBatch, getPhotoChanges, getPhotoProgress, type PhotoProgress } from "@/lib/api";
 import { failureReasons, visibleDecision } from "@/lib/decisions";
 import { photoPlayback } from "@/lib/photo-playback";
@@ -26,23 +26,11 @@ import {
 import type { InspectionDetail, InspectionStatus } from "@/types/inspection";
 import type { LiveStatus } from "@/types/dashboard";
 
-const STAGE_TEXT: Record<InspectionStatus, { label: string; description: string }> = {
-  receiving: {
-    label: "Preparing image",
-    description: "Waiting for the board image to arrive from the inspection system.",
-  },
-  inspecting: {
-    label: "Processing",
-    description: "The board image is being compared with the golden reference.",
-  },
-  done: {
-    label: "Completed",
-    description: "A decision has been made for this board.",
-  },
-  error: {
-    label: "Error",
-    description: "The inspection needs attention.",
-  },
+const STAGE_TEXT: Record<InspectionStatus, string> = {
+  receiving: "Preparing image",
+  inspecting: "Processing",
+  done: "Completed",
+  error: "Error",
 };
 
 // Keep completed stages across client-side navigation without storing PCB data.
@@ -58,52 +46,12 @@ function Metric({
   children: React.ReactNode;
 }) {
   return (
-    <div className="rounded-2xl border border-foreground/7 bg-card/80 p-4 shadow-lg shadow-black/20 sm:p-5">
+    <div className="min-w-0 rounded-xl border border-foreground/8 bg-card p-2 sm:px-4 sm:py-[clamp(0.5rem,1.6dvh,1.25rem)]">
       <div className="flex items-center gap-2 text-xs font-medium tracking-wide text-muted-foreground uppercase">
         <Icon className="size-3.5" />
         {label}
       </div>
-      <div className="mt-3 min-h-8">{children}</div>
-    </div>
-  );
-}
-
-/** Circular progress with the count in the middle. */
-function ProgressRing({ value, total }: { value: number; total: number }) {
-  const radius = 40;
-  const circumference = 2 * Math.PI * radius;
-  const share = total > 0 ? value / total : 0;
-
-  return (
-    <div className="relative size-28 shrink-0">
-      <svg viewBox="0 0 100 100" className="size-full -rotate-90">
-        <defs>
-          <linearGradient id="ring-grad" x1="0" x2="1" y1="0" y2="1">
-            <stop offset="0%" stopColor="var(--color-primary)" />
-            <stop offset="100%" stopColor="var(--color-chart-2)" />
-          </linearGradient>
-        </defs>
-        <circle cx="50" cy="50" r={radius} fill="none" stroke="oklch(1 0 0 / 7%)" strokeWidth="8" />
-        <circle
-          cx="50"
-          cy="50"
-          r={radius}
-          fill="none"
-          stroke="url(#ring-grad)"
-          strokeWidth="8"
-          strokeLinecap="round"
-          strokeDasharray={`${share * circumference} ${circumference}`}
-          className="transition-all duration-700"
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className="text-2xl font-semibold">
-          <CountUp value={Math.round(share * 100)} suffix="%" />
-        </span>
-        <span className="text-xs text-muted-foreground tabular-nums">
-          {value}/{total} stages
-        </span>
-      </div>
+      <div className="mt-1 min-w-0 max-sm:[&>*]:text-xs [&>p]:truncate">{children}</div>
     </div>
   );
 }
@@ -190,145 +138,123 @@ export default function LivePage() {
   const liveStep = live ? steps.find((step) => step.state === "active" || step.state === "error") : undefined;
   const pipelineId = live && photo?.progressToken === live.token
     ? photo.key : live?.token ?? photo?.key ?? view.inspection_id ?? "idle";
+  const showResult = Boolean(decision && (live || view.status === "done") && !uploading && !waiting);
+  const reasons = failureReasons(view);
   const batch = useQuery({
     queryKey: ["current-photo-batch"],
     queryFn: getCurrentPhotoBatch,
   });
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        icon={Activity}
-        title="Live Monitoring"
-        description="Follow the current PCB from identification through annotated image upload."
-        actions={
-          <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
-            {view.machine_status === "OFFLINE" ? "Backend offline" : savingImage ? "Saving annotated image" : busy ? "Inspection running" : uploadFailed || view.status === "error" ? "Needs attention" : "No active inspection"}
-          </StatusPill>
-        }
-      />
+    <div className="live-page flex h-full flex-col overflow-hidden">
+      <div className="live-heading">
+        <PageHeader
+          icon={Activity}
+          title="Live Monitoring"
+          description="Follow the current PCB from identification through annotated image upload."
+          actions={
+            <>
+              <StatusPill tone={busy ? "busy" : "idle"} pulse={busy}>
+                {view.machine_status === "OFFLINE" ? "Backend offline" : savingImage ? "Saving annotated image" : busy ? "Inspection running" : uploadFailed || view.status === "error" ? "Needs attention" : "No active inspection"}
+              </StatusPill>
+              <Button variant="outline" onClick={() => setShowProcessMonitoring((visible) => !visible)}
+                aria-expanded={showProcessMonitoring} aria-controls="process-monitoring">
+                {showProcessMonitoring ? "Hide Process Monitoring" : "Show Process Monitoring"}
+              </Button>
+            </>
+          }
+        />
+      </div>
 
-      {
-        <>
-          {!live && isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
-          {!live && isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
-          {live && sharedQuery.isError && <p role="status" className="text-sm text-decision-review">Live connection interrupted. Showing the last reported stage while reconnecting.</p>}
-          {decision && (live || view.status === "done") && !uploading && !waiting && (
-            <div role="status" className="flex flex-wrap items-center justify-between gap-4 rounded-2xl bg-card px-5 py-4">
-              <div><p className="text-sm text-muted-foreground">Latest decision · {view.inspection_id}</p>
-                <p className="text-xl font-semibold break-all">{boardName ?? currentBoardId}</p>
-                {failureReasons(view).map(reason => (
-                  <p key={reason} className="mt-1 text-sm text-decision-fail">{reason}</p>
-                ))}
-              </div>
-              <DecisionBadge size="lg" decision={decision} />
-            </div>
+      {!live && isError && !data && <ErrorState error={error} onRetry={() => refetch()} />}
+      {!live && isError && data && <p role="status" className="text-sm text-decision-review">Could not refresh activity. Showing the last successful update; retrying automatically.</p>}
+      {live && sharedQuery.isError && <p role="status" className="text-sm text-decision-review">Live connection interrupted. Showing the last reported stage while reconnecting.</p>}
+      {showResult && (
+        <div role="status" className={cn(
+          "flex shrink-0 items-center gap-3 rounded-xl border border-l-4 px-3 py-2",
+          decision === "FAIL"
+            ? "border-decision-fail/25 border-l-decision-fail bg-decision-fail/10"
+            : "border-decision-pass/25 border-l-decision-pass bg-decision-pass/10"
+        )}>
+          <DecisionBadge decision={decision} />
+          <div className="max-h-[clamp(3rem,10dvh,7rem)] min-w-0 space-y-1 overflow-auto text-sm font-medium break-words max-sm:text-xs">
+            {reasons.length ? reasons.map(reason => <p key={reason}>{reason}</p>) :
+              <p>{decision === "PASS" ? "Board passed inspection" : "Board failed inspection"}</p>}
+          </div>
+        </div>
+      )}
+      <div className="live-metrics grid grid-cols-3 gap-2 sm:gap-4">
+        <Metric label="Inspection ID" icon={Fingerprint}>
+          <p className="break-all font-mono text-lg font-semibold">{live ? live.inspection_id ?? "Not assigned yet" : preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
+        </Metric>
+
+        <Metric label="Stage" icon={Activity}>
+          {live ? (
+            <StatusPill tone={liveStep?.state === "error" ? "offline" : busy ? "busy" : "online"} pulse={busy}>
+              {liveStep?.name ?? "Completed"}
+            </StatusPill>
+          ) : uploading ? (
+            <StatusPill tone="busy" pulse>{simulationPreparing ? "Waiting for virtual capture" : progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
+          ) : savingImage ? (
+            <StatusPill tone="busy" pulse>Saving annotated image</StatusPill>
+          ) : uploadFailed ? (
+            <StatusPill tone="offline">Image upload failed</StatusPill>
+          ) : waiting || isLoading ? (
+            <span className="text-sm text-muted-foreground">Loading inspection…</span>
+          ) : view.status ? (
+            <StatusPill
+              tone={view.status === "error" ? "offline" : view.status === "done" ? "online" : "busy"}
+              pulse={busy}
+              className="text-sm"
+            >
+              {STAGE_TEXT[view.status]}
+            </StatusPill>
+          ) : (
+            <span className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Clock3 className="size-4" /> Waiting
+            </span>
           )}
-          <div className="grid gap-3 sm:grid-cols-3 sm:gap-4">
-            <Metric label="Inspection ID" icon={Fingerprint}>
-              <p className="break-all font-mono text-lg font-semibold">{live ? live.inspection_id ?? "Not assigned yet" : preferredId ?? progress.data?.inspection_id ?? (uploading ? "Not assigned yet" : view.inspection_id ?? "—")}</p>
-            </Metric>
+        </Metric>
 
-            <Metric label="Stage" icon={Activity}>
-              {live ? (
-                <StatusPill tone={liveStep?.state === "error" ? "offline" : busy ? "busy" : "online"} pulse={busy}>
-                  {liveStep?.name ?? "Completed"}
-                </StatusPill>
-              ) : uploading ? (
-                <StatusPill tone="busy" pulse>{simulationPreparing ? "Waiting for virtual capture" : progress.data?.phase === "preparing_image" ? "Preparing board image" : progress.data?.phase === "starting_inspection" ? "Starting inspection" : "Photo and identification"}</StatusPill>
-              ) : savingImage ? (
-                <StatusPill tone="busy" pulse>Saving annotated image</StatusPill>
-              ) : uploadFailed ? (
-                <StatusPill tone="offline">Image upload failed</StatusPill>
-              ) : waiting || isLoading ? (
-                <span className="text-sm text-muted-foreground">Loading inspection…</span>
-              ) : view.status ? (
-                <StatusPill
-                  tone={view.status === "error" ? "offline" : view.status === "done" ? "online" : "busy"}
-                  pulse={busy}
-                  className="text-sm"
-                >
-                  {STAGE_TEXT[view.status].label}
-                </StatusPill>
-              ) : (
-                <span className="flex items-center gap-2 text-sm text-muted-foreground">
-                  <Clock3 className="size-4" /> Waiting
-                </span>
-              )}
-            </Metric>
+        <Metric label="PCB type" icon={Cpu}>
+          <p title={boardName ?? undefined} className="break-words text-lg font-semibold">
+            {boardName ?? (currentBoardId && boards.isLoading ? "Loading name…" : currentBoardId ? "Name unavailable" : uploading ? "Awaiting identification" : "Not available")}
+          </p>
+        </Metric>
 
-            <Metric label="PCB type" icon={Cpu}>
-              <p className="break-words text-lg font-semibold">
-                {boardName ?? (currentBoardId && boards.isLoading ? "Loading name…" : currentBoardId ? "Name unavailable" : uploading ? "Awaiting identification" : "Not available")}
-              </p>
-            </Metric>
+      </div>
 
-          </div>
+      <div className="live-panels grid min-h-0 flex-1">
+        <div id="process-monitoring" className="min-h-0 min-w-0" hidden={!showProcessMonitoring}>
+          <MachineSimulationCard live={shared} connected={!sharedQuery.isError && !sharedQuery.isPending}
+            batch={batch.data} boards={boards.data?.boards} visible={showProcessMonitoring} />
+        </div>
 
-          <div>
-            <Button variant="outline" onClick={() => setShowProcessMonitoring((visible) => !visible)}
-              aria-expanded={showProcessMonitoring} aria-controls="process-monitoring">
-              {showProcessMonitoring ? "Hide Process Monitoring" : "Show Process Monitoring"}
-            </Button>
-          </div>
-          <div id="process-monitoring" hidden={!showProcessMonitoring}>
-            <MachineSimulationCard live={shared} connected={!sharedQuery.isError && !sharedQuery.isPending}
-              batch={batch.data} boards={boards.data?.boards} visible={showProcessMonitoring} />
-          </div>
+        <Card className="live-pipeline min-h-0 min-w-0">
+          <CardHeader className="flex items-center justify-between gap-2">
+            <CardTitle className="text-base">Inspection pipeline</CardTitle>
+            {!uploading && (preferredId ?? view.inspection_id) && (
+              <Link
+                href={`/results/${preferredId ?? view.inspection_id}`}
+                className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
+              >
+                View inspection <ArrowRight className="size-4" />
+              </Link>
+            )}
+          </CardHeader>
 
-          <Card className="relative">
-            <CardHeader className="relative flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div className="min-w-0">
-                <CardTitle className="text-base">Inspection pipeline</CardTitle>
-                <p className="mt-1 text-xs text-muted-foreground">Progress reported by the backend; physical machine activity may happen between updates.</p>
-                {!uploading && (preferredId ?? view.inspection_id) && (
-                  <p className="mt-1 font-mono text-xs break-all text-muted-foreground">
-                    {preferredId ?? view.inspection_id}
-                  </p>
-                )}
-              </div>
-              {!uploading && (preferredId ?? view.inspection_id) && (
-                <Link
-                  href={`/results/${preferredId ?? view.inspection_id}`}
-                  className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
-                >
-                  View inspection <ArrowRight className="size-4" />
-                </Link>
-              )}
-            </CardHeader>
-
-            <CardContent className="relative space-y-6">
-              <LivePipeline key={pipelineId} identity={pipelineId} steps={steps} ordered={Boolean(live)} finished={live ? live.phase === "done" : Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}>
-              {(completedStages) => (
-              <div className="flex flex-col gap-5 rounded-2xl border border-foreground/7 bg-muted/50 p-4 sm:flex-row sm:items-center">
-                <ProgressRing key={pipelineId} value={completedStages} total={steps.length} />
-                <div className="min-w-0 flex-1" role="status">
-                  <p className="text-xs text-muted-foreground">Inspection progress · the final stage follows the cloud image upload.</p>
-                  {live ? (
-                    <><p className="text-sm font-semibold">{liveStep?.name ?? "Completed"}</p>
-                    <p className="mt-1 text-sm text-muted-foreground">{liveStep?.detail ?? (decision ? `Decision: ${decision}. Image saved to cloud.` : "Image saved to cloud.")}</p></>
-                  ) : uploading ? (
-                    <p className="mt-1 text-sm">{simulationPreparing ? "Waiting for the virtual PCB to reach the fixed camera." : progress.data?.phase === "preparing_image" ? "Preparing the complete board image for comparison." : progress.data?.phase === "starting_inspection" ? "Starting the comparison." : photo?.boardId ? "Verifying the selected PCB type." : "Finding and identifying the board."}</p>
-                  ) : waiting || (isLoading && !data) ? (
-                    <p className="mt-1 text-sm text-muted-foreground">Waiting for the latest inspection status…</p>
-                  ) : view.status ? (
-                    <>
-                      <p className="text-sm font-semibold">{savingImage ? "Saving annotated image" : uploadFailed ? "Image upload needs attention" : STAGE_TEXT[view.status].label}</p>
-                      <p className="mt-1 text-sm text-muted-foreground">
-                        {view.status === "error" && view.error ? view.error : view.status === "done" ? `${decision ? `Decision: ${decision}. ` : ""}${view.stitched_status === "uploaded" ? "Image saved to cloud." : view.stitched_status === "failed" ? "Image upload failed; retry may be needed." : "Image upload is still in progress."}` : STAGE_TEXT[view.status].description}
-                      </p>
-                    </>
-                  ) : (
-                    <p className="mt-1 text-sm text-muted-foreground">Waiting for an inspection to start.</p>
-                  )}
-                </div>
-              </div>
-              )}
-              </LivePipeline>
-            </CardContent>
-          </Card>
-        </>
-      }
+          <CardContent className="live-body flex min-h-0 flex-1 flex-col">
+            <LivePipeline
+              key={pipelineId}
+              identity={pipelineId}
+              steps={steps}
+              bannerReason={showResult && reasons.length ? reasons.join(" ") : undefined}
+              ordered={Boolean(live)}
+              finished={live ? live.phase === "done" : Boolean(currentData?.status === "done" && currentData.stitched_status === "uploaded")}
+            />
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }
@@ -381,7 +307,13 @@ function pipelineSteps(data: LiveStatus | null, uploading: boolean, method: Live
   ];
 }
 
-function LivePipeline({ steps, identity, ordered, finished, children }: { steps: PipelineStep[]; identity: string; ordered: boolean; finished: boolean; children: (completed: number) => React.ReactNode }) {
+function LivePipeline({ steps, identity, ordered, finished, bannerReason }: {
+  steps: PipelineStep[];
+  identity: string;
+  ordered: boolean;
+  finished: boolean;
+  bannerReason?: string;
+}) {
   const [completed, setCompleted] = useState(() => {
     const seen = seenPipelineStages.get(identity);
     if (!seen && finished) return steps.length;
@@ -422,39 +354,53 @@ function LivePipeline({ steps, identity, ordered, finished, children }: { steps:
 
   const display = pipelineDisplay(steps, ordered ? steps.length : completed);
   const transitioning = display.some((step) => step.transition);
+  const count = display.filter(step => step.complete).length;
+  const percent = Math.round(count / steps.length * 100);
+  const error = steps.find(step => step.state === "error");
 
   return (
     <>
-    <ol className="grid gap-3 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300 sm:grid-cols-2 lg:grid-cols-3" aria-label="Inspection pipeline">
-      {steps.map((step, index) => {
-        const { complete, active, failed, transition } = display[index];
-        return (
-          <li key={step.name} className={cn(
-            "min-w-0 rounded-xl border p-3 transition-colors",
-              step.skipped ? "border-foreground/8 bg-muted/20" : complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary/60 bg-primary/10 ring-1 ring-primary/20" : failed ? "border-decision-fail/40 bg-decision-fail/10" : transition ? "border-decision-pass/25 bg-decision-pass/5" : "border-foreground/8 bg-muted/20"
-          )} aria-current={active ? "step" : undefined}>
-            <div className="flex items-center gap-2.5">
-            <span className={cn(
-              "relative flex size-9 shrink-0 items-center justify-center rounded-full border text-sm font-semibold",
-              step.skipped ? "border-foreground/15 text-muted-foreground" : complete ? "border-decision-pass/50 bg-decision-pass/20 text-decision-pass" :
-              active ? "border-primary bg-primary text-primary-foreground shadow-[0_0_24px_-4px] shadow-primary/60" :
-              failed ? "border-decision-fail/50 bg-decision-fail/15 text-decision-fail" : "border-foreground/15 bg-card text-muted-foreground"
-            )}>
-              {step.skipped ? <Minus className="size-5" aria-hidden="true" /> : complete ? <Check className="size-5" aria-hidden="true" /> : transition || (active && !transitioning) ? <LoaderCircle className="size-5 motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-5" aria-hidden="true" /> : index + 1}
-            </span>
-            <div className="min-w-0">
-                <p className={cn("text-sm font-semibold", active && "text-primary")}>{index + 1}. {step.name}</p>
-                <span className={cn("text-xs font-semibold", step.skipped ? "text-muted-foreground" : complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
-                  {step.skipped ? "Skipped" : complete ? "Completed" : active ? "In progress now" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
-                </span>
-            </div>
-            </div>
-            <p className="mt-2 text-xs leading-relaxed text-muted-foreground">{step.detail}</p>
-          </li>
-        );
-      })}
-    </ol>
-    {children(display.filter((step) => step.complete).length)}
+      <div className="live-progress flex shrink-0 items-center gap-3 text-xs font-medium tabular-nums">
+        <span className="text-muted-foreground">{count} of {steps.length} stages</span>
+        <div role="progressbar" aria-label="Inspection progress" aria-valuenow={percent}
+          className="h-2 flex-1 overflow-hidden rounded-full bg-foreground/10">
+          <div className={cn("h-full rounded-full motion-safe:transition-[width] motion-safe:duration-300",
+            error ? "bg-decision-fail" : "bg-primary")} style={{ width: percent + "%" }} />
+        </div>
+        <span className="min-w-9 text-right font-bold">{percent}%</span>
+      </div>
+      {error && <p role="alert" className="max-h-[15cqh] overflow-auto text-xs text-decision-fail">{error.detail}</p>}
+      <ol className="grid min-h-0 flex-1 motion-safe:animate-in motion-safe:fade-in motion-safe:duration-300" aria-label="Inspection pipeline">
+        {steps.map((step, index) => {
+          const { complete, active, failed, transition } = display[index];
+          return (
+            <li key={step.name} data-connected={complete && !step.skipped} className={cn(
+              "flex min-h-0 min-w-0 flex-col justify-center rounded-xl border transition-colors",
+                step.skipped ? "border-foreground/8 bg-muted/20" : complete ? "border-decision-pass/25 bg-decision-pass/5" : active ? "border-primary bg-primary/15 ring-1 ring-primary shadow-[inset_4px_0_0_var(--primary)]" : failed ? "border-decision-fail/40 bg-decision-fail/10" : transition ? "border-decision-pass/25 bg-decision-pass/5" : "border-foreground/8 bg-muted/20"
+            )} aria-current={active ? "step" : undefined}>
+              <div className="flex items-center gap-2.5">
+              <span className={cn(
+                "relative flex size-10 shrink-0 items-center justify-center rounded-full border text-sm font-semibold",
+                step.skipped ? "border-foreground/15 text-muted-foreground" : complete ? "border-decision-pass/50 bg-decision-pass/20 text-decision-pass" :
+                active ? "border-primary bg-primary text-primary-foreground shadow-[0_0_24px_-4px] shadow-primary/60" :
+                failed ? "border-decision-fail/50 bg-decision-fail/15 text-decision-fail" : "border-foreground/15 bg-card text-muted-foreground"
+              )}>
+                {step.skipped ? <Minus className="size-[1.375rem]" aria-hidden="true" /> : complete ? <Check className="size-[1.375rem]" aria-hidden="true" /> : transition || (active && !transitioning) ? <LoaderCircle className="size-[1.375rem] motion-safe:animate-spin" aria-hidden="true" /> : failed ? <CircleAlert className="size-[1.375rem]" aria-hidden="true" /> : <span aria-hidden="true">{index + 1}</span>}
+              </span>
+              <div className="min-w-0">
+                  <p className={cn("text-sm font-semibold", active && "text-primary")}>{step.name}</p>
+                  <span className={cn("text-xs font-semibold", step.skipped ? "text-muted-foreground" : complete || transition ? "text-decision-pass" : active ? "text-primary" : failed ? "text-decision-fail" : "text-muted-foreground")}>
+                    {step.skipped ? "Skipped" : complete ? "Completed" : active ? "In progress" : failed ? "Needs attention" : step.state === "done" ? "Completed · updating display" : "Upcoming"}
+                  </span>
+              </div>
+              </div>
+              {!failed && <p className="mt-1 overflow-auto text-xs text-muted-foreground">
+                {step.detail === bannerReason ? "Decision: FAIL" : step.detail}
+              </p>}
+            </li>
+          );
+        })}
+      </ol>
     </>
   );
 }
