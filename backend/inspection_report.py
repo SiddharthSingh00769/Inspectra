@@ -64,6 +64,8 @@ def inspection_section(record, number, image_path):
               f"OpenCV findings  {len(record.get('cv_candidates') or [])}")
     if record.get("failure_stage") == "identification":
         counts = "Identification failed"
+    elif record.get("unverified_cv_boxes"):
+        counts += f"     /     Unverified OpenCV differences (CV?)  {len(record['unverified_cv_boxes'])}"
     block = [header, Spacer(1, 6), paragraph(f"{stamp}     /     {counts}", 10, MUTED)]
     if decision == "FAIL":
         reasons = [record.get("failure_reason"), *(record.get("failure_reasons") or [])]

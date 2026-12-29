@@ -520,12 +520,15 @@ def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_cli
         assert record["regions"][1]["source_jpeg"]
         return record
 
-    assert inspect(board)["decision"] == "PASS"
+    clean = inspect(board)
+    assert clean["decision"] == "PASS"
+    assert not clean.get("unverified_cv_boxes")
     marked = board.copy()
     cv2.rectangle(marked, (320, 225), (365, 255), (240, 240, 240), -1)
     monkeypatch.setattr(main, "ai_inspect", lambda *_: {"defects": [], "model_version": None})
     result = inspect(marked)
     assert result["decision"] == "FAIL"
+    assert not result.get("unverified_cv_boxes")
     assert any(np.allclose(c["bbox_mm"], [32, 22.5, 36.5, 25.5], atol=.6)
                for c in result["cv_candidates"])
 
@@ -534,6 +537,16 @@ def test_low_detail_whole_photo_decisions_and_coordinates(board, local_photo_cli
     uncertain = inspect(marked)
     assert uncertain["decision"] == "FAIL"
     assert "second comparison" in uncertain["failure_reason"]
+    assert not uncertain["cv_candidates"] and not uncertain["defects"]
+    boxes = uncertain["unverified_cv_boxes"]
+    assert any(np.allclose(box, [320, 225, 365, 255], atol=6) for box in boxes)
+    item = main.persistence.to_item("inspection", uncertain)
+    monkeypatch.setattr(main.persistence.dynamodb_client, "get_record", lambda *args, **kwargs: item)
+    detail = client.get(f"/inspections/{uncertain['inspection_id']}").json()
+    assert detail["unverified_cv_boxes"] == boxes and detail["cv_candidates"] == []
+    annotated = main.load_stored_image(uncertain["annotated_images"][0])
+    for x, y, _, _ in boxes:
+        assert np.array_equal(annotated[y, x], [0, 220, 255])
     message = main.iot_mqtt.link.result_message(uncertain)
     assert message["decision"] == message["tray"] == "FAIL"
     assert message["failure_reason"] == uncertain["failure_reason"]

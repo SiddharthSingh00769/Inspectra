@@ -126,12 +126,16 @@ export function MachineSimulationCard({ live, connected, batch, boards, visible 
         </div>
         <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-semibold ${status.tone}`} role="status">{status.label}</span>
       </CardHeader>
-      <CardContent className="space-y-4">
-        <div className="relative h-80 overflow-hidden rounded-xl border border-foreground/10 bg-[#0f1a28] sm:h-[26rem]" role="img"
+      <CardContent className="flex min-h-0 flex-1 flex-col gap-2">
+        <div className="relative min-h-0 flex-1 overflow-hidden rounded-xl border border-foreground/10 bg-[#0f1a28]" role="img"
           aria-label="Virtual conveyor with stationary ESP32-CAM, positioning and exit IR sensors, servo reject arm and PASS and FAIL trays">
-          {visible && <SceneBoundary>
-            <MachineScene state={state} widthMm={board?.width_mm} heightMm={board?.height_mm} />
-          </SceneBoundary>}
+          {visible && (
+            <div className="absolute inset-x-0 top-1/2 aspect-video max-h-full w-full -translate-y-1/2">
+              <SceneBoundary>
+                <MachineScene state={state} widthMm={board?.width_mm} heightMm={board?.height_mm} />
+              </SceneBoundary>
+            </div>
+          )}
           {showLabels && <>
           <div className="pointer-events-none absolute left-3 top-3 flex flex-wrap gap-2 text-xs font-medium">
             <span className="rounded-full bg-black/60 px-2.5 py-1 text-white">Machine: {PHASE_LABEL[state.phase]}</span>
@@ -151,7 +155,7 @@ export function MachineSimulationCard({ live, connected, batch, boards, visible 
           </>}
         </div>
 
-          <dl className="grid grid-cols-3 gap-2 text-center sm:grid-cols-6">
+          <dl className="grid grid-cols-3 gap-1 text-center">
             {[
               ["Batch total", total], ["Inspected", done], ["Remaining", Math.max(0, total - done)],
               ["PASS tray", state.pass], ["FAIL tray", state.fail], ["Not sorted", state.unsorted],

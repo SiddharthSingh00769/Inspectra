@@ -1,0 +1,153 @@
+.live-page {
+  --live-gap: clamp(6px, 1.6dvh, 18px);
+  gap: var(--live-gap);
+  container: live / size;
+}
+.live-heading > div { align-items: center; }
+.live-panels {
+  gap: var(--live-gap);
+  grid-auto-rows: minmax(0, 1fr);
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+}
+.live-panels [data-slot="card"] { --card-spacing: var(--live-gap); }
+.live-panels:has(#process-monitoring[hidden]) {
+  max-height: clamp(320px, 46dvh, 430px);
+}
+@container live (width >= 820px) {
+  .live-panels:has(#process-monitoring:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) max(390px, 42%);
+  }
+}
+/* Fit each panel independently when the simulation shares the workspace. */
+.live-pipeline, #process-monitoring { container-type: size; }
+.live-body { gap: var(--live-gap); }
+.live-body ol {
+  --link-gap: clamp(14px, 2.6cqw, 32px);
+  --row-gap: clamp(12px, 5cqh, 24px);
+  gap: var(--row-gap) var(--link-gap);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-rows: minmax(0, 1fr);
+}
+.live-body li {
+  position: relative;
+  padding: 0 clamp(6px, 1.5cqw, 20px);
+  --connector: color-mix(in srgb, var(--foreground) 28%, transparent);
+}
+.live-body li[data-connected="true"] { --connector: var(--decision-pass); }
+.live-body li:has(+ [aria-current="step"]) { --connector: var(--primary); }
+/* Draw between consecutive stages, wrapping back to the start of the next row. */
+.live-body li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  left: calc(100% + 1px);
+  top: calc(50% - 5px);
+  width: var(--link-gap);
+  height: 10px;
+  background: var(--connector);
+  clip-path: polygon(0 4px, calc(100% - 7px) 4px, calc(100% - 7px) 1px,
+    calc(100% - 1px) 5px, calc(100% - 7px) 9px, calc(100% - 7px) 6px, 0 6px);
+}
+.live-body li::before {
+  position: absolute;
+  pointer-events: none;
+  top: calc(100% + 1px);
+  right: calc(50% - 1px);
+  height: var(--row-gap);
+  background: var(--connector);
+  clip-path: polygon(calc(100% - 2px) 0, 100% 0, 100% calc(50% + 1px),
+    6px calc(50% + 1px), 6px calc(100% - 5px), 10px calc(100% - 5px),
+    5px 100%, 0 calc(100% - 5px), 4px calc(100% - 5px),
+    4px calc(50% - 1px), calc(100% - 2px) calc(50% - 1px));
+}
+@container (width >= 720px) {
+  .live-body li:nth-child(3)::after { display: none; }
+  .live-body li:nth-child(3)::before {
+    content: "";
+    width: calc(200% + 2 * var(--link-gap) + 10px);
+  }
+}
+@container (width < 720px) {
+  .live-body li:nth-child(even)::after { display: none; }
+  .live-body li:nth-child(even):not(:last-child)::before {
+    content: "";
+    width: calc(100% + var(--link-gap) + 8px);
+  }
+}
+.live-body li[aria-current="step"] { padding-left: max(10px, 1.5cqw); }
+.live-body li[aria-current="step"] > p { color: var(--foreground); }
+
+@container live (width < 900px) or (height < 610px) {
+  .live-heading p { display: none; }
+  .live-heading h1 { font-size: 1.25rem; }
+  .live-heading > div { gap: 4px; }
+}
+@container live (width < 650px) {
+  .live-panels { grid-auto-flow: row; }
+  .live-panels:has(#process-monitoring:not([hidden])) { grid-template-rows: 1fr minmax(min(205px, 60%), 1fr); }
+  .live-heading > div { flex-direction: row; flex-wrap: wrap; }
+  .live-heading > div > :last-child { justify-content: space-between; flex: auto; }
+  .live-heading button, .live-heading span { font-size: 11px; padding-inline: 6px; }
+  .live-metrics > div > div { font-size: 11px; gap: 4px; }
+  .live-metrics svg { display: none; }
+  .live-metrics span { white-space: normal; line-height: 1.1; padding: 0; border: none; background: none; }
+  .live-metrics span > span { display: none; }
+}
+@container (width < 720px) {
+  .live-body ol { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .live-body li > div { gap: 6px; }
+  .live-body li > div > span { width: 30px; height: 30px; }
+  .live-body li p, .live-body li span { font-size: 12px; line-height: 15px; }
+}
+@container (height < 510px) or (width < 720px) {
+  #process-monitoring dl > div { display: flex; align-items: center; justify-content: center; gap: 4px; padding: 2px; }
+  #process-monitoring dl :is(dt,dd) { font-size: 11px; line-height: 16px; }
+}
+@container (height < 500px) or (width < 520px) {
+  #process-monitoring [data-slot="card-header"] p, #process-monitoring [role="img"] > p + div { display: none; }
+  #process-monitoring [role="img"] > p { bottom: 6px; font-size: 12px; line-height: 14px; }
+}
+@container (height < 385px) or ((width < 720px) and (height < 500px)) {
+  .live-body { gap: 5px; }
+  .live-body ol { --row-gap: 12px; }
+}
+@container (height < 265px) or ((width < 720px) and (height < 390px)) {
+  .live-body li > p { display: none; }
+}
+/* A tall side panel fits the entire sequence in one continuous column. */
+@container (width < 720px) and (height >= 600px) {
+  .live-body ol { grid-template-columns: 1fr; --row-gap: 14px; }
+  .live-body li { padding-inline: 14px; }
+  .live-body li > div { gap: 12px; }
+  .live-body li > div > span { width: 38px; height: 38px; }
+  .live-body li > p { margin: 0 0 0 50px; }
+  .live-body li div p { font-size: 14px; line-height: 20px; }
+  .live-body li:nth-child(even):not(:last-child)::before { display: none; }
+  .live-body li:not(:last-child)::after {
+    display: block;
+    width: var(--row-gap);
+    top: calc(100% + var(--row-gap) / 2 - 4px);
+    left: calc(50% - var(--row-gap) / 2);
+    transform: rotate(90deg);
+  }
+}
+@container (height < 290px) {
+  .live-body li div div span { display: none; }
+  .live-body li > div > span { width: 20px; height: 20px; }
+  .live-body li svg { width: 14px; height: 14px; }
+  .live-body li p { font-size: 11px; line-height: 12px; }
+  #process-monitoring [role="img"] > p { display: none; }
+}
+@container (height < 185px) {
+  #process-monitoring dl { display: none; }
+  .live-body li > div > span { width: 16px; height: 16px; }
+  .live-progress { font-size: 10px; line-height: 12px; }
+}
+@container live (height < 510px) {
+  .live-heading > div > div:first-child { display: none; }
+  .live-heading > div > :last-child { width: 100%; justify-content: space-between; }
+  .live-metrics > div { padding-block: 4px; }
+  .live-metrics > div > div:first-child { display: none; }
+  .live-page > [role="status"] { padding-block: 3px; }
+}

@@ -3119,7 +3119,7 @@ def create_annotated_image(
         )
 
         cv2.putText(
-            annotated, "CV",
+            annotated, "CV?" if candidate.get("unverified") else "CV",
             (x1, max(20, y1 - 7)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.5, (0, 220, 255), 2, cv2.LINE_AA
@@ -3507,11 +3507,21 @@ def process_inspection(inspection_id: str):
         update_live_photo(live_token, "annotating", decision=decision,
                           failure_reasons=failure_reasons, **failure)
         annotation_start = time_module.perf_counter()
+        # Only the whole-board second pass supplies raw_candidates. Keep these
+        # display boxes separate from the confirmed findings and verdict.
+        unverified = []
+        if not cv_candidates and cv_result.get("raw_candidates"):
+            unverified = [
+                {"region_no": item["region_no"], "unverified": True,
+                 "bbox_px": [round(float(v)) for v in item["bbox_px"]]}
+                for item in cv_result["raw_candidates"]
+            ]
+            inspection["unverified_cv_boxes"] = [item["bbox_px"] for item in unverified]
         annotated_images = save_annotated_images(
             inspection_id,
             region_images,
             {result["region_no"]: result for result in cv_result["regions"]},
-            cv_candidates,
+            cv_candidates or unverified,
             ai_defects
         )
         logger.info("Inspection %s: annotated image prepared in %.2fs", inspection_id,
@@ -4337,6 +4347,7 @@ def get_inspection(inspection_id: str):
         "defects": inspection["defects"],
         "failure_reasons": inspection.get("failure_reasons", []),
         "cv_candidates": inspection["cv_candidates"],
+        "unverified_cv_boxes": inspection.get("unverified_cv_boxes", []),
         "timings": inspection["timings"],
         "model_version": inspection["model_version"],
         "annotated_images": inspection["annotated_images"],
